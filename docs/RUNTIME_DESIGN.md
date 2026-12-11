@@ -187,6 +187,59 @@ ToolResult 的数据模型本身不负责执行该转换，也不负责校验它
 
 运行时仍不得信任模型提供的工具名称或参数。调度前必须检查工具是否注册、按工具声明校验参数，并执行权限判断。
 
+### 3.5 模型响应协议
+
+ModelResponse 是模型适配器返回给运行时的统一完整响应。模型适配器负责把供应商原始响应转换为 Forge 协议；运行时不直接依赖供应商字段。
+
+ModelResponse 包装已有的 assistant Message，不重复定义消息正文或工具调用字段。Message 表达模型生成的内容，ModelResponse 表达本次模型响应的结束原因、用量和供应商追踪信息。
+
+#### 3.5.1 ModelResponse 字段
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| `message` | Message | 必须是 `role=assistant` 的消息，承载文本和零个或多个 ToolCall |
+| `finish_reason` | FinishReason | 本次模型响应的结束原因 |
+| `usage` | 可选 TokenUsage | 模型提供的 Token 使用统计；供应商未提供时为空 |
+| `source_id` | 可选字符串 | 供应商原始响应 ID，仅用于追踪和诊断 |
+| `is_refusal` | 布尔值 | 供应商明确标记本次响应为拒绝时设为 `true` |
+
+#### 3.5.2 结束原因 FinishReason
+
+第一版定义以下结束原因：
+
+| 值 | 含义 |
+|---|---|
+| `end_turn` | 模型正常完成本轮回复 |
+| `tool_calls` | 模型请求运行时执行一个或多个工具 |
+| `max_tokens` | 模型输出达到本次生成的 Token 上限 |
+| `content_filter` | 供应商内容过滤机制导致响应结束 |
+| `unknown` | 适配器无法确定供应商响应的具体结束原因 |
+
+模型拒绝与内容过滤是不同概念：`is_refusal` 表示供应商明确提供了拒绝标记；`content_filter` 表示供应商过滤机制导致响应结束。适配器不得仅凭回复文本猜测 `is_refusal`。
+
+#### 3.5.3 TokenUsage
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| `input_tokens` | 可选非负整数 | 输入 Token 数；供应商未提供时为空 |
+| `output_tokens` | 可选非负整数 | 输出 Token 数；供应商未提供时为空 |
+
+整个 `usage` 对象可以为空，单个计数也可以为空。已提供的计数必须是非负整数。总 Token 数由两个计数相加得到，不重复存储。
+
+#### 3.5.4 校验规则
+
+- `message.role` 必须为 `assistant`。
+- 当 `message.tool_calls` 非空时，`finish_reason` 必须为 `tool_calls`。
+- 当 `finish_reason=tool_calls` 时，必须至少包含一个 ToolCall。
+- `is_refusal=true` 时，不允许同时包含 ToolCall。
+- Token 计数必须是非负整数，不接受负数或布尔值。
+- `source_id` 可以为空；如果提供，必须是非空白字符串。它只用于追踪，不参与 Forge 内部调度。
+- ModelResponse 和其包含的消息均为不可变协议对象，并拒绝未定义字段。
+- 模型请求失败不伪装成 ModelResponse，应通过独立异常机制表达。
+- 第一版 ModelResponse 表示完整响应；流式输出的中间片段由后续 RuntimeEvent 协议承载。
+
+模型适配器应负责将供应商的结束原因、用量、拒绝标记和原始响应 ID 映射到上述字段。不同供应商没有提供的信息保持为空或使用 `unknown`，不得臆造。
+
 ## 4. 智能体执行循环
 
 以下为概念算法，并非可直接用于生产环境的完整实现：
@@ -202,9 +255,9 @@ async def run(run_id):
         await sessions.append_assistant_response(state, response)
         await events.publish(response_events(response))
 
-        if response.has_tool_calls:
+        if response.finish_reason == "tool_calls":
             outcomes = await dispatcher.dispatch_many(
-                response.tool_calls,
+                response.message.tool_calls,
                 run_context=state.to_context(),
             )
             await sessions.append_tool_outcomes(state, outcomes)
