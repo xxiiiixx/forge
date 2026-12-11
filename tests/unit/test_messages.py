@@ -1,6 +1,6 @@
 """统一消息协议的单元测试。"""
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
@@ -12,7 +12,7 @@ from forge.models import Message, MessageRole, ToolCall
 def test_message_generates_id_and_utc_timestamp() -> None:
     message = Message(role=MessageRole.USER, content="你好")
     assert isinstance(message.id, UUID)
-    assert message.created_at.tzinfo == timezone.utc
+    assert message.created_at.tzinfo == UTC
 
 
 def test_message_accepts_role_string() -> None:
@@ -59,7 +59,7 @@ def test_naive_datetime_is_rejected() -> None:
 def test_aware_datetime_is_normalized_to_utc() -> None:
     timestamp = datetime(2026, 1, 1, 8, tzinfo=timezone(timedelta(hours=8)))
     message = Message(role=MessageRole.USER, content="你好", created_at=timestamp)
-    assert message.created_at == datetime(2026, 1, 1, tzinfo=timezone.utc)
+    assert message.created_at == datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def test_message_is_immutable() -> None:
