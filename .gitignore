@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environments and local configuration
+.venv/
+.env
+.env.*
+!.env.example
+
+# Build artifacts
+build/
+dist/
+
+# Local application data
+.forge/
+data/
+*.sqlite3
+*.db
+
+# Frontend
+node_modules/
+dist/
+.vite/
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
