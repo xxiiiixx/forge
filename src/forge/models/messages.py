@@ -41,6 +41,10 @@ class Message(BaseModel):
         default=None,
         description="工具消息对应的 Forge 内部工具调用标识，仅 role=tool 时使用",
     )
+    is_error: bool = Field(
+        default=False,
+        description="工具消息是否表示执行失败，仅 role=tool 时使用",
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(timezone.utc),
         description="带时区的消息创建时间，统一转换为 UTC",
@@ -61,6 +65,8 @@ class Message(BaseModel):
             raise ValueError(f"role={self.role.value} 时 content 不能为空")
 
         if self.role == MessageRole.TOOL:
+            if self.content is None:
+                raise ValueError("role=tool 时必须提供 content")
             if not self.name or not self.name.strip():
                 raise ValueError("role=tool 时必须提供非空 name")
             if self.tool_call_id is None:
@@ -70,6 +76,8 @@ class Message(BaseModel):
         else:
             if self.name is not None or self.tool_call_id is not None:
                 raise ValueError("name 和 tool_call_id 只能用于 role=tool 的消息")
+            if self.is_error:
+                raise ValueError("is_error 只能用于 role=tool 的消息")
 
         if self.role != MessageRole.ASSISTANT and self.tool_calls:
             raise ValueError("tool_calls 只能用于 role=assistant 的消息")

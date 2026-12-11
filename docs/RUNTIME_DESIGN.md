@@ -72,6 +72,7 @@ Forge 使用自己的消息协议，不直接把 OpenAI、Anthropic 等模型供
 | `tool_calls` | ToolCall 元组 | 仅 assistant 消息使用；按模型返回顺序保存，可以包含多个调用 |
 | `name` | 可选字符串 | 仅工具消息使用，表示工具名称 |
 | `tool_call_id` | 可选 UUID | 仅工具消息使用，关联 Forge 内部生成的工具调用标识 |
+| `is_error` | 布尔值 | 仅工具消息使用，表示该结果是否为执行失败 |
 | `created_at` | 带时区的日期时间 | 默认使用当前 UTC 时间；输入的其他时区会转换为 UTC |
 
 #### 3.2.2 校验规则
@@ -80,7 +81,8 @@ Forge 使用自己的消息协议，不直接把 OpenAI、Anthropic 等模型供
 - `system` 和 `user` 消息必须提供 `content`，但允许空字符串由上层业务策略进一步判断。
 - `assistant` 消息允许 `content` 为空，以兼容只包含结构化工具调用的模型响应；可以包含零个或多个 `tool_calls`。
 - `tool_calls` 只能出现在 `assistant` 消息中，其他角色不得携带工具调用。
-- `tool` 消息必须同时提供非空的 `name` 和 `tool_call_id`；`tool_call_id` 使用对应 ToolCall 的内部 UUID。
+- `tool` 消息必须提供 `content`、非空的 `name` 和 `tool_call_id`；`tool_call_id` 使用对应 ToolCall 的内部 UUID。
+- `is_error` 仅用于 `tool` 消息，默认值为 `false`；其他角色不得将其设为 `true`。
 - 非 `tool` 消息不得设置 `name` 或 `tool_call_id`。
 - 时间必须包含时区；不接受无时区时间。
 - 拒绝协议中未定义的字段，避免供应商私有字段渗入内部协议。
@@ -133,9 +135,55 @@ ToolCall 只描述模型提出的调用请求，不描述工具是否已经执�
 #### 3.3.4 与消息及执行结果的关联
 
 - 一条 assistant 消息可以包含多个 ToolCall，顺序与模型响应中的调用顺序一致。
-- 每个工具结果消息的 `tool_call_id` 使用对应 ToolCall 的内部 `id`，而不是供应商的 `source_id`。
-- 工具结果消息的 `name` 应与对应 ToolCall 的 `name` 一致。
-- 工具调用的执行状态属于运行时对象，不属于 ToolCall；具体执行结果由后续定义的 ToolResult 协议承载。
+- 每个工具结果的 `tool_call_id` 使用对应 ToolCall 的内部 `id`，而不是供应商的 `source_id`。
+- 工具结果的 `name` 应与对应 ToolCall 的 `name` 一致。
+- 工具调用的执行状态属于运行时对象，不属于 ToolCall；执行结果由 ToolResult 协议承载。
+
+### 3.4 工具结果协议
+
+ToolResult 描述一次工具调用的最终结果，不负责记录执行过程。第一版只支持文本结果，并将成功与失败设计为互斥结构。
+
+#### 3.4.1 结构化错误 ToolError
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| `code` | 字符串 | 稳定、机器可读的错误代码，使用小写字母、数字和下划线 |
+| `message` | 字符串 | 经过脱敏处理、可供模型理解的错误描述 |
+
+错误代码应表达错误类别，例如 `permission_denied`、`not_found`、`tool_timeout` 和 `tool_execution_error`。错误代码是协议标识，不应包含动态错误详情。
+
+ToolError 不应携带原始异常对象、堆栈、环境变量、密钥或其他敏感信息。负责创建 ToolError 的执行层必须先对错误信息进行筛选和脱敏。
+
+#### 3.4.2 ToolResult 字段
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| `tool_call_id` | UUID | 对应 ToolCall 的 Forge 内部唯一标识 |
+| `name` | 字符串 | 实际执行的工具名称，必须与对应 ToolCall 一致 |
+| `content` | 可选字符串 | 成功时的文本结果；允许空字符串 |
+| `error` | 可选 ToolError | 失败时的结构化错误 |
+
+ToolResult 必须且只能包含以下两种形式之一：
+
+- 成功：`content` 不为空值，`error` 为空值。空字符串仍然表示成功。
+- 失败：`content` 为空值，`error` 包含有效的 ToolError。
+
+不允许两者都为空，也不允许两者同时存在。ToolResult 不包含执行状态、开始时间、结束时间、耗时、退出码或重试次数；这些信息属于后续的 ToolExecution。
+
+#### 3.4.3 与工具消息的转换约定
+
+ToolResult 转换为 `Message(role=tool)` 时，使用以下映射：
+
+| Message 字段 | 成功结果 | 失败结果 |
+|---|---|---|
+| `name` | ToolResult.name | ToolResult.name |
+| `tool_call_id` | ToolResult.tool_call_id | ToolResult.tool_call_id |
+| `content` | ToolResult.content | ToolError 的 JSON 文本，保留 `code` 和 `message` |
+| `is_error` | `false` | `true` |
+
+失败结果的 `content` 使用 JSON 文本承载结构化错误，避免在传给模型时丢失错误代码；`is_error` 则保留明确的错误语义。消息转换层应使用稳定的 JSON 序列化方式。
+
+ToolResult 的数据模型本身不负责执行该转换，也不负责校验它与历史 ToolCall 的对应关系。运行时调度器必须验证 `tool_call_id` 和 `name` 与原始调用一致。
 
 运行时仍不得信任模型提供的工具名称或参数。调度前必须检查工具是否注册、按工具声明校验参数，并执行权限判断。
 
