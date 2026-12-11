@@ -1,6 +1,6 @@
 """定义与模型供应商无关的统一消息协议。"""
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
@@ -46,7 +46,7 @@ class Message(BaseModel):
         description="工具消息是否表示执行失败，仅 role=tool 时使用",
     )
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc),
+        default_factory=lambda: datetime.now(UTC),
         description="带时区的消息创建时间，统一转换为 UTC",
     )
 
@@ -56,7 +56,7 @@ class Message(BaseModel):
         """拒绝无时区时间，并将有效时间统一转换为 UTC。"""
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("created_at 必须包含时区信息")
-        return value.astimezone(timezone.utc)
+        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def validate_role_fields(self) -> "Message":
