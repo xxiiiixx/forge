@@ -38,7 +38,7 @@ AgentRuntime（智能体运行时）
 | `session_id` | 所属会话标识 |
 | `project_id` | 已授权的项目或工作区标识 |
 | `status` | 排队中、运行中、等待中、已完成、失败、已取消或已中断 |
-| `messages` | 规范化后的对话历史 |
+| `message_cursor` | 该运行在所属会话消息流中最后一个已关联的消息序号 |
 | `plan` | 可选的结构化任务计划及步骤状态 |
 | `step_count` | 已消耗的模型轮数 |
 | `token_usage` | 可获取时记录输入和输出 Token 用量 |
@@ -48,6 +48,8 @@ AgentRuntime（智能体运行时）
 | `created_at` / `updated_at` | 创建和更新时间 |
 
 持久化状态必须使用带版本号的数据结构。不得使用 pickle 将任意 Python 对象作为长期存储格式。
+
+RunState 不嵌入完整消息历史，消息由独立的 MessageStore 持久化。MessageStore 以 `session_id + sequence` 作为会话内的消息排序与唯一定位依据，并为每条消息记录全局唯一的 `message_id` 和所属 `run_id`。`sequence` 必须在数据库事务中分配，保证同一会话内严格递增且不会因并发写入产生重复值；`run_id` 应建立索引，以便读取单次运行的消息。RunState 通过 `message_cursor` 记录该运行已关联的消息位置。
 
 ### 3.2 消息协议
 
@@ -129,6 +131,8 @@ ToolCall 只描述模型提出的调用请求，不描述工具是否已经执�
 - 内部调度、权限审批、执行结果关联和后续恢复只使用 Forge 的 `id`，不依赖 `source_id`。
 - `name` 必须是非空工具名称；工具是否已注册由 ToolRegistry 在调度阶段检查。
 - `arguments` 必须是 JSON 对象。模型供应商若以 JSON 字符串返回参数，适配器必须先解析并校验，再创建 ToolCall。
+- ToolCall 创建后，`arguments` 中的对象和数组必须递归不可变；序列化时再转换为标准 JSON 字典和列表，避免审批或调度期间参数被意外篡改。
+- 拒绝非有限浮点数，避免 JSON 序列化时将其悄悄转换为 `null`。
 - 拒绝协议中未定义的字段，避免供应商私有数据进入核心协议。
 - ToolCall 不包含执行状态、开始时间、结束时间、退出码或执行结果。
 

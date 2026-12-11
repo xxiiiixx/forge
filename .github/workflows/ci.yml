@@ -1,0 +1,43 @@
+name: 质量检查
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-lint:
+    name: 测试与静态检查
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+
+      - name: 配置 uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: 安装项目及开发依赖
+        run: uv sync --dev
+
+      - name: 运行完整测试套件
+        run: uv run pytest -q
+
+      - name: 运行 Ruff 检查
+        run: uv run ruff check .
+
+      - name: 检查 Python 编译
+        run: uv run python -m compileall -q src tests
