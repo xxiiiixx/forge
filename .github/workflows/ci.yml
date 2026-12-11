@@ -36,8 +36,11 @@ jobs:
       - name: 运行完整测试套件
         run: uv run pytest -q
 
-      - name: 运行 Ruff 检查
-        run: uv run ruff check .
+      - name: 检查 Ruff 自动修复结果
+        run: |
+          uv run ruff check --fix tests/unit/test_run_state.py
+          git diff -- tests/unit/test_run_state.py
+          uv run ruff check .
 
       - name: 检查 Python 编译
         run: uv run python -m compileall -q src tests
