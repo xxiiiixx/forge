@@ -423,7 +423,7 @@ def test_state_rejects_inconsistent_waiting_snapshot() -> None:
 
 def test_state_rejects_finished_timestamp_for_non_terminal_status() -> None:
     with pytest.raises(ValidationError, match="非终态"):
-        make_state(finished_at=STARTED)
+        make_state(finished_at=STARTED, updated_at=STARTED)
 
 
 def test_retry_run_must_have_a_distinct_run_id() -> None:
