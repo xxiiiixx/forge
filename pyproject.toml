@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "一个本地优先的通用智能体框架，第一阶段专注于软件工程。"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pydantic>=2.10,<3.0",
+]
 
 [dependency-groups]
 dev = [
