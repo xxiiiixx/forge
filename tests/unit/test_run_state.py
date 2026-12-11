@@ -1,6 +1,6 @@
 """运行任务状态模型与状态机的单元测试。"""
 
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -402,7 +402,7 @@ def test_terminal_run_cannot_transition_again() -> None:
 
 
 def test_state_timestamps_are_normalized_to_utc() -> None:
-    local_created = datetime(2026, 12, 11, 18, 0, tzinfo=timezone(timedelta(hours=8)))
+    local_created = datetime.fromisoformat("2026-12-11T18:00:00+08:00")
     state = make_state(created_at=local_created)
 
     assert state.created_at == CREATED
