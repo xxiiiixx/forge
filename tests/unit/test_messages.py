@@ -1,12 +1,12 @@
 """统一消息协议的单元测试。"""
 
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from pydantic import ValidationError
 
-from forge.models import Message, MessageRole
+from forge.models import Message, MessageRole, ToolCall
 
 
 def test_message_generates_id_and_utc_timestamp() -> None:
@@ -40,15 +40,16 @@ def test_tool_message_requires_name_and_tool_call_id() -> None:
     with pytest.raises(ValidationError):
         Message(role=MessageRole.TOOL, content="结果")
 
+    call_id = uuid4()
     message = Message(
         role=MessageRole.TOOL,
         content="执行完成",
         name="filesystem.read_file",
-        tool_call_id="call_123",
+        tool_call_id=call_id,
     )
 
     assert message.name == "filesystem.read_file"
-    assert message.tool_call_id == "call_123"
+    assert message.tool_call_id == call_id
 
 
 def test_tool_fields_are_rejected_for_non_tool_messages() -> None:
@@ -87,3 +88,46 @@ def test_message_is_json_serializable() -> None:
     assert data["id"] == str(message.id)
     assert data["role"] == "user"
     assert data["created_at"].endswith("Z")
+
+
+def test_assistant_message_can_contain_multiple_tool_calls() -> None:
+    first = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    second = ToolCall(name="filesystem.list_dir", arguments={"path": "src"})
+
+    message = Message(role=MessageRole.ASSISTANT, tool_calls=(first, second))
+
+    assert message.content is None
+    assert len(message.tool_calls) == 2
+    assert message.tool_calls[0].id == first.id
+
+
+def test_non_assistant_message_cannot_contain_tool_calls() -> None:
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+
+    with pytest.raises(ValidationError, match="只能用于 role=assistant"):
+        Message(role=MessageRole.USER, content="你好", tool_calls=(call,))
+
+
+def test_message_tool_call_id_uses_internal_uuid() -> None:
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    message = Message(
+        role=MessageRole.TOOL,
+        content="文件内容",
+        name=call.name,
+        tool_call_id=call.id,
+    )
+
+    assert message.tool_call_id == call.id
+
+
+def test_tool_message_cannot_contain_tool_calls() -> None:
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+
+    with pytest.raises(ValidationError, match="不能包含 tool_calls"):
+        Message(
+            role=MessageRole.TOOL,
+            content="结果",
+            name=call.name,
+            tool_call_id=call.id,
+            tool_calls=(call,),
+        )
