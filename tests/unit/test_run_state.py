@@ -1,6 +1,6 @@
 """运行任务状态模型与状态机的单元测试。"""
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, UTC
 from decimal import Decimal
 from uuid import UUID, uuid4
 
