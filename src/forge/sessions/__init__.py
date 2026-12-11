@@ -1,1 +1,1 @@
-"""Session, run, and checkpoint management."""
+"""会话、运行任务与检查点管理。"""

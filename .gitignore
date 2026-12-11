@@ -1,4 +1,4 @@
-# Python
+# Python 缓存与构建产物
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -6,28 +6,28 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
-# Environments and local configuration
+# 虚拟环境与本地配置
 .venv/
 .env
 .env.*
 !.env.example
 
-# Build artifacts
+# 打包产物
 build/
 dist/
 
-# Local application data
+# 本地应用数据
 .forge/
 data/
 *.sqlite3
 *.db
 
-# Frontend
+# 前端依赖与构建产物
 node_modules/
 dist/
 .vite/
 
-# IDE / OS
+# 编辑器与操作系统文件
 .DS_Store
 .idea/
 .vscode/

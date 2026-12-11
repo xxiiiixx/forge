@@ -1,1 +1,1 @@
-"""Typed runtime events and event publishing."""
+"""运行时事件类型与事件发布。"""

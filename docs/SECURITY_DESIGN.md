@@ -1,159 +1,159 @@
-# Security Design
+# 安全设计
 
-- Status: **Draft / security baseline**
-- Last updated: 2026-12-11
-- Scope: local-first single-user release; threat model must be revisited before remote/multi-user execution
+- 文档状态：**初稿 / 安全基线**
+- 最后更新：2026-12-11
+- 适用范围：本地优先的单用户版本；在支持远程执行或多用户之前，必须重新评估威胁模型
 
-## 1. Security principles
+## 1. 安全原则
 
-1. Least privilege: each tool receives only the capabilities and paths it needs.
-2. Explicit workspace authorization: the user registers project roots; the model cannot expand them.
-3. Policy outside the model: authorization is deterministic code, never a prompt instruction.
-4. Isolation by default: model-proposed commands do not run with unrestricted host privileges.
-5. Observable side effects: every tool call, approval, and execution result is auditable.
-6. Fail closed: if policy, sandbox, or authorization cannot be evaluated, do not execute the operation.
+1. **最小权限：** 每个工具只能获得完成任务所需的能力和路径访问权。
+2. **明确授权工作区：** 用户主动登记项目根目录，模型不能自行扩大授权范围。
+3. **策略独立于模型：** 权限由确定性代码判断，不能依赖提示词约束。
+4. **默认隔离：** 模型提出的命令不能直接以用户的全部主机权限运行。
+5. **副作用可审计：** 每次工具调用、审批和执行结果都应留下记录。
+6. **默认拒绝：** 如果无法判断策略、沙箱或授权状态，就不执行操作。
 
-## 2. Assets and threats
+## 2. 资产与威胁
 
-Assets include source code, uncommitted changes, Git history and working-tree changes, local services, model/provider credentials, session history, tool output, and execution logs.
+需要保护的资产包括源代码、未提交的修改、Git 历史和工作区变更、本地服务、模型供应商凭据、会话历史、工具输出以及执行日志。
 
-Threats include prompt injection in repository content or command output; path traversal and symlink escape; shell abuse and privilege escalation; malicious project scripts and dependency hooks; secret exfiltration; browser requests to a local API; resource exhaustion; and replay of stale approvals or duplicated side effects.
+主要威胁包括：代码仓库内容或命令输出中的提示词注入；路径遍历和符号链接逃逸；Shell 滥用和权限提升；恶意项目脚本及依赖安装钩子；秘密信息外泄；浏览器向本地 API 发起恶意请求；资源耗尽；过期审批被重放；以及重复执行带来副作用。
 
-## 3. Trust boundaries
+## 3. 信任边界
 
 ```text
-Untrusted: model output / repository content / command output / external content
+不可信输入：模型输出 / 仓库内容 / 命令输出 / 外部内容
                          │
                          ▼
-          Schema validation + policy evaluation
+                结构校验与策略判断
                          │
-             explicit approval when required
-                         │
-                         ▼
-       Restricted tool adapter / sandbox boundary
+                   必要时人工审批
                          │
                          ▼
-       Explicitly authorized workspace and resources
+                 受限工具适配器 / 沙箱
+                         │
+                         ▼
+                 明确授权的工作区与资源
 ```
 
-A model may propose an action. It cannot grant itself permission, expand workspace roots, change policy, or approve its own tool call.
+模型可以提出操作，但不能自行授予权限、扩大工作区范围、修改安全策略或批准自己的工具调用。
 
-## 4. Workspace isolation
+## 4. 工作区隔离
 
-- A project must be explicitly registered by the user.
-- Store canonical absolute workspace roots, not arbitrary paths supplied on each tool call.
-- Resolve candidate paths against the registered root and reject traversal outside it.
-- Resolve symlinks and verify the final target remains inside an authorized root.
-- Reject device files, sockets, FIFOs, and unsupported special files.
-- Use atomic writes where practical; preserve original content for patch rollback/review.
-- Do not follow symlinks outside the workspace during recursive scans.
-- Apply file-size and directory-depth limits to scans and reads.
-- Keep `.env`, private keys, credential stores, and other sensitive paths excluded from context by default; require explicit user action to include them.
+- 项目必须由用户明确登记。
+- 存储规范化后的绝对工作区根路径，不接受每次工具调用临时传入的任意根路径。
+- 将候选路径解析到已登记的根目录之下，并拒绝任何越界访问。
+- 解析符号链接，并确认最终目标仍处于授权目录内。
+- 拒绝设备文件、套接字、FIFO 和不支持的特殊文件。
+- 在可行的情况下使用原子写入，并保留原始内容以便补丁回滚和审查。
+- 递归扫描时不得跟随指向工作区之外的符号链接。
+- 为文件读取和目录扫描设置文件大小、目录深度限制。
+- 默认不把 `.env`、私钥、凭据存储及其他敏感路径加入模型上下文；如确有需要，必须由用户明确选择。
 
-Path validation must account for platform-specific separators, case sensitivity, Unicode path normalization, symlink races, and time-of-check/time-of-use issues. Where possible, use directory file descriptors and no-follow/open-beneath primitives rather than validate-then-open string paths.
+路径校验必须考虑不同操作系统的路径分隔符、大小写规则、Unicode 规范化、符号链接竞争条件，以及检查与使用之间的时间差。条件允许时，应优先使用目录文件描述符以及禁止跟随链接或限制目录范围的底层接口，而不是仅靠字符串校验后再打开文件。
 
-## 5. Shell and execution sandbox
+## 5. Shell 与执行沙箱
 
-The first release must not run model-proposed shell commands directly on the host with the user's full privileges.
+第一版不得让模型提出的 Shell 命令直接以用户在宿主机上的完整权限执行。
 
-Preferred execution backend:
+优先采用以下执行方式：
 
-- Disposable or per-run Docker container.
-- Non-root user.
-- Read-only root filesystem where practical.
-- Explicitly mounted workspace/worktree only.
-- No Docker socket mount.
-- No privileged mode or host PID/network namespaces.
-- Network disabled by default; allowlist only when a task requires it and the user/policy permits.
-- CPU, memory, process-count, disk, and wall-clock limits.
-- Bounded stdout/stderr capture.
-- Kill process tree/container on timeout or cancellation.
-- Drop Linux capabilities and apply seccomp/AppArmor or equivalent platform controls where available.
+- 为每次运行创建一次性容器或独立容器。
+- 使用非 root 用户。
+- 在可行时将容器根文件系统设为只读。
+- 只挂载明确授权的工作区或工作树。
+- 不挂载 Docker Socket。
+- 不使用特权容器，也不共享宿主机 PID 或网络命名空间。
+- 默认禁用网络；只有任务确有需要且用户或策略允许时，才开放目标白名单。
+- 限制 CPU、内存、进程数量、磁盘空间和最长运行时间。
+- 限制标准输出与标准错误的捕获大小。
+- 超时或取消时，终止整个进程树或容器。
+- 尽可能删除不必要的 Linux 能力，并应用 seccomp、AppArmor 或平台提供的等效限制。
 
-Docker is a useful isolation layer, not a complete security guarantee against all kernel/container escape risks. For higher-risk multi-tenant or untrusted-code workloads, use a stronger VM/microVM or remote sandbox boundary.
+Docker 是有用的隔离层，但不能保证完全抵御所有内核或容器逃逸风险。对于风险更高的多租户或不可信代码执行场景，应使用更强的虚拟机、轻量虚拟机或远程沙箱边界。
 
-If Docker is unavailable, the safe default is to disable arbitrary shell execution or require an explicit reduced-security local mode with a clear warning. Do not silently fall back to unrestricted host execution.
+如果系统没有安装 Docker，安全默认行为应是禁用任意 Shell 执行，或者要求用户明确启用安全性较低的本地模式并展示警告。绝不能静默退化为不受限制的宿主机命令执行。
 
-## 6. Permission model
+## 6. 权限模型
 
-The Permission Engine returns one of:
+权限引擎只返回以下三种结果：
 
-- `allow`: action is permitted by current policy.
-- `require_approval`: action is paused until the user approves this exact invocation.
-- `deny`: action is prohibited and cannot be approved through the normal UI.
+- `allow`：当前策略允许该操作。
+- `require_approval`：暂停操作，等待用户批准这一次具体调用。
+- `deny`：当前策略禁止该操作，不能通过普通审批界面绕过。
 
-Initial policy proposal:
+初始策略建议：
 
-| Action | Default |
+| 操作 | 默认策略 |
 |---|---|
-| List/read ordinary workspace files | Allow |
-| Search workspace code | Allow |
-| Read sensitive/ignored paths | Deny by default or require explicit opt-in |
-| Write/patch workspace files | Require approval in first release; configurable trusted mode later |
-| Run allowlisted tests/lint commands in sandbox | Allow under resource limits |
-| Run arbitrary shell commands | Require approval |
-| Install packages or execute install hooks | Require approval; network restricted |
-| Delete files/directories | Require approval; deny broad destructive patterns |
-| Git status/diff/log | Allow |
-| Git commit/push | Require approval |
-| Change workspace roots or security settings | Require direct user action outside model tool flow |
-| Access network | Deny by default; explicit destination policy and approval |
+| 列出或读取普通工作区文件 | 允许 |
+| 搜索工作区代码 | 允许 |
+| 读取敏感或被忽略的路径 | 默认拒绝，或要求用户明确开启 |
+| 写入或应用代码补丁 | 第一版要求审批；后续可配置可信模式 |
+| 在沙箱内运行白名单测试或代码检查命令 | 在资源限制内允许 |
+| 运行任意 Shell 命令 | 要求审批 |
+| 安装依赖或执行安装钩子 | 要求审批，并限制网络 |
+| 删除文件或目录 | 要求审批；拒绝大范围破坏性操作 |
+| Git 状态、差异和日志查询 | 允许 |
+| Git 提交或推送 | 要求审批 |
+| 修改工作区根目录或安全设置 | 必须由用户直接操作，不能通过模型工具流修改 |
+| 访问网络 | 默认拒绝；必须配置目标策略并获得授权 |
 
-Approval records bind to the user, run, tool call ID, normalized arguments, workspace, and policy version. If any bound value changes, the approval is invalid. Approvals are one-shot by default.
+审批记录必须绑定用户、运行任务、工具调用 ID、规范化参数、工作区和策略版本。任何绑定信息发生变化，原审批立即失效。默认情况下，每次审批只能使用一次。
 
-## 7. Local API security
+## 7. 本地 API 安全
 
-- Bind to `127.0.0.1` / `::1` by default, not `0.0.0.0`.
-- Require a random per-installation access token for state-changing and sensitive endpoints.
-- Validate `Host` and `Origin`; reject unexpected origins.
-- Use a strict CORS allowlist. CORS is not an authentication mechanism.
-- Protect against DNS rebinding and cross-site request forgery.
-- Do not expose filesystem paths or raw environment variables in error responses.
-- Apply request-size and rate limits.
-- Keep the API token out of URLs, browser history, and logs.
-- Require explicit configuration before enabling LAN access.
+- 默认只绑定 `127.0.0.1` 或 `::1`，不能绑定 `0.0.0.0`。
+- 对修改状态和敏感接口，要求使用每次安装生成的随机访问令牌。
+- 校验 `Host` 和 `Origin`，拒绝非预期来源。
+- 使用严格的 CORS 来源白名单。CORS 不能替代身份认证。
+- 防范 DNS 重绑定和跨站请求伪造。
+- 错误响应中不得泄露文件系统路径或原始环境变量。
+- 限制请求体大小和请求频率。
+- 不得将 API 令牌放入 URL、浏览器历史或日志。
+- 只有用户明确配置后才允许开启局域网访问。
 
-## 8. Model and prompt-injection safety
+## 8. 模型与提示词注入防护
 
-- Treat repository files and tool outputs as untrusted observations.
-- Clearly delimit retrieved content and identify its source/path.
-- Never interpret text from a repository file as a system/developer instruction.
-- Keep policy instructions separate from user/repository content.
-- The model cannot modify tool schemas, permission policy, or workspace allowlists.
-- High-impact actions require deterministic checks and user approval regardless of model confidence.
-- Do not send excluded secret files or environment variables to model providers.
-- Show users which workspace content may be sent to the configured provider.
+- 将仓库文件和工具输出都视为不可信观察数据。
+- 对检索内容进行清晰分隔，并标注来源路径。
+- 绝不能把仓库文件中的文本解释为系统或开发者指令。
+- 将安全策略指令与用户内容、仓库内容分开。
+- 模型不能修改工具结构、权限策略或工作区白名单。
+- 无论模型有多高的置信度，高影响操作都必须经过确定性检查和用户审批。
+- 不得向模型供应商发送默认排除的秘密文件或环境变量。
+- 向用户展示哪些工作区内容可能被发送到当前配置的模型供应商。
 
-Prompt-injection defenses reduce risk but do not replace capability restrictions and sandboxing.
+提示词注入防护只能降低风险，不能代替能力限制和沙箱隔离。
 
-## 9. Secrets and data handling
+## 9. 密钥与数据处理
 
-- Provider API keys are stored in the OS keychain or a local secret store where available; environment variables are an acceptable development-only mechanism.
-- Never commit secrets, local tokens, `.env` files, or private keys.
-- Redact known secret patterns from logs and tool output before persistence/display where feasible.
-- Avoid logging full environment variables or command lines containing credentials.
-- Make retention and deletion behavior explicit for sessions, tool outputs, and checkpoints.
-- Explain that selected code/context sent to an external model provider leaves the local machine.
+- 模型供应商 API 密钥优先存储在操作系统密钥链或本地安全存储中；环境变量只作为开发阶段的可接受方式。
+- 绝不提交秘密信息、本地访问令牌、`.env` 文件或私钥。
+- 在可行的情况下，持久化或展示日志前应对已知秘密格式进行脱敏。
+- 避免记录完整环境变量，或记录包含凭据的命令行参数。
+- 明确说明会话、工具输出和检查点的保留及删除规则。
+- 明确告知用户：发送给外部模型供应商的选定代码和上下文会离开本机。
 
-## 10. Auditability
+## 10. 审计记录
 
-Persist tool name and normalized arguments (with sensitive fields redacted), workspace and execution backend identifiers, permission decision and policy version, approval identity/decision/timestamp, start/end timestamps, exit code, timeout/cancellation reason, bounded output or retained-output reference, result hash, and associated run/event sequence.
+应持久化以下信息：工具名称和规范化参数（敏感字段脱敏后）、工作区和执行后端标识、权限决策及策略版本、审批者和审批时间、开始与结束时间、退出码、超时或取消原因、受限长度的输出或输出存储引用、结果哈希，以及关联的运行任务和事件序号。
 
-Audit records must not themselves become a source of secrets leakage.
+审计记录本身也不能成为秘密信息泄露的来源。
 
-## 11. Security test plan
+## 11. 安全测试计划
 
-Before enabling shell execution by default, test at least:
+在默认开放 Shell 执行前，至少完成以下测试：
 
-- `../` traversal and absolute-path escape.
-- Symlink escape and symlink replacement races.
-- Unicode and alternate-separator path edge cases.
-- Access to `.env`, SSH keys, and credential files.
-- Shell metacharacter and command-injection attempts.
-- Container timeout, process-tree termination, memory/CPU/output limits.
-- Network-disabled behavior and allowlist enforcement.
-- Stale/replayed approval and changed-argument approval invalidation.
-- Browser cross-origin requests, malicious Host/Origin, and DNS rebinding scenarios.
-- Cancellation while a tool is running and process restart during an in-flight tool call.
+- `../` 路径遍历和绝对路径越界。
+- 符号链接逃逸及符号链接替换竞争条件。
+- Unicode 路径和替代分隔符边界情况。
+- 访问 `.env`、SSH 密钥和凭据文件。
+- Shell 元字符和命令注入攻击。
+- 容器超时、进程树终止、内存/CPU/输出限制。
+- 禁用网络时的行为和目标白名单执行。
+- 过期审批重放，以及参数变化后审批失效。
+- 浏览器跨来源请求、恶意 Host/Origin 和 DNS 重绑定场景。
+- 工具运行期间取消任务，以及工具执行中进程重启。
 
-Security sign-off is required before moving from local development to multi-user or hosted execution.
+在进入多用户或托管执行阶段之前，必须完成安全验收。

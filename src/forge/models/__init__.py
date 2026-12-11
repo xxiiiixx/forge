@@ -1,1 +1,1 @@
-"""Provider-neutral model adapters and message types."""
+"""模型适配器与统一消息类型。"""

@@ -1,1 +1,1 @@
-"""Agent runtime and execution loop."""
+"""智能体运行循环与任务执行控制。"""

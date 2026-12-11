@@ -1,1 +1,1 @@
-"""Context construction, budgeting, and compaction."""
+"""上下文构建、预算管理与历史压缩。"""

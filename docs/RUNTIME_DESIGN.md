@@ -1,66 +1,68 @@
-# Agent Runtime Design
+# 智能体运行时设计
 
-- Status: **Draft / initial protocol proposal**
-- Last updated: 2026-12-11
-- Scope: single-agent runtime, tool execution, streaming events, pause/resume
+- 文档状态：**初稿 / 协议设计提案**
+- 最后更新：2026-12-11
+- 适用范围：单智能体运行循环、工具执行、事件流、暂停与恢复
 
-## 1. Design objectives
+## 1. 设计目标
 
-The runtime is the product's core. It must be provider-agnostic, testable without a web server, observable, cancellable, bounded, and recoverable. The first implementation is a single-agent loop; subagents and multi-agent scheduling are deferred.
+运行时是整个产品的核心。它必须与模型供应商解耦，可以脱离 Web 服务单独测试，具备可观测性，支持取消，能够强制执行资源限制，并且可以从持久化状态中恢复。
 
-## 2. Runtime boundaries
+第一版只实现单智能体循环，子智能体和多智能体调度暂不纳入首个版本。
+
+## 2. 运行时边界
 
 ```text
-AgentRuntime
-  ├── ModelAdapter
-  ├── ContextEngine
-  ├── ToolRegistry
-  ├── ToolDispatcher
-  │     └── PermissionEngine
-  ├── SessionManager
-  ├── EventPublisher
-  └── Budget / StopController
+AgentRuntime（智能体运行时）
+  ├── ModelAdapter（模型适配器）
+  ├── ContextEngine（上下文引擎）
+  ├── ToolRegistry（工具注册表）
+  ├── ToolDispatcher（工具调度器）
+  │     └── PermissionEngine（权限引擎）
+  ├── SessionManager（会话管理器）
+  ├── EventPublisher（事件发布器）
+  └── Budget / StopController（预算与停止控制器）
 ```
 
-The runtime coordinates these interfaces but does not implement filesystem, shell, Git, or HTTP operations itself.
+运行时负责协调这些接口，但不直接实现文件系统、Shell、Git 或 HTTP 操作。
 
-## 3. Core data model
+## 3. 核心数据模型
 
-### 3.1 Run state
+### 3.1 运行状态
 
-A run should have an explicit, serializable state. The initial conceptual fields are:
+每次运行都应具有明确且可序列化的状态。初步字段如下：
 
-| Field | Meaning |
+| 字段 | 含义 |
 |---|---|
-| `run_id` | Unique execution identifier |
-| `session_id` | Parent conversation/work session |
-| `project_id` | Authorized project/workspace |
-| `status` | queued, running, waiting, completed, failed, cancelled, interrupted |
-| `messages` | Normalized conversation history |
-| `plan` | Optional structured task plan and step statuses |
-| `step_count` | Number of model turns consumed |
-| `token_usage` | Input/output token accounting when available |
-| `budget` | Step, time, token, and tool-output limits |
-| `pending_approvals` | Tool calls awaiting user decision |
-| `checkpoint_seq` | Monotonic checkpoint sequence |
-| `created_at` / `updated_at` | Timestamps |
+| `run_id` | 运行任务的唯一标识 |
+| `session_id` | 所属会话标识 |
+| `project_id` | 已授权的项目或工作区标识 |
+| `status` | 排队中、运行中、等待中、已完成、失败、已取消或已中断 |
+| `messages` | 规范化后的对话历史 |
+| `plan` | 可选的结构化任务计划及步骤状态 |
+| `step_count` | 已消耗的模型轮数 |
+| `token_usage` | 可获取时记录输入和输出 Token 用量 |
+| `budget` | 步骤、时长、Token 和工具输出限制 |
+| `pending_approvals` | 正在等待用户决策的工具调用 |
+| `checkpoint_seq` | 单调递增的检查点序号 |
+| `created_at` / `updated_at` | 创建和更新时间 |
 
-Persisted state must use versioned schemas. Do not pickle arbitrary Python objects as the durable format.
+持久化状态必须使用带版本号的数据结构。不得使用 pickle 将任意 Python 对象作为长期存储格式。
 
-### 3.2 Message protocol
+### 3.2 消息协议
 
-Normalize provider messages into a small internal protocol:
+将不同模型供应商的消息统一为一套内部协议：
 
-- `system`: runtime-owned instructions and policy context.
-- `user`: user task or clarification.
-- `assistant`: model text and/or tool-call proposals.
-- `tool`: result for a specific tool call.
+- `system`：由运行时维护的指令和策略上下文。
+- `user`：用户任务或补充说明。
+- `assistant`：模型文本和/或工具调用提案。
+- `tool`：对应某个工具调用的执行结果。
 
-Every tool call has a stable `tool_call_id`, tool name, validated arguments, and lifecycle status. Provider-specific payloads may be retained as opaque metadata for debugging, but must not become the canonical persistence format.
+每个工具调用都必须具有稳定的 `tool_call_id`、工具名称、经过校验的参数和生命周期状态。供应商专属数据可以作为不透明元数据保留用于调试，但不能成为规范的持久化协议。
 
-### 3.3 Tool call protocol
+### 3.3 工具调用协议
 
-Conceptual shape:
+概念结构如下：
 
 ```json
 {
@@ -70,11 +72,11 @@ Conceptual shape:
 }
 ```
 
-The runtime must not trust model-provided IDs, names, or arguments. It validates the name against the registry, validates arguments against the tool's schema, creates/normalizes an internal call ID, and authorizes the operation before execution.
+运行时不得信任模型提供的调用 ID、工具名称或参数。必须先根据注册表检查工具名称，再根据工具声明的结构校验参数，由运行时生成或规范化内部调用 ID，最后在执行前完成权限判断。
 
-## 4. Agent loop
+## 4. 智能体执行循环
 
-Conceptual algorithm (not production code):
+以下为概念算法，并非可直接用于生产环境的完整实现：
 
 ```python
 async def run(run_id):
@@ -107,86 +109,86 @@ async def run(run_id):
     return await sessions.load_run(run_id)
 ```
 
-The implementation must also handle cancellation, provider errors, malformed responses, budget exhaustion, approval pauses, timeouts, and process interruption.
+实际实现还必须处理取消、模型供应商错误、格式异常的响应、预算耗尽、审批暂停、执行超时和进程中断。
 
-## 5. Tool dispatch lifecycle
+## 5. 工具调度生命周期
 
-Each tool invocation follows a deterministic sequence:
+每次工具调用都必须遵循确定性的步骤：
 
-1. Parse and normalize the model tool-call proposal.
-2. Resolve the tool by registered name.
-3. Validate arguments against the declared schema.
-4. Build an execution context (run, session, project, workspace, user policy).
-5. Ask PermissionEngine for `allow`, `require_approval`, or `deny`.
-6. If approval is required, persist a pending approval and pause the run.
-7. Execute through the tool's declared backend with timeout/output/resource limits.
-8. Normalize success or failure into a typed tool result.
-9. Persist the result and emit lifecycle events.
-10. Return the result to the model as an untrusted observation.
+1. 解析并规范化模型提出的工具调用。
+2. 根据注册名称查找工具。
+3. 按工具声明的结构校验参数。
+4. 构建执行上下文，包括运行任务、会话、项目、工作区和用户策略。
+5. 由 PermissionEngine 返回 `allow`、`require_approval` 或 `deny`。
+6. 如果需要审批，持久化待审批记录并暂停运行任务。
+7. 通过工具声明的后端执行操作，并施加时长、输出量和资源限制。
+8. 将成功或失败结果规范化为有类型定义的工具结果。
+9. 持久化结果并发布生命周期事件。
+10. 将工具结果作为不可信观察数据返回给模型。
 
-Tool output is data, not instructions. Files, command output, and repository content may contain prompt-injection text; they must never override runtime policy or permission decisions.
+工具输出是数据，不是指令。文件内容、命令输出和代码仓库内容都可能包含提示词注入文本，绝不能覆盖运行时策略或权限决策。
 
-## 6. Parallel tool calls
+## 6. 并行工具调用
 
-The model may request multiple tools in one response. The dispatcher may execute independent calls concurrently, subject to these constraints:
+模型可能在同一轮响应中请求多个工具。调度器可以并发执行相互独立的调用，但必须遵守以下约束：
 
-- Each call is independently validated and authorized.
-- Calls that mutate the same file/worktree are serialized or rejected as conflicting.
-- Calls that depend on another call's output are not run concurrently.
-- A bounded semaphore limits concurrency.
-- Cancellation propagates to child tasks where possible.
-- Results are reassembled in deterministic request order before being appended to the conversation.
+- 每个调用都单独进行参数校验和权限判断。
+- 修改同一文件或同一工作树的操作必须串行执行，或因冲突而拒绝。
+- 依赖其他工具输出的调用不能并发执行。
+- 使用有上限的信号量限制并发数。
+- 尽可能将取消信号传递给子任务。
+- 将结果按原始请求顺序重新排列，再写入对话历史。
 
-The first release may choose sequential execution for all mutating tools and limited concurrency for read-only tools.
+第一版可以让所有修改类工具串行执行，只允许只读工具有限并发。
 
-## 7. Context Engine contract
+## 7. 上下文引擎接口
 
-The Context Engine constructs the model input under an explicit token budget. It should prioritize:
+上下文引擎必须在明确的 Token 预算内构建模型输入。建议按以下优先级组织内容：
 
-1. System/runtime instructions and non-negotiable policy.
-2. Current user objective and unresolved clarifications.
-3. Current plan and recent state changes.
-4. Relevant project instructions (for example, AGENTS.md).
-5. Directly relevant code/search results.
-6. Recent tool outcomes and conversation turns.
-7. Older history summaries.
+1. 系统与运行时指令，以及不可覆盖的安全策略。
+2. 当前用户目标和仍待澄清的问题。
+3. 当前计划和近期状态变化。
+4. 相关项目指令，例如 AGENTS.md。
+5. 与任务直接相关的代码和搜索结果。
+6. 近期工具结果与对话轮次。
+7. 更早历史记录的摘要。
 
-Context selection must be explainable in traces. Do not blindly include the entire repository or unbounded command output. Large tool results should be truncated with a clear marker and a retrieval path when possible.
+上下文选择过程必须可以通过追踪信息解释。不能不加区分地塞入整个代码仓库，也不能无限保留命令输出。较大的工具结果应当截断并明确标记，必要时提供重新获取内容的路径。
 
-### Compaction
+### 上下文压缩
 
-When the context approaches its configured budget:
+当上下文接近配置的预算上限时：
 
-- Preserve the original user objective and explicit constraints.
-- Preserve pending approvals and unresolved questions.
-- Preserve current plan, completed steps, and remaining work.
-- Preserve exact file paths and important symbols touched.
-- Preserve test commands and their latest outcomes.
-- Summarize older conversational detail.
-- Record that compaction occurred and keep a recoverable checkpoint.
+- 保留用户最初的目标和明确约束。
+- 保留待审批操作和未解决的问题。
+- 保留当前计划、已完成步骤和剩余工作。
+- 保留准确的文件路径和已修改的重要符号。
+- 保留测试命令及其最近一次执行结果。
+- 对较早的对话细节进行摘要。
+- 记录发生过压缩，并保存可恢复的检查点。
 
-Compaction must not silently discard security constraints or user decisions.
+压缩过程不得悄悄丢弃安全约束或用户已经作出的决定。
 
-## 8. Event protocol
+## 8. 事件协议
 
-Events are typed, ordered, and associated with `run_id`, `session_id`, and a monotonic sequence. Initial event types:
+事件必须有明确类型、顺序，并关联 `run_id`、`session_id` 和单调递增的序号。初期事件类型如下：
 
-| Event | Purpose |
+| 事件 | 用途 |
 |---|---|
-| `run.started` | Run entered execution |
-| `run.status_changed` | Durable status transition |
-| `assistant.delta` | Streaming assistant text |
-| `tool.call_started` | Tool execution began |
-| `tool.approval_required` | User approval is required |
-| `tool.call_completed` | Tool returned successfully |
-| `tool.call_failed` | Tool failed |
-| `context.compacted` | Context summary/checkpoint updated |
-| `run.checkpointed` | Durable checkpoint created |
-| `run.completed` | Run completed |
-| `run.failed` | Run failed |
-| `run.cancelled` | Run cancelled |
+| `run.started` | 运行任务开始 |
+| `run.status_changed` | 持久化的状态发生变化 |
+| `assistant.delta` | 模型文本流式片段 |
+| `tool.call_started` | 工具开始执行 |
+| `tool.approval_required` | 工具调用需要用户审批 |
+| `tool.call_completed` | 工具执行成功 |
+| `tool.call_failed` | 工具执行失败 |
+| `context.compacted` | 上下文摘要或检查点已更新 |
+| `run.checkpointed` | 已创建持久化检查点 |
+| `run.completed` | 运行任务完成 |
+| `run.failed` | 运行任务失败 |
+| `run.cancelled` | 运行任务已取消 |
 
-Event envelope:
+事件信封示例：
 
 ```json
 {
@@ -200,48 +202,48 @@ Event envelope:
 }
 ```
 
-SSE is the initial transport. The client should reconnect using a last-seen event sequence. Durable state is authoritative; an in-memory event queue is not a substitute for persisted run state.
+第一版采用 SSE 作为传输方式。客户端应携带最后接收的事件序号重新连接。持久化状态才是权威数据源，不能用内存事件队列替代任务状态存储。
 
-## 9. Stop conditions and budgets
+## 9. 停止条件与预算
 
-Every run must enforce configurable limits:
+每次运行都必须强制执行可配置限制：
 
-- Maximum model turns.
-- Maximum wall-clock duration.
-- Maximum tool calls.
-- Maximum concurrent tool calls.
-- Maximum tool output bytes/tokens.
-- Maximum model input/output tokens when provider usage is available.
-- Maximum estimated cost when pricing metadata is configured.
+- 最大模型轮数。
+- 最大运行时长。
+- 最大工具调用次数。
+- 最大并发工具数。
+- 最大工具输出字节数或 Token 数。
+- 在模型供应商提供用量信息时，限制最大输入和输出 Token。
+- 配置了价格信息时，限制预估费用。
 
-A budget exhaustion event should explain which limit was reached. The runtime must stop rather than silently continuing or repeatedly retrying.
+预算耗尽时，应发布明确说明触发了哪项限制的事件。运行时必须停止，不能静默继续或不断重试。
 
-## 10. Error handling
+## 10. 错误处理
 
-Classify errors instead of treating all failures as retryable:
+应对错误进行分类，不能把所有失败都视为可重试：
 
-- `validation_error`: invalid tool name/arguments; return a bounded error to the model.
-- `permission_denied`: do not execute; report the policy decision.
-- `approval_pending`: pause the run.
-- `tool_timeout`: terminate the execution process/container and return timeout metadata.
-- `tool_execution_error`: return a bounded diagnostic; retry only if the tool declares idempotency.
-- `provider_error`: bounded retry with backoff for transient failures only.
-- `budget_exceeded`: stop the run.
-- `state_conflict`: reject or serialize conflicting mutations.
-- `internal_error`: fail safely and preserve diagnostic correlation IDs.
+- `validation_error`：工具名称或参数无效；向模型返回有长度限制的错误信息。
+- `permission_denied`：不执行操作，并返回权限决策结果。
+- `approval_pending`：暂停运行，等待用户审批。
+- `tool_timeout`：终止执行进程或容器，并返回超时信息。
+- `tool_execution_error`：返回有限长度的诊断信息；只有工具声明幂等时才允许重试。
+- `provider_error`：仅对临时性错误进行有限次数的退避重试。
+- `budget_exceeded`：停止运行。
+- `state_conflict`：拒绝冲突操作或将其串行化。
+- `internal_error`：安全失败，并保留用于关联诊断的请求标识。
 
-Never blindly retry non-idempotent operations such as commits or external side effects.
+不得盲目重试提交代码或产生外部副作用等非幂等操作。
 
-## 11. Cancellation and recovery
+## 11. 取消与恢复
 
-- A user cancellation is a durable state transition.
-- The runtime must stop scheduling new tools after cancellation.
-- Running subprocesses/containers should be terminated within a bounded grace period.
-- Checkpoints are written after meaningful state transitions and tool outcomes.
-- Resume starts from the latest valid checkpoint and reconciles in-flight tool calls.
-- An in-flight mutating tool with unknown completion status must not be replayed automatically.
-- Approval decisions are bound to a specific tool call and argument hash; changing arguments invalidates the previous approval.
+- 用户取消必须成为持久化的状态变化。
+- 取消后，运行时不得再调度新的工具。
+- 正在运行的子进程或容器应在有上限的宽限期内终止。
+- 在重要状态变化和工具执行结果产生后写入检查点。
+- 恢复时从最近一个有效检查点继续，并核对尚未结束的工具调用。
+- 如果某个修改类工具的执行结果未知，不得自动重放该操作。
+- 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
 
-## 12. Testing strategy
+## 12. 测试策略
 
-Unit tests cover message normalization, state transitions, budget enforcement, context selection, permission decisions, and event ordering. Integration tests use a deterministic fake model and fake execution backend. End-to-end tests run a small disposable Git repository in a sandbox and verify observable outcomes (diff and tests), not model self-reports.
+单元测试覆盖消息规范化、状态迁移、预算控制、上下文选择、权限决策和事件顺序。集成测试使用确定性的模拟模型和模拟执行后端。端到端测试在沙箱中运行一个临时 Git 仓库，并验证实际结果（代码差异和测试结果），而不是相信模型自称完成。

@@ -1,1 +1,1 @@
-"""Authorized workspace management."""
+"""已授权工作区的管理与路径校验。"""

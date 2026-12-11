@@ -1,63 +1,57 @@
 # Forge
 
-**Forge** is a local-first, general-purpose Agent Harness, starting with software engineering.
-The first product surface is a React + TypeScript web application backed by a Python Agent Runtime.
+**Forge** 是一个本地优先的通用智能体工作平台，第一阶段专注于软件工程任务。产品采用 React + TypeScript Web 前端，并由 Python 智能体运行时提供核心能力。
 
-> **Project status:** architecture/bootstrap stage. The runtime, API, web UI, and sandbox are not
-> implemented yet. The documents in [`docs/`](docs/) describe the intended design, not shipped
-> functionality.
+> **项目状态：** 当前处于架构设计与项目初始化阶段。智能体运行时、API、Web 界面和沙箱尚未实现。[`docs/`](docs/) 中的内容是目标设计方案，不代表已有功能。
 
-## Product direction
+## 项目方向
 
-- **Hybrid:** a general-purpose harness, with Coding Agent as the first use case.
-- **Web:** React + TypeScript frontend.
-- **Self-built runtime:** Forge owns its agent loop, tool protocol, context engine, permissions,
-  sessions, and execution lifecycle. It does not wrap an existing Coding Agent product/SDK as its
-  core runtime.
-- **Local-first:** the initial deployment runs the API and agent service on the developer's machine
-  and accesses only explicitly authorized workspaces.
+- **通用底座，先做编程：** 底层构建通用智能体框架，首个应用场景是代码开发。
+- **Web 产品：** 前端采用 React + TypeScript。
+- **自研运行时：** 自主实现智能体循环、工具协议、上下文引擎、权限控制、会话管理和任务执行生命周期；不把现成编程智能体产品或 SDK 作为核心运行时。
+- **本地优先：** 第一版 API 和智能体服务运行在开发者自己的设备上，只能访问用户明确授权的工作区。
 
-## Planned stack
+## 计划采用的技术栈
 
-| Area | Choice |
+| 领域 | 技术选型 |
 |---|---|
-| Backend/runtime | Python 3.12+, asyncio, FastAPI |
-| Frontend | React, TypeScript, Vite |
-| API streaming | Server-Sent Events (SSE) initially |
-| Validation | Pydantic |
-| Persistence | SQLite initially; PostgreSQL is a future deployment option |
-| Code search | ripgrep; Tree-sitter as a later enhancement |
-| Execution isolation | Docker-based sandbox, with restrictive defaults |
-| Version control | Git CLI and isolated Git worktrees |
-| Python tooling | uv, pytest, Ruff |
+| 后端与运行时 | Python 3.12+、asyncio、FastAPI |
+| 前端 | React、TypeScript、Vite |
+| 接口流式传输 | 第一阶段采用 Server-Sent Events（SSE） |
+| 数据校验 | Pydantic |
+| 数据持久化 | 初期使用 SQLite，未来可扩展到 PostgreSQL |
+| 代码搜索 | 初期使用 ripgrep，后续可加入 Tree-sitter |
+| 执行隔离 | Docker 沙箱，默认采用严格限制 |
+| 版本管理 | Git 命令行工具与隔离工作树 |
+| Python 工具链 | uv、pytest、Ruff |
 
-## Repository layout
+## 仓库结构
 
 ```text
 forge/
 ├── apps/
-│   ├── api/                 # FastAPI application (planned)
-│   └── web/                 # React + TypeScript application (planned)
-├── docs/                    # Architecture and design decisions
-├── src/forge/               # Reusable Agent Runtime and core packages
-│   ├── runtime/
-│   ├── models/
-│   ├── tools/
-│   ├── context/
-│   ├── security/
-│   ├── sessions/
-│   ├── workspaces/
-│   ├── execution/
-│   ├── persistence/
-│   └── events/
-├── tests/
-├── evals/
-└── docker/
+│   ├── api/                 # FastAPI 服务
+│   └── web/                 # React + TypeScript 前端
+├── docs/                    # 架构设计与技术方案
+├── src/forge/               # 可复用的智能体运行时与核心模块
+│   ├── runtime/             # 智能体运行循环
+│   ├── models/              # 模型适配层
+│   ├── tools/               # 工具定义、注册与调度
+│   ├── context/             # 上下文构建与压缩
+│   ├── security/            # 权限策略与安全控制
+│   ├── sessions/            # 会话、运行记录与检查点
+│   ├── workspaces/          # 工作区管理
+│   ├── execution/           # 沙箱与命令执行
+│   ├── persistence/         # 数据持久化
+│   └── events/              # 运行事件
+├── tests/                   # 自动化测试
+├── evals/                   # 智能体效果评测
+└── docker/                  # 容器与沙箱配置
 ```
 
-## Getting started
+## 开始开发
 
-Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+需要 Python 3.12+ 和 [uv](https://docs.astral.sh/uv/)。
 
 ```bash
 uv sync --dev
@@ -65,20 +59,19 @@ uv run pytest
 uv run ruff check .
 ```
 
-The commands above establish the development environment and run the current test/lint suites. The
-application entrypoints will be added in later implementation phases.
+以上命令用于安装开发依赖并运行当前测试和代码检查。应用入口将在后续开发阶段逐步添加。
 
-## Design documents
+## 设计文档
 
-- [Architecture](docs/ARCHITECTURE.md)
-- [Runtime design](docs/RUNTIME_DESIGN.md)
-- [Security design](docs/SECURITY_DESIGN.md)
-- [Roadmap](docs/ROADMAP.md)
+- [系统总体架构](docs/ARCHITECTURE.md)
+- [智能体运行时设计](docs/RUNTIME_DESIGN.md)
+- [安全设计](docs/SECURITY_DESIGN.md)
+- [开发路线图](docs/ROADMAP.md)
 
-## Principles
+## 核心原则
 
-1. The Agent Runtime is independent of the web framework and UI.
-2. The model proposes actions; deterministic policy code authorizes and executes them.
-3. Tool execution is observable, bounded, cancellable, and recoverable.
-4. Workspace access is explicit and least-privilege by default.
-5. A task is complete only when its outcome has been checked, not merely when the model says it is.
+1. 智能体运行时独立于 Web 框架和前端界面。
+2. 模型只能提出操作建议，实际授权和执行由确定性的策略代码控制。
+3. 工具执行必须可观测、有限制、可取消并且可恢复。
+4. 工作区访问必须经过明确授权，默认遵循最小权限原则。
+5. 只有经过可观察结果验证的任务才算完成，不能仅凭模型自称成功。

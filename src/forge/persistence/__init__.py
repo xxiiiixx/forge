@@ -1,1 +1,1 @@
-"""Persistence adapters and repositories."""
+"""数据持久化适配器与仓储层。"""

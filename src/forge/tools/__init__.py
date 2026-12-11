@@ -1,1 +1,1 @@
-"""Tool contracts, registry, and dispatch."""
+"""工具协议、工具注册与调用调度。"""

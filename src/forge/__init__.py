@@ -1,1 +1,1 @@
-"""Forge: a local-first general-purpose Agent Harness."""
+"""Forge：一个本地优先的通用智能体框架。"""

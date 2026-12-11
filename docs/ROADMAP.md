@@ -1,78 +1,78 @@
-# Forge Roadmap
+# 开发路线图
 
-- Status: **Initial plan**
-- Last updated: 2026-12-11
+- 文档状态：**初始计划**
+- 最后更新：2026-12-11
 
-## Phase 0 — Repository and design baseline
+## 阶段 0：仓库与设计基线
 
-- [x] Initialize Python project with `uv init`.
-- [x] Establish `docs/` and initial architecture documents.
-- [x] Establish core package directory skeleton.
-- [x] Create remote GitHub repository and publish initial baseline.
-- [ ] Review and approve architecture/security decisions.
+- [x] 使用 `uv init` 初始化 Python 项目。
+- [x] 建立 `docs/` 目录和首批架构设计文档。
+- [x] 建立核心 Python 包目录骨架。
+- [x] 创建 GitHub 远程仓库并提交初始内容。
+- [ ] 评审并确认架构与安全设计。
 
-## Phase 1 — Minimal Agent Runtime
+## 阶段 1：最小可用智能体运行时
 
-- [ ] Define typed message, tool-call, run-state, and event models.
-- [ ] Implement provider-neutral ModelAdapter interface.
-- [ ] Implement Agent Loop and stop controller.
-- [ ] Implement ToolRegistry and ToolDispatcher.
-- [ ] Implement read-only filesystem and search tools.
-- [ ] Implement deterministic fake model for tests.
-- [ ] Add unit and integration tests for a complete tool cycle.
+- [ ] 定义带类型约束的消息、工具调用、运行状态和事件模型。
+- [ ] 实现与模型供应商无关的 ModelAdapter 接口。
+- [ ] 实现智能体循环和停止控制器。
+- [ ] 实现 ToolRegistry 和 ToolDispatcher。
+- [ ] 实现只读文件系统工具和代码搜索工具。
+- [ ] 实现确定性的模拟模型，用于测试。
+- [ ] 为完整工具调用流程增加单元测试和集成测试。
 
-**Exit criteria:** a deterministic test proves model → tool call → tool result → final response, without starting the web API.
+**阶段验收标准：** 不启动 Web API，也能通过确定性测试证明完整流程：模型请求调用工具 → 工具执行 → 工具结果返回模型 → 模型给出最终回复。
 
-## Phase 2 — Coding tools and policy
+## 阶段 2：编程工具与权限策略
 
-- [ ] Workspace registration and path confinement.
-- [ ] File read/search and patch application.
-- [ ] Permission decisions and approval binding.
-- [ ] Sandboxed command execution.
-- [ ] Git status/diff integration.
-- [ ] Cancellation, timeout, and output limits.
+- [ ] 工作区登记和路径边界控制。
+- [ ] 文件读取、代码搜索和补丁应用。
+- [ ] 权限决策与审批绑定。
+- [ ] 沙箱化命令执行。
+- [ ] Git 状态与差异集成。
+- [ ] 任务取消、超时和输出限制。
 
-**Exit criteria:** a coding task can edit an authorized disposable repository, run tests in a restricted environment, and produce a reviewable diff.
+**阶段验收标准：** 智能体能够在受限环境中修改一个已授权的临时代码仓库、运行测试，并生成可审查的代码差异。
 
-## Phase 3 — Persistence and API
+## 阶段 3：持久化与 API
 
-- [ ] SQLite schema and migrations.
-- [ ] Session/run lifecycle persistence.
-- [ ] Checkpoint and resume.
-- [ ] FastAPI project/session/run endpoints.
-- [ ] Durable event sequence and SSE replay.
-- [ ] Local API authentication and origin validation.
+- [ ] SQLite 数据结构与迁移。
+- [ ] 会话和运行任务生命周期持久化。
+- [ ] 检查点与任务恢复。
+- [ ] FastAPI 项目、会话和运行任务接口。
+- [ ] 持久化事件序列与 SSE 断线续传。
+- [ ] 本地 API 身份认证与来源校验。
 
-**Exit criteria:** a run can be started, observed, paused for approval, resumed, and recovered after an API process restart.
+**阶段验收标准：** 用户可以创建、观察、暂停审批、恢复运行任务；即使 API 进程重启，也能从持久化状态中恢复。
 
-## Phase 4 — Web application
+## 阶段 4：Web 应用
 
-- [ ] React + TypeScript application shell.
-- [ ] Project and session navigation.
-- [ ] Chat and streaming event timeline.
-- [ ] Approval interface.
-- [ ] Terminal output panel.
-- [ ] Diff viewer and changed-file list.
-- [ ] Run cancellation and resume controls.
+- [ ] React + TypeScript 应用框架。
+- [ ] 项目与会话导航。
+- [ ] 对话界面和实时事件时间线。
+- [ ] 操作审批界面。
+- [ ] 终端输出面板。
+- [ ] 代码差异查看器与修改文件列表。
+- [ ] 运行任务取消和恢复控制。
 
-**Exit criteria:** a user can complete the supported coding workflow without using a separate CLI.
+**阶段验收标准：** 用户无需额外使用命令行，就能完整完成当前支持的编程智能体工作流。
 
-## Phase 5 — Context and evaluation
+## 阶段 5：上下文管理与效果评测
 
-- [ ] Project instructions and repository map.
-- [ ] Token-aware context construction.
-- [ ] Context compaction and recovery tests.
-- [ ] Coding task benchmark set.
-- [ ] Task success, test pass, tool success, latency, and token-cost metrics.
-- [ ] Regression evaluation across runtime changes.
+- [ ] 项目指令与仓库结构索引。
+- [ ] 基于 Token 预算的上下文构建。
+- [ ] 上下文压缩及恢复测试。
+- [ ] 编程任务基准测试集。
+- [ ] 任务成功率、测试通过率、工具成功率、延迟和 Token 成本指标。
+- [ ] 不同运行时版本之间的回归评测。
 
-## Phase 6 — Advanced capabilities
+## 阶段 6：进阶能力
 
-- [ ] Git worktree isolation.
-- [ ] Tree-sitter code navigation.
-- [ ] Bounded parallel read-only tool calls.
-- [ ] MCP integration.
-- [ ] Subagent experiments.
-- [ ] Optional browser and document tools.
+- [ ] Git 工作树隔离。
+- [ ] 基于 Tree-sitter 的代码导航。
+- [ ] 有并发上限的只读工具调用。
+- [ ] MCP 集成。
+- [ ] 子智能体实验。
+- [ ] 可选的浏览器和文档工具。
 
-Advanced capabilities are not prerequisites for the first useful release.
+这些进阶能力不是首个可用版本的前置条件。

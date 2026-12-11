@@ -1,1 +1,1 @@
-"""Sandbox and command execution backends."""
+"""沙箱与命令执行后端。"""

@@ -1,1 +1,1 @@
-"""Permission policies and security boundaries."""
+"""权限策略与安全边界控制。"""

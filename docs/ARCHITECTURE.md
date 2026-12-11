@@ -1,51 +1,51 @@
-# Forge Architecture
+# 系统总体架构
 
-- Status: **Draft / initial architecture baseline**
-- Last updated: 2026-12-11
-- Scope: first local-first release, Coding Agent as the first workload
+- 文档状态：**初稿 / 架构基线**
+- 最后更新：2026-12-11
+- 适用范围：本地优先的首个版本，首先支持编程智能体场景
 
-## 1. Product definition
+## 1. 产品定义
 
-Forge is a web-based Agent workspace backed by a self-built, general-purpose Agent Harness. It starts with software engineering tasks and is designed so that future capabilities (document processing, data analysis, browser automation, and other tools) can be added without rewriting the runtime.
+Forge 是一个由自研通用智能体底座驱动的 Web 工作平台。第一阶段面向软件工程任务，同时预留扩展能力，未来可以支持文档处理、数据分析、浏览器自动化及其他工具场景，而不需要重写运行时。
 
-Forge is not intended to be a thin UI wrapper around Claude Code, Codex CLI, or another complete Coding Agent. Model providers and low-level libraries may be integrated behind adapters, but the control loop, tool lifecycle, context policy, permission checks, session model, and task execution semantics belong to Forge.
+Forge 不以 Claude Code、Codex CLI 或其他完整编程智能体作为底层执行引擎。可以通过适配层接入模型供应商和底层开发库，但智能体循环、工具生命周期、上下文策略、权限检查、会话模型和任务执行语义都由 Forge 自己掌控。
 
-## 2. Goals
+## 2. 项目目标
 
-1. Execute multi-step coding tasks against explicitly authorized local repositories.
-2. Read and search code, propose/apply patches, run commands and tests, and report verified results.
-3. Stream structured execution events to the web client.
-4. Pause for user approval before policy-protected actions.
-5. Persist sessions and checkpoints so interrupted work can be resumed safely.
-6. Keep the runtime reusable independently of FastAPI and React.
-7. Add future tool domains through a stable tool contract rather than domain-specific runtime code.
+1. 在用户明确授权的本地代码仓库中执行多步骤编程任务。
+2. 能够读取和搜索代码、生成并应用补丁、运行命令和测试，并报告经过验证的结果。
+3. 向 Web 前端实时推送结构化执行事件。
+4. 在执行受策略保护的操作前暂停任务并请求用户审批。
+5. 持久化会话和检查点，使中断的任务能够安全恢复。
+6. 保证运行时可以脱离 FastAPI 和 React 独立复用。
+7. 通过稳定的工具接口扩展新的工具领域，避免将具体业务逻辑写入运行时。
 
-## 3. Non-goals for the first release
+## 3. 第一版暂不包含的内容
 
-- General office automation (Word, Excel, PowerPoint).
-- Browser automation and remote desktop control.
-- Multi-tenant hosted SaaS and organization billing.
-- Autonomous unrestricted shell access or unrestricted network access.
-- A marketplace for third-party plugins.
-- Multi-agent collaboration as a prerequisite for useful coding workflows.
-- Training or fine-tuning foundation models.
+- 通用办公自动化（Word、Excel、PowerPoint）。
+- 浏览器自动化和远程桌面控制。
+- 多租户托管服务及组织计费。
+- 不受限制的自主 Shell 执行或网络访问。
+- 第三方插件市场。
+- 将多智能体协作作为完成基础编程任务的前置条件。
+- 基础模型训练或微调。
 
-## 4. High-level topology
+## 4. 系统总体结构
 
 ```mermaid
 flowchart TB
-    Browser[React + TypeScript Web UI]
-    API[FastAPI API / SSE]
-    Runtime[Forge Agent Runtime]
-    Model[Model Provider Adapter]
-    Context[Context Engine]
-    Tools[Tool Registry + Dispatcher]
-    Policy[Permission Engine]
-    Sessions[Session + Checkpoint Store]
-    Workspace[Workspace Manager]
-    Sandbox[Execution Sandbox]
-    Git[Git / Worktree]
-    FS[Authorized Workspace Files]
+    Browser[React + TypeScript 前端]
+    API[FastAPI 接口层 / SSE]
+    Runtime[Forge 智能体运行时]
+    Model[模型供应商适配器]
+    Context[上下文引擎]
+    Tools[工具注册表与调度器]
+    Policy[权限控制引擎]
+    Sessions[会话与检查点存储]
+    Workspace[工作区管理器]
+    Sandbox[执行沙箱]
+    Git[Git / 工作树]
+    FS[已授权的工作区文件]
 
     Browser <-->|HTTP + SSE| API
     API <--> Runtime
@@ -61,144 +61,144 @@ flowchart TB
     Workspace <--> Git
 ```
 
-The diagram describes intended boundaries; it does not imply these components are implemented yet.
+以上图示描述的是预期模块边界，不代表这些模块已经实现。
 
-## 5. Architectural layers
+## 5. 分层架构
 
-### 5.1 Presentation layer
+### 5.1 表现层
 
-React + TypeScript provides project navigation, sessions, task status, streamed events, approval prompts, terminal output, and diff review. It must not execute arbitrary local commands or access arbitrary local files directly.
+React + TypeScript 负责项目导航、会话管理、任务状态、实时事件、审批交互、终端输出和代码差异审查。前端不得直接执行任意本地命令，也不得直接访问任意本地文件。
 
-### 5.2 API layer
+### 5.2 接口层
 
-FastAPI exposes project, session, run, approval, and event-stream endpoints. It handles request validation, local-client authentication, lifecycle orchestration, and serialization. It must not contain agent reasoning or tool-specific business logic.
+FastAPI 提供项目、会话、运行任务、审批和事件流等接口，负责请求校验、本地客户端认证、生命周期协调和数据序列化。接口层不应包含智能体推理逻辑或具体工具的业务实现。
 
-### 5.3 Agent Runtime layer
+### 5.3 智能体运行时层
 
-The Python core owns:
+Python 核心模块负责：
 
-- Agent loop and stop conditions.
-- Model adapter contract.
-- Message and tool-call protocol.
-- Tool registry and dispatcher.
-- Context construction and compaction.
-- Permission decisions and approval lifecycle.
-- Session state, checkpointing, cancellation, and recovery.
-- Structured event emission.
+- 智能体循环和停止条件。
+- 模型适配器协议。
+- 消息协议与工具调用协议。
+- 工具注册和调度。
+- 上下文构建与压缩。
+- 权限决策和审批生命周期。
+- 会话状态、检查点、取消与恢复。
+- 结构化事件发布。
 
-The runtime should be callable directly in unit tests without starting FastAPI.
+运行时应当可以在不启动 FastAPI 的情况下直接进行单元测试。
 
-### 5.4 Tool and execution layer
+### 5.4 工具与执行层
 
-Tools are capability adapters (filesystem, search, shell, Git, testing). The dispatcher validates arguments, checks policy, executes the tool in the correct environment, bounds output, records the result, and emits lifecycle events. Tools do not make their own authorization decisions.
+工具是具体能力的适配器，例如文件系统、代码搜索、Shell、Git 和测试工具。调度器负责校验参数、检查策略、选择正确的执行环境、限制输出、记录结果并发布生命周期事件。工具本身不负责做权限决策。
 
-### 5.5 Infrastructure layer
+### 5.5 基础设施层
 
-Initial infrastructure is local: SQLite persistence, explicitly authorized workspace directories, Git worktrees, and Docker-based command execution. The sandbox is a separate security boundary, not just a subprocess wrapper.
+第一版基础设施运行在本地，包括 SQLite 持久化、经过明确授权的工作区目录、Git 工作树以及基于 Docker 的命令执行。沙箱必须是独立的安全边界，而不能只是对普通子进程的简单封装。
 
-## 6. Core component responsibilities
+## 6. 核心模块职责
 
-| Component | Responsibility | Must not own |
+| 模块 | 负责内容 | 不应负责的内容 |
 |---|---|---|
-| AgentRuntime | Orchestrate model/tool turns and task lifecycle | HTTP routes, UI state |
-| ModelAdapter | Normalize provider requests, streaming, and responses | Tool authorization |
-| ToolRegistry | Register tool metadata and implementations | Runtime loop policy |
-| ToolDispatcher | Validate, authorize, execute, normalize results | Model reasoning |
-| ContextEngine | Select, budget, and compact context | Mutating workspace files |
-| PermissionEngine | Evaluate policy and approval requirements | Executing commands |
-| SessionManager | Persist messages, runs, events, checkpoints | Provider-specific message formats |
-| WorkspaceManager | Resolve authorized roots and safe paths | Arbitrary shell execution |
-| ExecutionBackend | Run bounded commands in an isolated environment | Deciding whether a command is allowed |
-| EventBus | Publish typed lifecycle events | Persisting authoritative task state |
+| AgentRuntime | 协调模型调用、工具调用和任务生命周期 | HTTP 路由、界面状态 |
+| ModelAdapter | 统一模型请求、流式输出和响应格式 | 工具权限审批 |
+| ToolRegistry | 注册工具元数据与实现 | 决定运行时循环策略 |
+| ToolDispatcher | 校验、授权、执行工具并规范化结果 | 模型推理 |
+| ContextEngine | 选择上下文、控制预算并压缩历史 | 修改工作区文件 |
+| PermissionEngine | 评估权限策略和审批要求 | 实际执行命令 |
+| SessionManager | 持久化消息、运行记录、事件和检查点 | 维护供应商专属消息格式 |
+| WorkspaceManager | 解析已授权根目录并校验安全路径 | 执行任意 Shell 命令 |
+| ExecutionBackend | 在隔离环境中执行受限命令 | 决定命令是否获准执行 |
+| EventBus | 发布有类型定义的生命周期事件 | 充当权威任务状态存储 |
 
-## 7. Main task lifecycle
+## 7. 任务主要生命周期
 
 ```mermaid
 stateDiagram-v2
-    [*] --> queued
-    queued --> running
-    running --> waiting_for_approval
-    waiting_for_approval --> running: approved
-    waiting_for_approval --> cancelled: rejected
-    running --> waiting_for_input
-    waiting_for_input --> running: user responds
-    running --> completed
-    running --> failed
-    running --> cancelled
-    running --> interrupted
-    interrupted --> queued: resume
-    failed --> queued: explicit retry
+    [*] --> queued: 进入队列
+    queued --> running: 开始执行
+    running --> waiting_for_approval: 等待审批
+    waiting_for_approval --> running: 审批通过
+    waiting_for_approval --> cancelled: 用户拒绝
+    running --> waiting_for_input: 等待用户补充信息
+    waiting_for_input --> running: 用户回复
+    running --> completed: 执行完成
+    running --> failed: 执行失败
+    running --> cancelled: 用户取消
+    running --> interrupted: 进程中断
+    interrupted --> queued: 恢复任务
+    failed --> queued: 用户明确重试
     completed --> [*]
     cancelled --> [*]
 ```
 
-A run is distinct from a session. A session groups conversation and work history; a run is one execution attempt with its own status, budget, events, and checkpoint sequence.
+运行任务（Run）与会话（Session）是两个不同概念。会话用于组织对话和工作历史；一次运行代表一个具体执行过程，拥有独立的状态、预算、事件和检查点序列。
 
-## 8. Local-first deployment
+## 8. 本地优先部署方式
 
-The first release uses a browser UI connected to a local Forge API service:
+第一版采用浏览器界面连接本地 Forge API 服务：
 
 ```text
-Browser (localhost web UI)
+浏览器（本地 Web 界面）
        │ HTTP / SSE
        ▼
-Local FastAPI + Agent Runtime
-       ├── SQLite state database
-       ├── Authorized project directories
-       └── Restricted execution sandbox
+本地 FastAPI + 智能体运行时
+       ├── SQLite 状态数据库
+       ├── 已授权的项目目录
+       └── 受限执行沙箱
 ```
 
-The local API must bind to loopback by default, require a per-installation local access token, and validate request origins. CORS must not be treated as authentication. The service must not expose an unauthenticated endpoint to the LAN.
+本地 API 默认只能绑定回环地址，并且必须使用每次安装生成的本地访问令牌，同时校验请求来源。不能把 CORS 当作身份认证。不得向局域网暴露未经认证的服务接口。
 
-This architecture avoids uploading whole repositories to a hosted service. Model requests may still send selected code/context to the configured model provider; the UI and documentation must make that data flow explicit.
+这种架构可以避免将整个代码仓库上传到托管服务。但发送给模型供应商的请求仍可能包含选中的代码和上下文；界面与文档必须明确说明这类数据流向。
 
-## 9. Data and event flow
+## 9. 数据与事件流
 
-1. The user creates a run in a project session.
-2. The API validates that the project is registered and authorized.
-3. The runtime loads the session/checkpoint and constructs bounded context.
-4. The model returns either a user-facing response or structured tool calls.
-5. Each tool call is validated and passed through the permission engine.
-6. If approval is required, the run pauses and an approval event is emitted.
-7. Approved tool calls execute through the selected execution backend.
-8. Tool results and state transitions are persisted; events are streamed to the UI.
-9. The runtime continues until completion, failure, cancellation, or a wait state.
-10. Completion is based on observable task checks (for example, test results and diff state), not solely on the model's claim.
+1. 用户在某个项目会话中创建运行任务。
+2. API 验证项目已经登记，并且当前操作具有授权。
+3. 运行时加载会话或检查点，并构建有大小限制的上下文。
+4. 模型返回面向用户的文本，或结构化工具调用请求。
+5. 每个工具调用都必须经过参数校验和权限引擎。
+6. 如果需要审批，任务暂停并发布审批事件。
+7. 用户批准后，工具通过选定的执行后端运行。
+8. 工具结果和状态变化先持久化，再向界面推送事件。
+9. 运行时持续执行，直到完成、失败、取消或进入等待状态。
+10. 任务是否完成应依据可观察的检查结果（例如测试结果和代码差异），不能只依据模型的自我判断。
 
-## 10. Initial technology decisions
+## 10. 第一阶段技术选型
 
-| Concern | Initial choice | Rationale |
+| 领域 | 初始选择 | 选择原因 |
 |---|---|---|
-| Backend language | Python 3.12+ | Existing project experience and ecosystem |
-| Python environment | uv | Reproducible project/dependency management |
-| API | FastAPI | Async support and typed HTTP interfaces |
-| Frontend | React + TypeScript | Rich interactive workspace |
-| Streaming | SSE first | Simple server-to-browser event stream |
-| Validation | Pydantic | Explicit protocol and settings validation |
-| Persistence | SQLite | Simple local-first deployment |
-| Search | ripgrep first | Fast, deterministic repository search |
-| Syntax indexing | Tree-sitter later | Structured code navigation |
-| Execution | Docker sandbox | Isolation and resource constraints |
-| Version control | Git CLI / worktree | Native repository workflows |
+| 后端语言 | Python 3.12+ | 生态成熟，适合异步任务与 AI 应用 |
+| Python 环境管理 | uv | 便于依赖管理和环境复现 |
+| API 框架 | FastAPI | 支持异步接口和类型化请求 |
+| 前端 | React + TypeScript | 适合构建交互丰富的工作台 |
+| 流式传输 | 优先采用 SSE | 服务端向浏览器推送事件足够简单 |
+| 数据校验 | Pydantic | 明确描述协议和配置结构 |
+| 持久化 | SQLite | 适合本地优先部署 |
+| 代码搜索 | 优先采用 ripgrep | 搜索速度快且结果可预测 |
+| 语法索引 | 后续引入 Tree-sitter | 支持结构化代码导航 |
+| 执行隔离 | Docker 沙箱 | 提供隔离与资源限制 |
+| 版本管理 | Git 命令行工具与工作树 | 贴近原生代码仓库工作流 |
 
-## 11. Design constraints
+## 11. 架构约束
 
-- Keep `src/forge` independent of FastAPI imports wherever possible.
-- Treat model output as untrusted input.
-- Keep tool schemas versioned and validate every invocation.
-- Make runs cancellable and enforce wall-clock, step, output, and token budgets.
-- Use idempotency keys for API operations that may be retried.
-- Persist state transitions before publishing events that imply durable progress.
-- Never store API keys or provider secrets in project/session records or Git.
-- Make future remote execution an explicit backend, not an implicit change to local execution.
+- 尽可能保证 `src/forge` 不依赖 FastAPI。
+- 将模型输出视为不可信输入。
+- 工具协议必须有版本，并且每次调用都要进行参数校验。
+- 运行任务必须支持取消，并且强制执行时长、步骤数、输出量和 Token 预算。
+- 对可能重试的 API 操作使用幂等键。
+- 发布表示持久化进度的事件前，必须先保存状态变化。
+- 不得将 API 密钥或供应商凭据存入项目记录、会话记录或 Git 仓库。
+- 未来增加远程执行时，应使用显式的执行后端，而不是悄悄改变本地执行语义。
 
-## 12. Open decisions
+## 12. 待定设计事项
 
-These decisions are intentionally deferred until the relevant implementation phase:
+以下事项将在相关开发阶段再作决定：
 
-- Exact model streaming abstraction and provider fallback policy.
-- SQLite schema migration strategy and checkpoint serialization format.
-- Whether the API and runtime run in one process or separate worker process initially.
-- Docker availability and fallback behavior on platforms without Docker.
-- Whether Git worktrees are created automatically or only when the user requests isolation.
-- Exact event retention and log redaction policy.
+- 模型流式输出的具体抽象，以及供应商故障切换策略。
+- SQLite 迁移方案与检查点序列化格式。
+- 初期 API 与运行时是在同一进程运行，还是拆分为独立工作进程。
+- Docker 不可用时的处理方式，以及不同操作系统的兼容策略。
+- Git 工作树是自动创建，还是仅在用户要求隔离时创建。
+- 事件保留周期与日志脱敏策略。
