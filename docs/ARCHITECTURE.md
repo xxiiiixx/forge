@@ -117,20 +117,34 @@ Python 核心模块负责：
 stateDiagram-v2
     [*] --> queued: 进入队列
     queued --> running: 开始执行
+    queued --> cancelled: 开始前取消
+
     running --> waiting_for_approval: 等待审批
-    waiting_for_approval --> running: 审批通过
-    waiting_for_approval --> cancelled: 用户拒绝
+    waiting_for_approval --> running: 全部审批已处理
+    waiting_for_approval --> cancelled: 用户取消
+
     running --> waiting_for_input: 等待用户补充信息
-    waiting_for_input --> running: 用户回复
+    waiting_for_input --> running: 补充消息已持久化
+    waiting_for_input --> cancelled: 用户取消
+
+    running --> cancelling: 请求取消
+    cancelling --> cancelled: 子进程与容器已终止
     running --> completed: 执行完成
     running --> failed: 执行失败
-    running --> cancelled: 用户取消
-    running --> interrupted: 进程中断
-    interrupted --> queued: 恢复任务
-    failed --> queued: 用户明确重试
+    running --> interrupted: 进程异常中断
+
+    interrupted --> queued: 恢复校验通过
+    interrupted --> failed: 无法安全恢复
+    interrupted --> cancelled: 用户取消
+
     completed --> [*]
+    failed --> [*]
     cancelled --> [*]
 ```
+
+`waiting_for_approval` 中的拒绝决定只拒绝对应工具调用，不自动取消整个运行；所有待审批调用处理完毕后，运行时将拒绝结果作为工具结果反馈给模型，再恢复执行。运行中的取消采用 `running → cancelling → cancelled`，确保有机会终止子进程或容器。
+
+`interrupted` 不是失败或取消。只有恢复协调器验证检查点、未完成工具调用和剩余预算后，才允许将它重新放入 `queued`；正常调度器随后再将它转为 `running`。失败任务重试时创建新的运行记录，并通过 `retry_of_run_id` 关联原任务，不复用终态记录。
 
 运行任务（Run）与会话（Session）是两个不同概念。会话用于组织对话和工作历史；一次运行代表一个具体执行过程，拥有独立的状态、预算、事件和检查点序列。
 

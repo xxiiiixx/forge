@@ -30,26 +30,73 @@ AgentRuntime（智能体运行时）
 
 ### 3.1 运行状态
 
-每次运行都应具有明确且可序列化的状态。初步字段如下：
+`RunState` 是单次运行的不可变状态快照。任何状态或进度变化都必须创建新快照，并递增 `revision`；持久化层使用旧 revision 作为条件执行原子更新，避免并发 worker 覆盖彼此的状态。
 
 | 字段 | 含义 |
 |---|---|
-| `run_id` | 运行任务的唯一标识 |
-| `session_id` | 所属会话标识 |
-| `project_id` | 已授权的项目或工作区标识 |
-| `status` | 排队中、运行中、等待中、已完成、失败、已取消或已中断 |
-| `message_cursor` | 该运行在所属会话消息流中最后一个已关联的消息序号 |
-| `plan` | 可选的结构化任务计划及步骤状态 |
-| `step_count` | 已消耗的模型轮数 |
-| `token_usage` | 可获取时记录输入和输出 Token 用量 |
-| `budget` | 步骤、时长、Token 和工具输出限制 |
-| `pending_approvals` | 正在等待用户决策的工具调用 |
-| `checkpoint_seq` | 单调递增的检查点序号 |
-| `created_at` / `updated_at` | 创建和更新时间 |
+| `schema_version` | 持久化结构版本；当前为 1 |
+| `run_id` / `session_id` | 运行任务及所属会话的唯一标识 |
+| `project_id` | 已授权项目或工作区标识；非项目任务可为空 |
+| `retry_of_run_id` | 新运行重试某个失败运行时，指向原运行 |
+| `status` | 当前生命周期状态，见下方状态机 |
+| `revision` | 单调递增的状态版本，用于乐观并发控制 |
+| `message_cursor` | 该运行最后关联的会话消息序号；0 表示尚无消息 |
+| `plan` | 可选的不可变结构化计划及步骤状态 |
+| `step_count` / `tool_call_count` | 已消耗的模型轮数和工具调用次数 |
+| `token_usage` | 已知的累计输入和输出 Token 用量；未知计数保持为空 |
+| `budget` | 本次运行的明确资源上限 |
+| `pending_approvals` | 当前等待用户决策的 Forge 内部 ToolCall ID |
+| `pending_input_id` | 当前等待用户补充信息的请求标识 |
+| `checkpoint_seq` | 最近成功持久化的检查点序号；0 表示尚无检查点 |
+| `resume_count` | 从 interrupted 恢复并重新入队的次数 |
+| `failure` | 失败时保存的脱敏错误代码和描述 |
+| `created_at` / `updated_at` | 创建和最近一次持久化更新时间 |
+| `started_at` / `finished_at` | 首次开始时间及进入终态的时间 |
+| `cancel_requested_at` | 取消请求时间 |
+| `last_interrupted_at` | 最近一次检测到进程中断的时间 |
 
-持久化状态必须使用带版本号的数据结构。不得使用 pickle 将任意 Python 对象作为长期存储格式。
+所有时间戳必须带时区并统一存为 UTC。RunState、RunBudget、RunPlan、计划步骤和失败摘要均为不可变模型；未知字段一律拒绝。持久化状态使用带版本号的 JSON 结构，不得使用 pickle。
 
-RunState 不嵌入完整消息历史，消息由独立的 MessageStore 持久化。MessageStore 以 `session_id + sequence` 作为会话内的消息排序与唯一定位依据，并为每条消息记录全局唯一的 `message_id` 和所属 `run_id`。`sequence` 必须在数据库事务中分配，保证同一会话内严格递增且不会因并发写入产生重复值；`run_id` 应建立索引，以便读取单次运行的消息。RunState 通过 `message_cursor` 记录该运行已关联的消息位置。
+#### 3.1.1 预算与计划
+
+每个 RunState 必须显式提供 RunBudget，不允许缺省为无限制运行。第一版强制设置最大模型轮数、运行时长、工具调用次数、并发工具数和单次工具输出字节数；Token 与预估费用上限在供应商或计价信息可用时配置。运行时必须执行这些限制，不能只把它们作为记录字段。
+
+RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progress`、`completed`、`skipped` 或 `blocked`。计划不是权限来源，模型生成或更新计划不能绕过工具校验和审批。
+
+#### 3.1.2 状态迁移
+
+| 当前状态 | 允许的下一状态 | 迁移规则 |
+|---|---|---|
+| `queued` | `running`、`cancelled` | 开始调度，或在尚未开始时取消 |
+| `running` | `waiting_for_approval`、`waiting_for_input`、`cancelling`、`completed`、`failed`、`interrupted` | 执行、等待、完成、失败或中断 |
+| `waiting_for_approval` | `running`、`cancelled` | 所有待审批调用都已处理后恢复；用户取消则取消运行 |
+| `waiting_for_input` | `running`、`cancelled` | 用户补充消息已持久化后恢复；用户取消则取消运行 |
+| `cancelling` | `cancelled` | 停止新调度并完成正在运行的子进程或容器终止 |
+| `interrupted` | `queued`、`failed`、`cancelled` | 仅通过恢复校验重新入队；无法安全恢复时失败或由用户取消 |
+| `completed`、`failed`、`cancelled` | 无 | 终态，不允许原地重新启动 |
+
+状态模型提供专用操作，避免绕过等待与恢复语义：
+
+- `resolve_approval(tool_call_id)` 逐个移除已处理的审批；只有最后一个审批处理完毕后才回到 `running`。用户拒绝某个工具调用时，应将拒绝记录为该调用的权限结果，再让运行时继续，而不是自动取消整个任务。
+- `provide_input(message_sequence)` 只在用户补充消息已经写入 MessageStore 后调用，并在同一数据库事务中推进 `message_cursor` 和恢复 `running`。
+- 正在执行的任务收到取消请求后先进入 `cancelling`，不再调度新工具；子进程或容器终止后再进入 `cancelled`。排队或等待中的任务可以直接取消。
+- `completed`、`failed`、`cancelled` 是终态。重试失败任务时创建新的 `run_id`，并通过 `retry_of_run_id` 关联原运行，不复用已终结的状态记录。
+
+#### 3.1.3 中断恢复
+
+`interrupted` 表示执行进程意外消失，不代表任务失败。恢复协调器必须在重新入队前完成三项检查，并通过 `ResumeValidation` 明确报告结果：
+
+1. **检查点有效：** 验证最近检查点的结构版本、完整性和引用的数据；如果尚未创建检查点，必须验证可从初始持久化输入安全重建。
+2. **工具调用已对账：** 对每个未完成调用确认它尚未开始、已经完成且结果已持久化，或具备可靠幂等键可安全重试。结果未知的非幂等修改操作不得自动重放。
+3. **预算仍有效：** 重新计算已消耗步骤、Token、工具调用及运行时长，确认剩余预算足够继续执行。
+
+三项检查全部通过后，`resume()` 才能将任务转为 `queued`，由正常调度器重新启动；任一检查失败时保持中断状态，或由恢复协调器记录失败原因后转为 `failed`。恢复过程不直接将状态改成 `running`。
+
+#### 3.1.4 消息、检查点与并发写入
+
+RunState 不嵌入完整消息历史，消息由独立的 MessageStore 持久化。MessageStore 以 `session_id + sequence` 作为会话内的消息排序与唯一定位依据，并为每条消息记录全局唯一的 `message_id` 和所属 `run_id`。`sequence` 必须在数据库事务中分配，保证同一会话内严格递增且不会因并发写入产生重复值；`run_id` 应建立索引，以便读取单次运行的消息。RunState 通过 `message_cursor` 记录该运行已关联的消息位置，游标只能严格递增。
+
+`checkpoint_seq` 从 1 开始连续递增；只有检查点内容成功持久化后才推进序号。状态更新、消息追加、审批决策和事件序号应在需要保持一致的数据库事务中提交。持久化层使用 `WHERE run_id = ? AND revision = ?` 进行 compare-and-swap；revision 不匹配时返回 `state_conflict`，由调用方重新加载最新状态，不能覆盖写入。
 
 ### 3.2 消息协议
 
@@ -406,13 +453,15 @@ async def run(run_id):
 
 ## 11. 取消与恢复
 
-- 用户取消必须成为持久化的状态变化。
-- 取消后，运行时不得再调度新的工具。
-- 正在运行的子进程或容器应在有上限的宽限期内终止。
-- 在重要状态变化和工具执行结果产生后写入检查点。
-- 恢复时从最近一个有效检查点继续，并核对尚未结束的工具调用。
-- 如果某个修改类工具的执行结果未知，不得自动重放该操作。
+- 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
+- 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
+- 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
+- 进程异常退出且持久化状态为 `running` 时，将任务标记为 `interrupted`；不要把它误记为 `failed`。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
+- 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
+- 恢复协调器必须验证检查点、对账所有未完成工具调用，并重新检查剩余预算；全部通过后将任务重新放入 `queued`，由正常调度器执行。
+- 如果某个修改类工具的执行结果未知，不得自动重放该操作；无法安全消除不确定性时，保持中断并要求人工处理，或记录明确的恢复失败。
 - 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
+- 对状态和进度的并发写入必须使用 revision compare-and-swap；冲突时重新加载状态，不得最后写入者覆盖。
 
 ## 12. 测试策略
 
