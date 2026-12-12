@@ -17,7 +17,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from forge.events import RuntimeEvent, RuntimeEventData, RuntimeEventType
 
-
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
 _MAX_WORKER_ID_LENGTH = 128
