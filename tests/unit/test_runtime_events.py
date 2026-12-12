@@ -26,7 +26,6 @@ from forge.events import (
     ToolCallStartedData,
 )
 
-
 CREATED = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
 RUN_ID = UUID("00000000-0000-0000-0000-000000000001")
 SESSION_ID = UUID("00000000-0000-0000-0000-000000000002")
