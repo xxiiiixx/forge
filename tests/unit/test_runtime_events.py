@@ -25,7 +25,6 @@ from forge.events import (
     ToolCallFailedData,
     ToolCallStartedData,
 )
-from forge.models import RunStatus
 
 
 CREATED = datetime(2026, 12, 12, 8, 0, tzinfo=UTC)
@@ -75,8 +74,8 @@ def all_events() -> list[RuntimeEvent]:
         make_event(
             RuntimeEventType.RUN_STATUS_CHANGED,
             RunStatusChangedData(
-                from_status=RunStatus.QUEUED,
-                to_status=RunStatus.RUNNING,
+                from_status="queued",
+                to_status="running",
             ),
         ),
         make_event(
@@ -218,8 +217,8 @@ def test_state_transition_events_require_state_revision() -> None:
             sequence=1,
             type=RuntimeEventType.RUN_STATUS_CHANGED,
             data=RunStatusChangedData(
-                from_status=RunStatus.QUEUED,
-                to_status=RunStatus.RUNNING,
+                from_status="queued",
+                to_status="running",
             ),
         )
 
@@ -317,8 +316,8 @@ def test_runtime_event_rejects_unknown_envelope_fields() -> None:
 def test_run_status_changed_requires_different_states() -> None:
     with pytest.raises(ValidationError, match="不能相同"):
         RunStatusChangedData(
-            from_status=RunStatus.RUNNING,
-            to_status=RunStatus.RUNNING,
+            from_status="running",
+            to_status="running",
         )
 
 
