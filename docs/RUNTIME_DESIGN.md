@@ -388,38 +388,83 @@ async def run(run_id):
 
 ## 8. 事件协议
 
-事件必须有明确类型、顺序，并关联 `run_id`、`session_id` 和单调递增的序号。初期事件类型如下：
+Forge 使用版本化、不可变的 `RuntimeEvent` 信封。事件类型由运行时产生，不接受模型或工具输出自行指定事件名称。每个事件都关联 `event_id`、`run_id`、`session_id` 和事件发生时间；事件数据使用与事件类型一一对应的 Pydantic 模型，拒绝未定义字段。
 
-| 事件 | 用途 |
-|---|---|
-| `run.started` | 运行任务开始 |
-| `run.status_changed` | 持久化的状态发生变化 |
-| `assistant.delta` | 模型文本流式片段 |
-| `tool.call_started` | 工具开始执行 |
-| `tool.approval_required` | 工具调用需要用户审批 |
-| `tool.call_completed` | 工具执行成功 |
-| `tool.call_failed` | 工具执行失败 |
-| `context.compacted` | 上下文摘要或检查点已更新 |
-| `run.checkpointed` | 已创建持久化检查点 |
-| `run.completed` | 运行任务完成 |
-| `run.failed` | 运行任务失败 |
-| `run.cancelled` | 运行任务已取消 |
+### 8.1 事件类型
 
-事件信封示例：
+| 事件 | 类型化数据 | 用途 |
+|---|---|---|
+| `run.started` | `RunStartedData` | 运行首次开始执行 |
+| `run.status_changed` | `RunStatusChangedData` | 持久化状态发生变化 |
+| `run.input_required` | `RunInputRequiredData` | 等待用户补充信息 |
+| `run.interrupted` | `RunInterruptedData` | Worker 或进程异常中断 |
+| `run.budget_exceeded` | `RunBudgetExceededData` | 触发整数型步骤、时间、工具或 Token 预算上限 |
+| `run.checkpointed` | `RunCheckpointedData` | 检查点成功持久化 |
+| `run.completed` | `RunCompletedData` | 运行任务完成 |
+| `run.failed` | `RunFailedData` | 运行任务失败 |
+| `run.cancelled` | `RunCancelledData` | 取消流程完成 |
+| `assistant.delta` | `AssistantDeltaData` | 模型文本流式片段 |
+| `tool.call_started` | `ToolCallStartedData` | 工具开始执行 |
+| `tool.approval_required` | `ToolApprovalRequiredData` | 工具调用需要用户审批 |
+| `tool.call_completed` | `ToolCallCompletedData` | 工具执行成功 |
+| `tool.call_failed` | `ToolCallFailedData` | 工具执行失败 |
+| `context.compacted` | `ContextCompactedData` | 上下文摘要已生成并持久化 |
+
+`run.status_changed` 记录 `from_status`、`to_status` 和可选原因；`state_revision` 位于事件信封，表示该状态变更事务提交后的 RunState revision。`run.input_required` 和 `tool.approval_required` 分别携带输入请求 ID、审批 ID，使客户端可以关联后续用户操作。
+
+工具完成事件只引用已经持久化的结果消息 ID，不复制原始工具输出。工具失败和运行失败事件只能包含经过脱敏、长度受限的错误代码与描述，不得携带异常对象、堆栈、密钥、环境变量或未经筛选的命令输出。模型文本片段单条限制为 16 KiB；更大的内容必须拆分成多个有序事件。
+
+### 8.2 事件信封
 
 ```json
 {
-  "event_id": "evt_...",
+  "schema_version": 1,
+  "event_id": "5ec0a13d-1f7d-4b5c-8d18-ef5e0a8a7b1a",
+  "run_id": "7d2e2f80-4b42-4a42-9d20-b2c7d5a9e2d1",
+  "session_id": "a8fda8b6-5c73-47ac-8bb5-2e4c5b4e7a10",
   "sequence": 42,
   "type": "tool.call_started",
-  "run_id": "run_...",
-  "session_id": "ses_...",
-  "created_at": "2026-12-11T12:00:00Z",
-  "data": {}
+  "created_at": "2026-12-12T08:00:00Z",
+  "state_revision": null,
+  "data": {
+    "tool_call_id": "8a8a7c0d-8e14-4c39-bca5-7d2a3a2e1d10",
+    "name": "filesystem.read_file"
+  }
 }
 ```
 
-第一版采用 SSE 作为传输方式。客户端应携带最后接收的事件序号重新连接。持久化状态才是权威数据源，不能用内存事件队列替代任务状态存储。
+字段规则：
+
+| 字段 | 规则 |
+|---|---|
+| `schema_version` | 当前为 1；结构变更必须显式升级版本 |
+| `event_id` | Forge 生成的全局唯一 UUID；重试写入时沿用原 ID |
+| `run_id` / `session_id` | 事件所属运行和会话 |
+| `sequence` | 单个 run 内从 1 开始严格递增的正整数 |
+| `type` | `RuntimeEventType` 中定义的事件名称 |
+| `created_at` | 必须带时区，模型统一转换为 UTC |
+| `state_revision` | 对应状态更新时必填，记录提交后的 RunState revision；非状态事件可为空 |
+| `data` | 与 `type` 严格匹配的不可变类型化数据 |
+
+事件序号是 **run-scoped**，数据库唯一约束为 `(run_id, sequence)`；不承诺不同 run 之间的全局顺序。第一版 SSE 端点按单个 run 订阅，因此 `Last-Event-ID` 使用该 run 的整数 sequence。未来如需会话级聚合事件流，应另行定义 session-scoped 序号，不得把多个 run 的 sequence 混用。
+
+### 8.3 持久化、发布与重放语义
+
+1. `RuntimeEvent` 负责验证信封、事件类型、类型化数据和时间戳；它不自行分配 sequence。sequence 必须由 EventStore 在数据库事务内分配。
+2. 当事件对应 RunState 或消息变更时，状态、消息、事件记录和 Outbox 记录必须在同一个数据库事务中提交。事件发布失败不能回滚已经提交的任务状态，也不能丢失待发布事件。
+3. Outbox Publisher 读取待发布记录，发布成功后再标记为已发送。若发布成功但标记前进程崩溃，允许重复投递；系统提供 **at-least-once**，不宣称跨数据库和消息传输层的 exactly-once。
+4. 下游消费者以 `event_id` 去重；事件记录不可原地修改，修正信息必须追加新事件。
+5. EventStore 是事件重放的权威来源。内存 EventBus 只能作为唤醒订阅者的通知机制，不能作为唯一事件存储。
+
+### 8.4 SSE 断线续传
+
+- 每个运行任务提供独立事件流；服务端按 `sequence` 升序发送持久化事件，并将 sequence 写入 SSE 的 `id` 字段。
+- 客户端重连时发送 `Last-Event-ID`；服务端只重放该 run 中 `sequence > cursor` 的事件，不能只订阅新事件而遗漏断线期间已经持久化的事件。
+- 初次连接没有 cursor 时，从约定的起始位置读取；客户端需要完整时间线时从最早保留事件开始。
+- 如果 cursor 早于事件保留范围，服务端必须明确要求客户端重新获取 RunState 快照和可用事件范围，不能静默跳过缺失事件。
+- 事件持久化与 SSE 推送解耦；客户端断线不影响运行任务，重连也不触发工具重放。
+
+事件保留周期、会话级聚合流和压缩后的快照格式留待 EventStore / API 阶段确定。
 
 ## 9. 停止条件与预算
 
