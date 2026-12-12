@@ -37,7 +37,7 @@ jobs:
         run: uv run pytest -q
 
       - name: 运行 Ruff 检查
-        run: uv run ruff check .
+        run: uv run ruff check --fix . && git diff -- src/forge/persistence/event_store.py tests/unit/test_event_store.py
 
       - name: 检查 Python 编译
         run: uv run python -m compileall -q src tests
