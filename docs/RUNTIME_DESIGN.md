@@ -456,15 +456,42 @@ Forge 使用版本化、不可变的 `RuntimeEvent` 信封。事件类型由运�
 4. 下游消费者以 `event_id` 去重；事件记录不可原地修改，修正信息必须追加新事件。
 5. EventStore 是事件重放的权威来源。内存 EventBus 只能作为唤醒订阅者的通知机制，不能作为唯一事件存储。
 
-### 8.4 SSE 断线续传
+### 8.4 SQLite EventStore 与 Outbox
+
+第一版使用 Python 标准库 `sqlite3`，不引入 ORM 或消息代理依赖。schema migration 版本从 1 开始，核心表如下：
+
+| 表 | 作用 | 关键约束 |
+|---|---|---|
+| `runtime_events` | 不可变事件日志 | `event_id` 主键、`(run_id, sequence)` 唯一、sequence 大于 0 |
+| `outbox` | 待发布事件队列 | `event_id` 主键并外键关联事件；记录可用时间、尝试次数、租约和发布时间 |
+| `schema_migrations` | 数据库迁移版本 | version 主键 |
+
+`RuntimeEventDraft` 不包含 sequence。EventStore 在 `BEGIN IMMEDIATE` 写事务中读取该 run 的最大 sequence 并加一，再插入事件和 Outbox 记录；SQLite 写锁将并发写事务串行化，`UNIQUE(run_id, sequence)` 是最终完整性约束。不同 run 的序号彼此独立。相同 `event_id` 和相同内容的重试返回已存事件，不重复插入 Outbox；相同 ID 对应不同内容时返回冲突。
+
+`append_many` 在一个事务中追加整批事件。持久化状态仓储可使用 EventStore 提供的共享事务上下文，并通过 `append_many_in_transaction` 将状态、消息、事件和 Outbox 写入同一个 SQLite 事务；调用方负责提交或回滚。不得先提交状态、再单独追加事件。
+
+Outbox Publisher 的工作流程：
+
+1. 使用 `BEGIN IMMEDIATE` 领取一批到期记录，并为每条记录生成唯一 lease token。
+2. 将 `locked_by`、`lease_token`、`locked_until` 和递增后的 `attempts` 原子写入。
+3. 在事务外调用发布回调，避免网络或用户代码占用 SQLite 写锁。
+4. 成功后使用 lease token 确认发布；失败则释放租约并设置下一次 `available_at`。
+5. 过期租约可被其他 worker 接管；旧 worker 的 token 随即失效，不能确认新 worker 的投递结果。
+
+失败重试采用有上限的指数退避。数据库只保存稳定的错误代码，不保存异常文本、堆栈或可能含密钥的传输错误。Publisher 的投递回调应以 `event_id` 作为消费者幂等键。
+
+数据库使用 WAL 和 FULL synchronous。文件数据库每次操作使用独立连接；`:memory:` 仅用于单进程测试。事件表不提供原地更新接口。事件保留与清理策略暂不实现。
+
+### 8.5 SSE 断线续传
 
 - 每个运行任务提供独立事件流；服务端按 `sequence` 升序发送持久化事件，并将 sequence 写入 SSE 的 `id` 字段。
 - 客户端重连时发送 `Last-Event-ID`；服务端只重放该 run 中 `sequence > cursor` 的事件，不能只订阅新事件而遗漏断线期间已经持久化的事件。
+- EventStore 的 `list_events(run_id, after_sequence, limit)` 提供按序游标读取能力，供后续 SSE API 使用。
 - 初次连接没有 cursor 时，从约定的起始位置读取；客户端需要完整时间线时从最早保留事件开始。
 - 如果 cursor 早于事件保留范围，服务端必须明确要求客户端重新获取 RunState 快照和可用事件范围，不能静默跳过缺失事件。
 - 事件持久化与 SSE 推送解耦；客户端断线不影响运行任务，重连也不触发工具重放。
 
-事件保留周期、会话级聚合流和压缩后的快照格式留待 EventStore / API 阶段确定。
+SSE endpoint、事件保留周期、会话级聚合流和压缩后的快照格式留待后续阶段实现。
 
 ## 9. 停止条件与预算
 

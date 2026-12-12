@@ -175,7 +175,7 @@ stateDiagram-v2
 5. 每个工具调用都必须经过参数校验和权限引擎。
 6. 如果需要审批，任务暂停并发布审批事件。
 7. 用户批准后，工具通过选定的执行后端运行。
-8. 工具结果、RunState、RuntimeEvent 和 Outbox 记录在同一数据库事务中持久化，再由 Outbox Publisher 向界面事件流发布；发布采用至少一次语义，客户端按 event_id 去重。
+8. EventStore 将 RuntimeEvent 与 Outbox 记录在同一数据库事务中持久化，再由 Outbox Publisher 向界面事件流发布；发布采用至少一次语义，客户端按 event_id 去重。RunState 和 MessageStore 落地后，相关状态、消息、事件与 Outbox 必须复用同一事务。
 9. 运行时持续执行，直到完成、失败、取消或进入等待状态。
 10. 任务是否完成应依据可观察的检查结果（例如测试结果和代码差异），不能只依据模型的自我判断。
 
