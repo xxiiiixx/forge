@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import math
-import re
-import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import math
 from pathlib import Path
+import re
+import sqlite3
 from threading import RLock
 from uuid import UUID, uuid4
 
@@ -96,7 +96,7 @@ class RuntimeEventDraft(BaseModel):
         return _utc_datetime(value, "created_at")
 
     @model_validator(mode="after")
-    def validate_event_contract(self) -> "RuntimeEventDraft":
+    def validate_event_contract(self) -> RuntimeEventDraft:
         # 复用正式信封的类型、payload 和 state_revision 校验。
         self.to_event(sequence=1)
         return self
@@ -680,7 +680,7 @@ class SQLiteEventStore:
                 self._keeper.close()
                 self._keeper = None
 
-    def __enter__(self) -> "SQLiteEventStore":
+    def __enter__(self) -> SQLiteEventStore:
         if self._closed:
             raise EventStoreError("EventStore 已关闭")
         return self
