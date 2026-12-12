@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import math
+import re
+import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-import math
 from pathlib import Path
-import re
-import sqlite3
 from threading import RLock
 from uuid import UUID, uuid4
 

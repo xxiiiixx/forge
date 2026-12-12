@@ -1,8 +1,8 @@
 """SQLite EventStore 与 Transactional Outbox 的单元测试。"""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
-import sqlite3
 from uuid import UUID, uuid4
 
 import pytest
