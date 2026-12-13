@@ -190,16 +190,6 @@ def test_append_many_deduplicates_repeated_id_inside_same_batch(store) -> None:
 
 
 def test_sequence_is_scoped_to_run_and_session_is_consistent(store) -> None:
-    another_run = uuid4()
-
-    first = store.append(make_draft())
-    other = store.append(make_draft(run_id=another_run, session_id=uuid4()))
-    second = store.append(make_draft(content="next"))
-
-    assert (first.sequence, other.sequence, second.sequence) == (1, 1, 2)
-
-
-def test_append_many_allocates_sequences_per_run_and_reuses_session(store) -> None:
     run_a, run_b = uuid4(), uuid4()
     session_a, session_b = uuid4(), uuid4()
     store.append(make_draft(run_id=run_a, session_id=session_a, content="existing"))
