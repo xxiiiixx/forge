@@ -2,8 +2,8 @@
 
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from sqlite3 import Connection
 from uuid import UUID
-import sqlite3
 
 from pydantic import Field
 
@@ -385,7 +385,7 @@ class SQLiteRuntimeStore:
             return committed_state, stored_messages, stored_events
 
     @staticmethod
-    def _insert_run(connection: sqlite3.Connection, state: RunState) -> None:
+    def _insert_run(connection: Connection, state: RunState) -> None:
         """在调用方事务中插入初始运行状态。"""
         connection.execute(
             """
@@ -402,7 +402,7 @@ class SQLiteRuntimeStore:
         )
 
     @staticmethod
-    def _get_run_row(connection: sqlite3.Connection, run_id: UUID) -> sqlite3.Row | None:
+    def _get_run_row(connection: Connection, run_id: UUID) -> sqlite3.Row | None:
         return connection.execute(
             """
             SELECT session_id, revision, status, payload_json
@@ -439,7 +439,7 @@ class SQLiteRuntimeStore:
             raise ValueError("新 RunState.revision 必须等于 expected_revision + 1")
 
     @staticmethod
-    def _check_message_cursor(connection: sqlite3.Connection, state: RunState) -> None:
+    def _check_message_cursor(connection: Connection, state: RunState) -> None:
         """拒绝把运行游标推进到尚未持久化的会话消息位置。"""
         row = connection.execute(
             """
@@ -454,7 +454,7 @@ class SQLiteRuntimeStore:
 
     def _append_messages_in_transaction(
         self,
-        connection: sqlite3.Connection,
+        connection: Connection,
         session_id: UUID,
         run_id: UUID,
         messages: tuple[Message, ...],
