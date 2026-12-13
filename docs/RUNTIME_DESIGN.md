@@ -183,6 +183,20 @@ ToolCall 只描述模型提出的调用请求，不描述工具是否已经执�
 - 拒绝协议中未定义的字段，避免供应商私有数据进入核心协议。
 - ToolCall 不包含执行状态、开始时间、结束时间、退出码或执行结果。
 
+#### 3.3.5 工具定义与注册表
+
+`ToolDefinition` 是向模型公开的不可变工具描述，包含唯一名称、非空用途说明和参数 JSON Schema。参数 Schema 的根类型必须为 `object`；如果提供 `properties`、`required` 或 `additionalProperties`，注册时会检查其基础结构。注册后，Schema 中的嵌套对象和数组也不可修改。
+
+`ToolRegistry` 负责按注册顺序管理 `ToolDefinition`：
+
+- `register(tool)` 注册工具；同名注册明确报错，不静默覆盖。
+- `get(name)` 按名称查找；名称不存在时抛出 `ToolNotFoundError`。
+- `unregister(name)` 注销指定工具；名称不存在时同样明确报错。
+- `list_tools()` 返回按注册顺序排列的不可变元组。
+- `schemas()` 返回 `name`、`description` 和 `parameters` 三个字段组成的独立 JSON Schema 快照，可直接传给 `ModelAdapter.generate(tools=...)`。调用方修改导出副本不会影响注册表。
+
+注册表只管理工具元数据，不保存可执行函数、不执行参数校验、不作权限判断，也不调度工具。建议在运行开始前完成工具注册；运行期间的动态变更由上层运行时协调。
+
 #### 3.3.4 与消息及执行结果的关联
 
 - 一条 assistant 消息可以包含多个 ToolCall，顺序与模型响应中的调用顺序一致。
