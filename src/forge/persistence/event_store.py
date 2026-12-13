@@ -26,6 +26,7 @@ from forge.validation import (
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
 _MAX_WORKER_ID_LENGTH = 128
+_EVENT_ID_LOOKUP_BATCH_SIZE = 900
 
 
 @contextmanager
@@ -371,22 +372,29 @@ class SQLiteEventStore:
         if not items:
             return ()
 
+        event_ids = tuple(dict.fromkeys(draft.event_id for draft in items))
+        events_by_id: dict[UUID, RuntimeEvent] = {}
+        for offset in range(0, len(event_ids), _EVENT_ID_LOOKUP_BATCH_SIZE):
+            batch = event_ids[offset : offset + _EVENT_ID_LOOKUP_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = connection.execute(
+                "SELECT event_id, payload_json FROM runtime_events "
+                f"WHERE event_id IN ({placeholders})",
+                tuple(str(event_id) for event_id in batch),
+            ).fetchall()
+            events_by_id.update(
+                {
+                    UUID(row["event_id"]): RuntimeEvent.model_validate_json(row["payload_json"])
+                    for row in rows
+                }
+            )
+
         next_sequences: dict[UUID, int] = {}
         session_ids: dict[UUID, UUID] = {}
-        events_by_id: dict[UUID, RuntimeEvent] = {}
         appended: list[RuntimeEvent] = []
 
         for draft in items:
             stored = events_by_id.get(draft.event_id)
-            if stored is None:
-                existing = connection.execute(
-                    "SELECT payload_json FROM runtime_events WHERE event_id = ?",
-                    (str(draft.event_id),),
-                ).fetchone()
-                if existing is not None:
-                    stored = RuntimeEvent.model_validate_json(existing["payload_json"])
-                    events_by_id[draft.event_id] = stored
-
             if stored is not None:
                 candidate = draft.to_event(sequence=stored.sequence)
                 if stored != candidate:

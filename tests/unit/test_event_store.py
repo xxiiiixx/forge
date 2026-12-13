@@ -223,10 +223,34 @@ def test_append_many_reuses_event_lookup_for_duplicate_ids(store) -> None:
     lookups = [
         statement
         for statement in statements
-        if statement.startswith("SELECT payload_json FROM runtime_events WHERE event_id")
+        if statement.startswith(
+            "SELECT event_id, payload_json FROM runtime_events WHERE event_id IN"
+        )
     ]
     assert first == duplicate
     assert len(lookups) == 1
+
+
+def test_append_many_chunks_event_id_lookups_to_fit_sqlite_limit(store) -> None:
+    drafts = [make_draft(event_id=uuid4()) for _ in range(901)]
+    statements = []
+
+    with store.transaction() as connection:
+        connection.set_trace_callback(statements.append)
+        events = store.append_many_in_transaction(connection, drafts)
+        connection.set_trace_callback(None)
+
+    lookups = [
+        statement
+        for statement in statements
+        if statement.startswith(
+            "SELECT event_id, payload_json FROM runtime_events WHERE event_id IN"
+        )
+    ]
+    assert len(events) == 901
+    assert [event.sequence for event in events[:2]] == [1, 2]
+    assert events[-1].sequence == 901
+    assert len(lookups) == 2
 
 
 def test_append_many_rejects_conflicting_duplicate_ids_inside_batch(store) -> None:
