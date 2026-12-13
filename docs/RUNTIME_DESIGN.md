@@ -346,7 +346,7 @@ result = await runtime.run(state, messages)
 1. 验证输入消息与运行状态；queued 任务迁移为 running。
 2. 每次模型请求前由 StopController 检查取消、墙钟时长、模型轮数和 Token 预算。
 3. 从 ToolDispatcher 所持有的同一个 ToolRegistry 导出工具 Schema，交给 ModelAdapter。
-4. 收到响应后记录模型轮数和可确认的累计 Token 用量。
+4. 收到响应后记录模型轮数和可确认的累计 Token 用量，并再次检查墙钟预算，避免超时返回的响应继续驱动后续操作。
 5. finish_reason 为 tool_calls 时，将 assistant 工具调用消息加入历史，交给 ToolDispatcher 执行，并将每个 ToolResult 转成关联原始 ToolCall ID 的 tool 消息。
 6. 工具结果追加到消息历史后，回到模型请求步骤。
 7. finish_reason 为 end_turn 且最终文本非空时，将运行迁移为 completed；模型错误、无效响应、未知结束原因或预算耗尽则迁移为 failed。

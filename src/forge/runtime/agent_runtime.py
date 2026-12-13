@@ -128,19 +128,29 @@ class AgentRuntime:
                 # 外部取消必须传播给调用方，不能伪装成模型请求失败。
                 raise
             except ModelAdapterError:
+                state = state.record_model_step(None, at=self._now())
                 state = self._fail(state, "model_error", "模型请求失败，请检查模型适配器配置")
                 break
             except Exception:
                 # 不把供应商异常原文写入运行状态，避免泄露密钥或请求细节。
+                state = state.record_model_step(None, at=self._now())
                 state = self._fail(state, "model_error", "模型请求发生未预期错误")
                 break
 
             if not isinstance(response, ModelResponse):
+                state = state.record_model_step(None, at=self._now())
                 state = self._fail(state, "invalid_model_response", "模型适配器返回了无效响应")
                 break
 
             state = state.record_model_step(response.usage, at=self._now())
             transcript.append(response.message)
+
+            # 请求本身无法被预算检查强制中断；响应返回后立即再次检查墙钟时长。
+            try:
+                self._stop_controller.check_runtime(state)
+            except StopRequested as error:
+                state = self._finish_for_stop(state, error)
+                break
 
             if response.finish_reason == FinishReason.END_TURN:
                 if response.message.content is None or not response.message.content.strip():

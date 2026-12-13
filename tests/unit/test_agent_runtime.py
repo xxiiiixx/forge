@@ -281,6 +281,18 @@ async def test_run_fails_safely_when_model_adapter_raises() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_counts_model_adapter_failures_as_consumed_steps() -> None:
+    runtime, _, _ = build_runtime([ModelAdapterError("provider unavailable")])
+
+    result = await runtime.run(make_state(), [user_message()])
+
+    assert result.state.status == RunStatus.FAILED
+    assert result.state.step_count == 1
+    assert result.state.token_usage.input_tokens is None
+    assert result.state.token_usage.output_tokens is None
+
+
+@pytest.mark.asyncio
 async def test_run_fails_safely_on_unexpected_model_exception() -> None:
     runtime, _, _ = build_runtime([RuntimeError("/private/path/token=secret")])
 
@@ -333,6 +345,35 @@ async def test_run_maps_non_success_finish_reasons(
 
     assert result.state.status == RunStatus.FAILED
     assert result.state.failure.code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_run_counts_invalid_model_response_as_consumed_step() -> None:
+    runtime, _, _ = build_runtime(["invalid"])
+
+    result = await runtime.run(make_state(), [user_message()])
+
+    assert result.state.status == RunStatus.FAILED
+    assert result.state.failure.code == "invalid_model_response"
+    assert result.state.step_count == 1
+
+
+@pytest.mark.asyncio
+async def test_run_stops_if_model_response_arrives_after_runtime_budget() -> None:
+    clock_values = iter((NOW, NOW + timedelta(seconds=2)))
+    controller = StopController(clock=lambda: next(clock_values))
+    budget = make_budget(max_runtime_seconds=1)
+    runtime, adapter, _ = build_runtime(
+        [assistant_response("响应虽然返回，但已经超时")],
+        controller=controller,
+    )
+
+    result = await runtime.run(make_state(budget=budget), [user_message()])
+
+    assert result.state.status == RunStatus.FAILED
+    assert result.state.failure.code == "budget_exceeded"
+    assert result.state.step_count == 1
+    assert adapter.requests
 
 
 @pytest.mark.asyncio
