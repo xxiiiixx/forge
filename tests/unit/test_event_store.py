@@ -137,6 +137,28 @@ def test_append_many_is_atomic_and_allocates_contiguous_sequences(store) -> None
     assert store.pending_outbox_count() == 4
 
 
+def test_transaction_rolls_back_when_commit_fails() -> None:
+    store = SQLiteEventStore(":memory:")
+    with store._connection() as connection:
+        connection.execute("CREATE TABLE transaction_parent (id INTEGER PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE transaction_child ("
+            "parent_id INTEGER REFERENCES transaction_parent(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        with store.transaction() as connection:
+            connection.execute("INSERT INTO transaction_child VALUES (1)")
+
+    with store.transaction() as connection:
+        connection.execute("INSERT INTO transaction_parent VALUES (1)")
+
+    with store._connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM transaction_child").fetchone()[0] == 0
+    store.close()
+
+
 def test_shared_transaction_rolls_back_event_and_outbox_together(store) -> None:
     draft = make_draft()
 

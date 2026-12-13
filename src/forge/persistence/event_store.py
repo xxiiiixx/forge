@@ -34,11 +34,10 @@ def _write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Conne
     connection.execute("BEGIN IMMEDIATE")
     try:
         yield connection
+        connection.commit()
     except Exception:
         connection.rollback()
         raise
-    else:
-        connection.commit()
 
 
 def _validate_page_size(value: int, field_name: str) -> int:
