@@ -1,7 +1,7 @@
-"""模型适配器与统一消息类型。"""
+"""Forge 核心数据模型与协议类型。"""
 
 from forge.models.messages import Message, MessageRole
-from forge.models.model_response import FinishReason, ModelResponse, TokenUsage
+from forge.models.model_response import FinishReason, ModelResponse
 from forge.models.run_state import (
     PlanStepStatus,
     ResumeValidation,
@@ -12,6 +12,7 @@ from forge.models.run_state import (
     RunState,
     RunStatus,
 )
+from forge.models.token_usage import TokenUsage
 from forge.models.tool_calls import ToolCall
 from forge.models.tool_results import ToolError, ToolResult
 

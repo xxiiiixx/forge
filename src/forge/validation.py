@@ -2,7 +2,9 @@
 
 from datetime import UTC, datetime
 
+# 机器可读错误码会写入数据库和事件协议，长度与格式需要保持稳定。
 MACHINE_CODE_MAX_LENGTH = 64
+# 统一使用小写 snake_case，避免同一错误在不同模块出现多种拼写。
 MACHINE_CODE_PATTERN = r"^[a-z][a-z0-9_]*$"
 
 

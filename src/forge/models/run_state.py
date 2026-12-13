@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.models.model_response import TokenUsage
+from forge.models.token_usage import TokenUsage
 from forge.validation import (
     MACHINE_CODE_MAX_LENGTH,
     MACHINE_CODE_PATTERN,
@@ -22,17 +22,19 @@ from forge.validation import (
 class RunStatus(StrEnum):
     """运行任务的生命周期状态。"""
 
-    QUEUED = "queued"
-    RUNNING = "running"
-    WAITING_FOR_APPROVAL = "waiting_for_approval"
-    WAITING_FOR_INPUT = "waiting_for_input"
-    CANCELLING = "cancelling"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-    INTERRUPTED = "interrupted"
+    QUEUED = "queued"  # 已创建，等待调度器开始执行。
+    RUNNING = "running"  # 正在执行模型请求或工具操作。
+    WAITING_FOR_APPROVAL = "waiting_for_approval"  # 工具调用等待用户审批。
+    WAITING_FOR_INPUT = "waiting_for_input"  # 等待用户补充任务所需信息。
+    CANCELLING = "cancelling"  # 已请求取消，正在清理执行资源。
+    COMPLETED = "completed"  # 任务成功结束。
+    FAILED = "failed"  # 任务因不可恢复错误结束。
+    CANCELLED = "cancelled"  # 取消流程完成。
+    INTERRUPTED = "interrupted"  # 进程中断，等待恢复协调器检查。
 
 
+# 这些状态都意味着运行至少启动过一次，因此必须保留 started_at。
+# QUEUED 和尚未启动就被取消的任务不属于该集合。
 _STARTED_STATUSES = frozenset(
     {
         RunStatus.RUNNING,
@@ -44,6 +46,7 @@ _STARTED_STATUSES = frozenset(
         RunStatus.INTERRUPTED,
     }
 )
+# 终态不可再次迁移；只有成功、失败和取消完成属于终态。
 _TERMINAL_STATUSES = frozenset(
     {
         RunStatus.COMPLETED,
@@ -51,6 +54,7 @@ _TERMINAL_STATUSES = frozenset(
         RunStatus.CANCELLED,
     }
 )
+# 生命周期状态迁移白名单；等待输入、审批和恢复还需经过专用方法校验。
 _ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     RunStatus.QUEUED: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED}),
     RunStatus.RUNNING: frozenset(
@@ -76,11 +80,11 @@ _ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
 class PlanStepStatus(StrEnum):
     """运行计划中单个步骤的状态。"""
 
-    PENDING = "pending"
-    IN_PROGRESS = "in_progress"
-    COMPLETED = "completed"
-    SKIPPED = "skipped"
-    BLOCKED = "blocked"
+    PENDING = "pending"  # 尚未开始。
+    IN_PROGRESS = "in_progress"  # 正在执行。
+    COMPLETED = "completed"  # 已成功完成。
+    SKIPPED = "skipped"  # 根据计划或执行结果主动跳过。
+    BLOCKED = "blocked"  # 前置条件未满足，暂时无法执行。
 
 
 class RunPlanStep(ImmutableModel):

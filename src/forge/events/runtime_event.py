@@ -22,21 +22,21 @@ from forge.validation import (
 class RuntimeEventType(StrEnum):
     """运行时事件名称。"""
 
-    RUN_STARTED = "run.started"
-    RUN_STATUS_CHANGED = "run.status_changed"
-    RUN_INPUT_REQUIRED = "run.input_required"
-    RUN_INTERRUPTED = "run.interrupted"
-    RUN_BUDGET_EXCEEDED = "run.budget_exceeded"
-    RUN_CHECKPOINTED = "run.checkpointed"
-    RUN_COMPLETED = "run.completed"
-    RUN_FAILED = "run.failed"
-    RUN_CANCELLED = "run.cancelled"
-    ASSISTANT_DELTA = "assistant.delta"
-    TOOL_CALL_STARTED = "tool.call_started"
-    TOOL_APPROVAL_REQUIRED = "tool.approval_required"
-    TOOL_CALL_COMPLETED = "tool.call_completed"
-    TOOL_CALL_FAILED = "tool.call_failed"
-    CONTEXT_COMPACTED = "context.compacted"
+    RUN_STARTED = "run.started"  # 运行开始。
+    RUN_STATUS_CHANGED = "run.status_changed"  # 运行生命周期状态变化。
+    RUN_INPUT_REQUIRED = "run.input_required"  # 运行等待用户补充信息。
+    RUN_INTERRUPTED = "run.interrupted"  # 运行进程异常中断。
+    RUN_BUDGET_EXCEEDED = "run.budget_exceeded"  # 运行触发资源预算上限。
+    RUN_CHECKPOINTED = "run.checkpointed"  # 检查点已持久化。
+    RUN_COMPLETED = "run.completed"  # 运行成功结束。
+    RUN_FAILED = "run.failed"  # 运行失败结束。
+    RUN_CANCELLED = "run.cancelled"  # 运行取消完成。
+    ASSISTANT_DELTA = "assistant.delta"  # Assistant 流式文本片段。
+    TOOL_CALL_STARTED = "tool.call_started"  # 工具开始执行。
+    TOOL_APPROVAL_REQUIRED = "tool.approval_required"  # 工具调用需要用户审批。
+    TOOL_CALL_COMPLETED = "tool.call_completed"  # 工具执行成功。
+    TOOL_CALL_FAILED = "tool.call_failed"  # 工具执行失败。
+    CONTEXT_COMPACTED = "context.compacted"  # 上下文压缩完成。
 
 
 class _EventData(ImmutableModel):
@@ -215,6 +215,7 @@ class ContextCompactedData(_EventData):
         return self
 
 
+# 事件数据联合类型：限制 RuntimeEvent.data 只能使用已登记的事件载荷模型。
 RuntimeEventData = (
     RunStartedData
     | RunStatusChangedData
@@ -233,6 +234,7 @@ RuntimeEventData = (
     | ContextCompactedData
 )
 
+# 将事件名称映射到唯一载荷类型，避免事件类型与 data 结构错配。
 _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.RUN_STARTED: RunStartedData,
     RuntimeEventType.RUN_STATUS_CHANGED: RunStatusChangedData,
@@ -251,6 +253,7 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.CONTEXT_COMPACTED: ContextCompactedData,
 }
 
+# 这些事件描述已提交的运行状态变化，因此必须携带对应的 state_revision。
 _STATE_EVENT_TYPES = frozenset(
     {
         RuntimeEventType.RUN_STARTED,

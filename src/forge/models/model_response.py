@@ -6,35 +6,18 @@ from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.models.messages import Message, MessageRole
+from forge.models.token_usage import TokenUsage
 from forge.validation import validate_optional_non_blank
 
 
 class FinishReason(StrEnum):
     """模型本轮响应的结束原因。"""
 
-    END_TURN = "end_turn"
-    TOOL_CALLS = "tool_calls"
-    MAX_TOKENS = "max_tokens"
-    CONTENT_FILTER = "content_filter"
-    UNKNOWN = "unknown"
-
-
-class TokenUsage(ImmutableModel):
-    """模型响应的 Token 使用统计。"""
-
-
-    input_tokens: int | None = Field(
-        default=None,
-        ge=0,
-        strict=True,
-        description="输入 Token 数；未知时为空",
-    )
-    output_tokens: int | None = Field(
-        default=None,
-        ge=0,
-        strict=True,
-        description="输出 Token 数；未知时为空",
-    )
+    END_TURN = "end_turn"  # assistant 本轮回答完成。
+    TOOL_CALLS = "tool_calls"  # 响应包含需要运行时执行的工具调用。
+    MAX_TOKENS = "max_tokens"  # 生成达到模型或请求配置的 Token 上限。
+    CONTENT_FILTER = "content_filter"  # 响应因供应商内容过滤机制而结束。
+    UNKNOWN = "unknown"  # 供应商结束原因无法映射到已知类型。
 
 
 class ModelResponse(ImmutableModel):

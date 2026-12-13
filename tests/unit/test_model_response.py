@@ -83,7 +83,7 @@ def test_refusal_can_be_a_normal_end_turn() -> None:
     assert response.is_refusal is True
 
 
-def test_token_usage_is_optional_and_accepts_partial_values() -> None:
+def test_model_response_usage_is_optional_and_accepts_partial_values() -> None:
     no_usage = ModelResponse(
         message=Message(role=MessageRole.ASSISTANT, content="你好"),
         finish_reason=FinishReason.END_TURN,
@@ -93,18 +93,6 @@ def test_token_usage_is_optional_and_accepts_partial_values() -> None:
     assert no_usage.usage is None
     assert partial_usage.input_tokens == 12
     assert partial_usage.output_tokens is None
-
-
-@pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
-def test_token_usage_rejects_negative_counts(field: str) -> None:
-    with pytest.raises(ValidationError):
-        TokenUsage(**{field: -1})
-
-
-@pytest.mark.parametrize("field", ["input_tokens", "output_tokens"])
-def test_token_usage_rejects_boolean_counts(field: str) -> None:
-    with pytest.raises(ValidationError):
-        TokenUsage(**{field: True})
 
 
 def test_source_id_is_optional_and_preserved() -> None:
