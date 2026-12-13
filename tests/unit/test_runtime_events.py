@@ -333,14 +333,25 @@ def test_assistant_delta_is_bounded_and_non_empty() -> None:
         AssistantDeltaData(response_id=RESPONSE_ID, chunk_index=True, content="x")
 
 
-def test_tool_event_names_are_validated() -> None:
+@pytest.mark.parametrize(
+    ("event_model", "extra_fields"),
+    [
+        (ToolCallStartedData, {}),
+        (ToolApprovalRequiredData, {"approval_id": APPROVAL_ID}),
+        (ToolCallCompletedData, {"result_message_id": MESSAGE_ID}),
+        (
+            ToolCallFailedData,
+            {"error_code": "tool_error", "message": "执行失败"},
+        ),
+    ],
+)
+@pytest.mark.parametrize("invalid_name", [" ", " shell.run", "shell.run "])
+def test_tool_event_names_are_validated(event_model, extra_fields, invalid_name) -> None:
     with pytest.raises(ValidationError):
-        ToolCallStartedData(tool_call_id=TOOL_CALL_ID, name=" shell.run")
-    with pytest.raises(ValidationError):
-        ToolApprovalRequiredData(
+        event_model(
             tool_call_id=TOOL_CALL_ID,
-            approval_id=APPROVAL_ID,
-            name=" ",
+            name=invalid_name,
+            **extra_fields,
         )
 
 

@@ -27,6 +27,46 @@ class RunStatus(StrEnum):
     INTERRUPTED = "interrupted"
 
 
+_STARTED_STATUSES = frozenset(
+    {
+        RunStatus.RUNNING,
+        RunStatus.WAITING_FOR_APPROVAL,
+        RunStatus.WAITING_FOR_INPUT,
+        RunStatus.CANCELLING,
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.INTERRUPTED,
+    }
+)
+_TERMINAL_STATUSES = frozenset(
+    {
+        RunStatus.COMPLETED,
+        RunStatus.FAILED,
+        RunStatus.CANCELLED,
+    }
+)
+_ALLOWED_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
+    RunStatus.QUEUED: frozenset({RunStatus.RUNNING, RunStatus.CANCELLED}),
+    RunStatus.RUNNING: frozenset(
+        {
+            RunStatus.WAITING_FOR_APPROVAL,
+            RunStatus.WAITING_FOR_INPUT,
+            RunStatus.CANCELLING,
+            RunStatus.COMPLETED,
+            RunStatus.FAILED,
+            RunStatus.INTERRUPTED,
+        }
+    ),
+    RunStatus.WAITING_FOR_APPROVAL: frozenset({RunStatus.CANCELLED}),
+    RunStatus.WAITING_FOR_INPUT: frozenset({RunStatus.CANCELLED}),
+    RunStatus.CANCELLING: frozenset({RunStatus.CANCELLED}),
+    RunStatus.INTERRUPTED: frozenset({RunStatus.FAILED, RunStatus.CANCELLED}),
+    RunStatus.COMPLETED: frozenset(),
+    RunStatus.FAILED: frozenset(),
+    RunStatus.CANCELLED: frozenset(),
+}
+
+
 class PlanStepStatus(StrEnum):
     """运行计划中单个步骤的状态。"""
 
@@ -341,25 +381,22 @@ class RunState(ImmutableModel):
             if self.last_interrupted_at > self.updated_at:
                 raise ValueError("last_interrupted_at 不能晚于 updated_at")
 
-        if self.status in {
-            RunStatus.RUNNING,
-            RunStatus.WAITING_FOR_APPROVAL,
-            RunStatus.WAITING_FOR_INPUT,
-            RunStatus.CANCELLING,
-            RunStatus.COMPLETED,
-            RunStatus.FAILED,
-            RunStatus.INTERRUPTED,
-        } and self.started_at is None:
+        if self.cancel_requested_at is not None:
+            if self.cancel_requested_at < self.created_at:
+                raise ValueError("cancel_requested_at 不能早于 created_at")
+            if self.started_at is not None and self.cancel_requested_at < self.started_at:
+                raise ValueError("cancel_requested_at 不能早于 started_at")
+            if self.cancel_requested_at > self.updated_at:
+                raise ValueError("cancel_requested_at 不能晚于 updated_at")
+            if self.finished_at is not None and self.cancel_requested_at > self.finished_at:
+                raise ValueError("cancel_requested_at 不能晚于 finished_at")
+
+        if self.status in _STARTED_STATUSES and self.started_at is None:
             raise ValueError(f"status={self.status.value} 时必须提供 started_at")
 
-        terminal = {
-            RunStatus.COMPLETED,
-            RunStatus.FAILED,
-            RunStatus.CANCELLED,
-        }
-        if self.status in terminal and self.finished_at is None:
+        if self.status in _TERMINAL_STATUSES and self.finished_at is None:
             raise ValueError(f"status={self.status.value} 时必须提供 finished_at")
-        if self.status not in terminal and self.finished_at is not None:
+        if self.status not in _TERMINAL_STATUSES and self.finished_at is not None:
             raise ValueError("非终态不能设置 finished_at")
 
         if self.status == RunStatus.WAITING_FOR_APPROVAL:
@@ -417,25 +454,7 @@ class RunState(ImmutableModel):
     ) -> "RunState":
         """执行不涉及用户输入或恢复校验的合法状态迁移。"""
         target = RunStatus(target)
-        allowed = {
-            RunStatus.QUEUED: {RunStatus.RUNNING, RunStatus.CANCELLED},
-            RunStatus.RUNNING: {
-                RunStatus.WAITING_FOR_APPROVAL,
-                RunStatus.WAITING_FOR_INPUT,
-                RunStatus.CANCELLING,
-                RunStatus.COMPLETED,
-                RunStatus.FAILED,
-                RunStatus.INTERRUPTED,
-            },
-            RunStatus.WAITING_FOR_APPROVAL: {RunStatus.CANCELLED},
-            RunStatus.WAITING_FOR_INPUT: {RunStatus.CANCELLED},
-            RunStatus.CANCELLING: {RunStatus.CANCELLED},
-            RunStatus.INTERRUPTED: {RunStatus.FAILED, RunStatus.CANCELLED},
-            RunStatus.COMPLETED: set(),
-            RunStatus.FAILED: set(),
-            RunStatus.CANCELLED: set(),
-        }
-        if target not in allowed[self.status]:
+        if target not in _ALLOWED_TRANSITIONS[self.status]:
             raise ValueError(
                 f"不允许状态迁移：{self.status.value} -> {target.value}；"
                 "等待状态、任务恢复必须使用专用方法"

@@ -5,11 +5,16 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.models.run_state import RunStatus
-from forge.validation import normalize_utc_timestamp, validate_non_blank, validate_trimmed_name
+from forge.validation import (
+    normalize_utc_timestamp,
+    validate_non_blank,
+    validate_optional_non_blank,
+    validate_trimmed_name,
+)
 
 
 class RuntimeEventType(StrEnum):
@@ -35,6 +40,17 @@ class RuntimeEventType(StrEnum):
 class _EventData(ImmutableModel):
     """事件专属数据的不可变基类。"""
 
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def validate_tool_name(cls, value: str) -> str:
+        """统一校验工具注册名称。"""
+        return validate_trimmed_name(value)
+
+    @field_validator("prompt", "message", "content", check_fields=False)
+    @classmethod
+    def validate_non_blank_text(cls, value: str, info: ValidationInfo) -> str:
+        """统一校验必填文本字段，同时保留字段级错误信息。"""
+        return validate_non_blank(value, info.field_name)
 
 
 class RunStartedData(_EventData):
@@ -59,8 +75,7 @@ class RunStatusChangedData(_EventData):
     def validate_status_change(self) -> "RunStatusChangedData":
         if self.from_status == self.to_status:
             raise ValueError("状态变化事件的 from_status 和 to_status 不能相同")
-        if self.reason is not None and not self.reason.strip():
-            raise ValueError("reason 不能是空白字符串")
+        validate_optional_non_blank(self.reason, "reason")
         return self
 
 
@@ -69,11 +84,6 @@ class RunInputRequiredData(_EventData):
 
     input_request_id: UUID = Field(description="用户输入请求的唯一标识")
     prompt: str = Field(min_length=1, max_length=4000, description="向用户展示的补充信息请求")
-
-    @field_validator("prompt")
-    @classmethod
-    def validate_prompt(cls, value: str) -> str:
-        return validate_non_blank(value, "prompt")
 
 
 class RunInterruptedData(_EventData):
@@ -133,11 +143,6 @@ class RunFailedData(_EventData):
     )
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的失败描述")
 
-    @field_validator("message")
-    @classmethod
-    def validate_failure_message(cls, value: str) -> str:
-        return validate_non_blank(value, "message")
-
 
 class RunCancelledData(_EventData):
     """运行任务取消完成事件的数据。"""
@@ -148,9 +153,7 @@ class RunCancelledData(_EventData):
     @field_validator("reason")
     @classmethod
     def validate_cancel_reason(cls, value: str | None) -> str | None:
-        if value is not None and not value.strip():
-            raise ValueError("reason 不能是空白字符串")
-        return value
+        return validate_optional_non_blank(value, "reason")
 
 
 class AssistantDeltaData(_EventData):
@@ -160,22 +163,12 @@ class AssistantDeltaData(_EventData):
     chunk_index: int = Field(ge=0, strict=True, description="本次响应内从 0 开始的片段序号")
     content: str = Field(min_length=1, max_length=16_384, description="文本片段")
 
-    @field_validator("content")
-    @classmethod
-    def validate_content(cls, value: str) -> str:
-        return validate_non_blank(value, "content")
-
 
 class ToolCallStartedData(_EventData):
     """工具开始执行事件的数据。"""
 
     tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return validate_trimmed_name(value)
 
 
 class ToolApprovalRequiredData(_EventData):
@@ -185,11 +178,6 @@ class ToolApprovalRequiredData(_EventData):
     approval_id: UUID = Field(description="审批请求的唯一标识")
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return validate_trimmed_name(value)
-
 
 class ToolCallCompletedData(_EventData):
     """工具执行成功事件的数据。"""
@@ -197,11 +185,6 @@ class ToolCallCompletedData(_EventData):
     tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
     result_message_id: UUID = Field(description="已持久化工具结果消息的唯一标识")
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return validate_trimmed_name(value)
 
 
 class ToolCallFailedData(_EventData):
@@ -216,16 +199,6 @@ class ToolCallFailedData(_EventData):
         description="稳定的机器可读错误代码",
     )
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的错误描述")
-
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        return validate_trimmed_name(value)
-
-    @field_validator("message")
-    @classmethod
-    def validate_failure_message(cls, value: str) -> str:
-        return validate_non_blank(value, "message")
 
 
 class ContextCompactedData(_EventData):
