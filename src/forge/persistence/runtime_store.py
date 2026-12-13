@@ -13,10 +13,6 @@ from forge.models import Message, RunState, RunStatus
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 
 
-_RUNTIME_STORE_SCHEMA_VERSION = 1  # 独立迁移版本，避免与 EventStore 自身的 schema 版本互相覆盖。
-_MAX_MESSAGE_PAGE_SIZE = 1000  # 消息分页上限，避免一次查询加载过多会话历史。
-
-
 class RuntimeStoreError(RuntimeError):
     """运行状态或会话消息仓储操作失败。"""
 
@@ -54,6 +50,11 @@ class SQLiteRuntimeStore:
     调用方负责在所有仓储使用完毕后关闭 EventStore。
     """
 
+    # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
+    _SCHEMA_VERSION = 1
+    # 消息分页上限，避免一次查询加载过多会话历史。
+    _MAX_MESSAGE_PAGE_SIZE = 1000
+
     def __init__(self, event_store: SQLiteEventStore) -> None:
         if not isinstance(event_store, SQLiteEventStore):
             raise TypeError("event_store 必须是 SQLiteEventStore 实例")
@@ -79,12 +80,12 @@ class SQLiteRuntimeStore:
             ).fetchone()
             current_version = int(row["version"])
 
-            if current_version > _RUNTIME_STORE_SCHEMA_VERSION:
+            if current_version > self._SCHEMA_VERSION:
                 raise RuntimeStoreError(
                     "运行仓储数据库版本高于当前代码支持的版本"
                 )
 
-            if current_version < 1:
+            if current_version < self._SCHEMA_VERSION:
                 connection.execute(
                     """
                     CREATE TABLE runtime_runs (
@@ -129,7 +130,7 @@ class SQLiteRuntimeStore:
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (?, ?)
                     """,
-                    (_RUNTIME_STORE_SCHEMA_VERSION, datetime.now(UTC).isoformat()),
+                    (self._SCHEMA_VERSION, datetime.now(UTC).isoformat()),
                 )
 
     def create_run(self, state: RunState) -> RunState:
@@ -575,5 +576,5 @@ class SQLiteRuntimeStore:
     def _validate_page_size(value: int) -> None:
         if isinstance(value, bool) or not isinstance(value, int):
             raise TypeError("limit 必须是整数")
-        if not 1 <= value <= _MAX_MESSAGE_PAGE_SIZE:
-            raise ValueError(f"limit 必须在 1 到 {_MAX_MESSAGE_PAGE_SIZE} 之间")
+        if not 1 <= value <= SQLiteRuntimeStore._MAX_MESSAGE_PAGE_SIZE:
+            raise ValueError(f"limit 必须在 1 到 {SQLiteRuntimeStore._MAX_MESSAGE_PAGE_SIZE} 之间")
