@@ -1,12 +1,11 @@
 """供单元测试与集成测试复用的确定性测试替身。"""
 
 from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from typing import Any
 
 import pytest
-from pydantic import JsonValue
 
 from forge.models.messages import Message
 from forge.models.model_response import ModelResponse
