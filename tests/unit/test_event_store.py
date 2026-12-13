@@ -13,6 +13,7 @@ from forge.events import AssistantDeltaData, RuntimeEventType
 from forge.persistence import (
     EventConflictError,
     OutboxLeaseLostError,
+    OutboxRecordNotFoundError,
     OutboxPublisher,
     RuntimeEventDraft,
     SQLiteEventStore,
@@ -393,6 +394,60 @@ def test_stale_worker_cannot_ack_after_lease_was_reclaimed(store) -> None:
 
     assert store.mark_published(event.event_id, second.lease_token) is True
     assert store.pending_outbox_count() == 0
+
+
+@pytest.mark.parametrize("operation", ["mark", "retry"])
+def test_outbox_lease_success_uses_one_update(operation: str) -> None:
+    store = SQLiteEventStore(":memory:")
+    try:
+        event = store.append(make_draft())
+        now = future_now()
+        claim = store.claim_outbox("worker-a", now=now)[0]
+        statements = []
+
+        with store._connection() as connection:
+            connection.set_trace_callback(statements.append)
+            if operation == "mark":
+                result = store.mark_published(event.event_id, claim.lease_token, now=now)
+            else:
+                result = store.retry_outbox(
+                    event.event_id,
+                    claim.lease_token,
+                    available_at=now + timedelta(seconds=10),
+                )
+            connection.set_trace_callback(None)
+
+        updates = [
+            statement for statement in statements if statement.lstrip().startswith("UPDATE outbox")
+        ]
+        lease_reads = [
+            statement
+            for statement in statements
+            if statement.startswith("SELECT published_at, lease_token FROM outbox")
+        ]
+        assert result is True
+        assert len(updates) == 1
+        assert lease_reads == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("operation", ["mark", "retry"])
+def test_outbox_lease_update_preserves_missing_record_error(operation: str) -> None:
+    store = SQLiteEventStore(":memory:")
+    try:
+        event_id, lease_token = uuid4(), uuid4()
+        with pytest.raises(OutboxRecordNotFoundError):
+            if operation == "mark":
+                store.mark_published(event_id, lease_token)
+            else:
+                store.retry_outbox(
+                    event_id,
+                    lease_token,
+                    available_at=future_now(),
+                )
+    finally:
+        store.close()
 
 
 def test_mark_published_is_idempotent_after_success(store) -> None:

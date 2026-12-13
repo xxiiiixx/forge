@@ -59,11 +59,16 @@ def _validate_positive_finite(value: float, field_name: str) -> float:
     return value
 
 
-def _has_active_outbox_lease(
+def _update_outbox_lease(
     connection: sqlite3.Connection,
     event_id: UUID,
     lease_token: UUID,
+    statement: str,
+    parameters: tuple[object, ...],
 ) -> bool:
+    if connection.execute(statement, parameters).rowcount:
+        return True
+
     row = connection.execute(
         "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
         (str(event_id),),
@@ -72,9 +77,7 @@ def _has_active_outbox_lease(
         raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
     if row["published_at"] is not None:
         return False
-    if row["lease_token"] != str(lease_token):
-        raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
-    return True
+    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
 
 class EventStoreError(RuntimeError):
@@ -581,10 +584,10 @@ class SQLiteEventStore:
         """确认投递成功；过期 worker 不能覆盖新租约的结果。"""
         published_at = _encode_datetime(_utc_datetime(now, "now"))
         with self.transaction() as connection:
-            if not _has_active_outbox_lease(connection, event_id, lease_token):
-                return False
-
-            connection.execute(
+            return _update_outbox_lease(
+                connection,
+                event_id,
+                lease_token,
                 """
                 UPDATE outbox
                 SET published_at = ?, locked_by = NULL, lease_token = NULL,
@@ -593,7 +596,6 @@ class SQLiteEventStore:
                 """,
                 (published_at, str(event_id), str(lease_token)),
             )
-            return True
 
     def retry_outbox(
         self,
@@ -612,10 +614,10 @@ class SQLiteEventStore:
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))
         with self.transaction() as connection:
-            if not _has_active_outbox_lease(connection, event_id, lease_token):
-                return False
-
-            connection.execute(
+            return _update_outbox_lease(
+                connection,
+                event_id,
+                lease_token,
                 """
                 UPDATE outbox
                 SET available_at = ?, locked_by = NULL, lease_token = NULL,
@@ -624,7 +626,6 @@ class SQLiteEventStore:
                 """,
                 (available_text, error_code, str(event_id), str(lease_token)),
             )
-            return True
 
     def get_outbox_status(self, event_id: UUID) -> OutboxStatus | None:
         with self._connection() as connection:
