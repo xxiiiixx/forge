@@ -174,14 +174,13 @@ def test_save_run_rejects_stale_revision(runtime_stores) -> None:
     store.create_run(state)
     running = state.transition(RunStatus.RUNNING, at=STARTED)
     store.save_run(running, expected_revision=0)
-    failed = running.transition(
-        RunStatus.FAILED,
-        at=STARTED + timedelta(seconds=1),
-        failure=RunFailure(code="test_failure", message="测试失败"),
+    stale_snapshot = state.transition(
+        RunStatus.RUNNING,
+        at=STARTED + timedelta(milliseconds=1),
     )
 
     with pytest.raises(RunConflictError, match="revision 冲突"):
-        store.save_run(failed, expected_revision=0)
+        store.save_run(stale_snapshot, expected_revision=0)
 
 
 def test_save_run_rejects_unknown_run(runtime_stores) -> None:
@@ -197,7 +196,7 @@ def test_save_run_rejects_cursor_beyond_persisted_messages(runtime_stores) -> No
     state = make_state()
     store.create_run(state)
     running = state.transition(RunStatus.RUNNING, at=STARTED)
-    advanced = running.advance_message_cursor(1, at=STARTED)
+    advanced = running.model_copy(update={"message_cursor": 1})
 
     with pytest.raises(RuntimeStoreError, match="不存在的消息"):
         store.save_run(advanced, expected_revision=0)
@@ -390,15 +389,9 @@ def test_commit_run_update_rejects_stale_revision_before_appending_messages(
     store.create_run(queued)
     running = queued.transition(RunStatus.RUNNING, at=STARTED)
     store.save_run(running, expected_revision=0)
-    failed = running.transition(
-        RunStatus.FAILED,
-        at=STARTED + timedelta(seconds=1),
-        failure=RunFailure(code="test_failure", message="测试失败"),
-    )
-
     with pytest.raises(RunConflictError):
         store.commit_run_update(
-            failed,
+            running,
             expected_revision=0,
             messages=(make_message(),),
         )
