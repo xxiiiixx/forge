@@ -1,0 +1,209 @@
+"""校验、授权并执行模型提出的工具调用。"""
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from math import isfinite
+from typing import cast
+
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
+from pydantic import JsonValue
+
+from forge.models import RunState, RunStatus, ToolCall, ToolError, ToolResult
+from forge.runtime.stop_controller import StopController
+from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
+
+# 工具必须显式提供异步处理函数；同步阻塞工作应由工具后端自行移入线程或子进程。
+ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[str]]
+# 授权回调只回答是否允许；需要用户审批的流程由后续 AgentRuntime 协调。
+ToolAuthorizer = Callable[[RunState, ToolDefinition, ToolCall], bool]
+
+
+def _reject_remote_references(value: object) -> None:
+    """拒绝远程 JSON Schema 引用，避免参数校验触发不受控的网络访问。"""
+    if isinstance(value, Mapping):
+        for keyword in ("$ref", "$dynamicRef"):
+            reference = value.get(keyword)
+            if isinstance(reference, str) and not reference.startswith("#"):
+                raise ValueError("工具 JSON Schema 只允许本地引用")
+        for nested in value.values():
+            _reject_remote_references(nested)
+    elif isinstance(value, (list, tuple)):
+        for nested in value:
+            _reject_remote_references(nested)
+
+
+class ToolDispatcher:
+    """按注册定义执行工具，并将所有结果规范化为 ToolResult。
+
+    默认拒绝未配置授权策略的调用。工具输出只作为不可信数据返回，不会被解释为指令。
+    调度器不修改 RunState、不持久化结果，也不发布生命周期事件。
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        handlers: Mapping[str, ToolHandler],
+        *,
+        authorizer: ToolAuthorizer | None = None,
+        stop_controller: StopController | None = None,
+        tool_timeout_seconds: float = 30.0,
+    ) -> None:
+        if not isinstance(registry, ToolRegistry):
+            raise TypeError("registry 必须是 ToolRegistry 实例")
+        if isinstance(tool_timeout_seconds, bool) or not isinstance(
+            tool_timeout_seconds,
+            (int, float),
+        ):
+            raise TypeError("tool_timeout_seconds 必须是正数")
+        if not isfinite(float(tool_timeout_seconds)) or tool_timeout_seconds <= 0:
+            raise ValueError("tool_timeout_seconds 必须是有限的正数")
+
+        copied_handlers: dict[str, ToolHandler] = {}
+        for name, handler in handlers.items():
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError("处理函数映射中的工具名称不能为空或包含首尾空白")
+            if not callable(handler):
+                raise TypeError(f"工具 {name!r} 的处理函数必须可调用")
+            copied_handlers[name] = handler
+
+        if authorizer is not None and not callable(authorizer):
+            raise TypeError("authorizer 必须可调用")
+
+        self._registry = registry
+        self._handlers = copied_handlers
+        self._authorizer = authorizer
+        self._stop_controller = stop_controller or StopController()
+        self._tool_timeout_seconds = float(tool_timeout_seconds)
+
+    async def dispatch(
+        self,
+        state: RunState,
+        tool_calls: Sequence[ToolCall],
+    ) -> tuple[ToolResult, ...]:
+        """执行一批工具调用，预检整批预算，并按原始调用顺序返回结果。
+
+        只有批次内所有工具都明确标记为 read_only 且存在处理函数时，才允许
+        在 max_concurrent_tools 限制内并发执行。只要包含写操作或未知工具，
+        整批就按原顺序串行执行，避免读写竞争和修改操作之间的竞态。
+        """
+        if not isinstance(state, RunState):
+            raise TypeError("state 必须是 RunState 实例")
+        if state.status != RunStatus.RUNNING:
+            raise ValueError("只有 running 状态的任务才能调度工具")
+
+        calls = tuple(tool_calls)
+        if any(not isinstance(call, ToolCall) for call in calls):
+            raise TypeError("tool_calls 中的每一项都必须是 ToolCall")
+        if not calls:
+            return ()
+
+        call_ids = [call.id for call in calls]
+        if len(call_ids) != len(set(call_ids)):
+            raise ValueError("同一批工具调用不能包含重复的 ToolCall ID")
+
+        # 在启动任何工具前一次性预检整批次数，超限时不会产生部分副作用。
+        self._stop_controller.check_before_tool_call(
+            state,
+            requested_count=len(calls),
+        )
+
+        parallel_safe = all(self._can_run_in_parallel(call) for call in calls)
+        if not parallel_safe or state.budget.max_concurrent_tools == 1:
+            results = []
+            for call in calls:
+                results.append(await self._dispatch_one(state, call))
+            return tuple(results)
+
+        semaphore = asyncio.Semaphore(state.budget.max_concurrent_tools)
+
+        async def dispatch_limited(call: ToolCall) -> ToolResult:
+            async with semaphore:
+                return await self._dispatch_one(state, call)
+
+        # gather 按输入顺序返回结果，即使只读工具完成顺序不同也不会打乱对话关联。
+        return tuple(await asyncio.gather(*(dispatch_limited(call) for call in calls)))
+
+    def _can_run_in_parallel(self, call: ToolCall) -> bool:
+        """只有明确无副作用且有处理函数的工具才进入并发批次。"""
+        try:
+            tool = self._registry.get(call.name)
+        except ToolNotFoundError:
+            return False
+        return tool.read_only and call.name in self._handlers
+
+    async def _dispatch_one(self, state: RunState, call: ToolCall) -> ToolResult:
+        """执行单次调用；预期的工具错误转换为稳定机器码，不泄露内部异常。"""
+        try:
+            tool = self._registry.get(call.name)
+        except ToolNotFoundError:
+            return self._error(call, "tool_not_found", "请求的工具未注册")
+
+        handler = self._handlers.get(call.name)
+        if handler is None:
+            return self._error(call, "tool_unavailable", "工具已注册，但没有可用的执行处理函数")
+
+        if self._authorizer is None:
+            return self._error(call, "permission_denied", "未配置授权策略，默认拒绝执行")
+
+        try:
+            allowed = self._authorizer(state, tool, call)
+        except Exception:
+            return self._error(call, "authorization_failed", "工具授权检查失败，已拒绝执行")
+        if allowed is not True:
+            return self._error(call, "permission_denied", "工具调用未获得执行授权")
+
+        schema = cast(dict[str, JsonValue], tool.model_dump(mode="python")["parameters"])
+        arguments = cast(dict[str, JsonValue], call.model_dump(mode="python")["arguments"])
+        try:
+            _reject_remote_references(schema)
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            validator.validate(arguments)
+        except ValidationError:
+            return self._error(call, "invalid_tool_arguments", "工具参数不符合声明的 JSON Schema")
+        except Exception:
+            # 无效 Schema、无法解析的引用或校验器错误都必须 fail closed。
+            return self._error(call, "invalid_tool_schema", "工具参数 Schema 无效或无法安全解析")
+
+        try:
+            async with asyncio.timeout(self._tool_timeout_seconds):
+                output = await handler(arguments)
+        except TimeoutError:
+            return self._error(call, "tool_timeout", "工具执行超过允许的时间")
+        except asyncio.CancelledError:
+            # 取消必须传播给上层，不能伪装成普通工具失败。
+            raise
+        except Exception:
+            # 不把异常原文返回给模型，避免泄露本机路径、凭据或内部实现细节。
+            return self._error(call, "tool_execution_failed", "工具执行失败，请检查受控日志")
+
+        if not isinstance(output, str):
+            return self._error(call, "invalid_tool_output", "工具处理函数必须返回文本")
+
+        try:
+            output_size = len(output.encode("utf-8"))
+        except UnicodeEncodeError:
+            return self._error(call, "invalid_tool_output", "工具输出不是有效的 UTF-8 文本")
+
+        if output_size > state.budget.max_tool_output_bytes:
+            return self._error(
+                call,
+                "tool_output_too_large",
+                f"工具输出超过 {state.budget.max_tool_output_bytes} 字节限制",
+            )
+
+        return ToolResult(
+            tool_call_id=call.id,
+            name=call.name,
+            content=output,
+        )
+
+    @staticmethod
+    def _error(call: ToolCall, code: str, message: str) -> ToolResult:
+        """构建与原始调用关联的结构化失败结果。"""
+        return ToolResult(
+            tool_call_id=call.id,
+            name=call.name,
+            error=ToolError(code=code, message=message),
+        )

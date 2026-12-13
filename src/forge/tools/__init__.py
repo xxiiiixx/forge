@@ -1,5 +1,6 @@
-"""工具协议、工具注册与调用调度。"""
+"""工具协议、注册与调用调度。"""
 
+from forge.tools.dispatcher import ToolAuthorizer, ToolDispatcher, ToolHandler
 from forge.tools.registry import (
     DuplicateToolError,
     ToolDefinition,
@@ -10,7 +11,10 @@ from forge.tools.registry import (
 
 __all__ = [
     "DuplicateToolError",
+    "ToolAuthorizer",
     "ToolDefinition",
+    "ToolDispatcher",
+    "ToolHandler",
     "ToolNotFoundError",
     "ToolRegistry",
     "ToolRegistryError",

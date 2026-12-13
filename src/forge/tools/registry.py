@@ -35,6 +35,7 @@ class ToolDefinition(ImmutableModel):
     """描述一个工具对模型公开的名称、用途和参数 JSON Schema。
 
     ToolDefinition 只描述工具契约，不包含可执行函数、权限或运行状态。
+    read_only 是运行时并发安全提示；默认 False，只有明确无副作用的工具才能设为 True。
     """
 
     name: str = Field(
@@ -49,6 +50,11 @@ class ToolDefinition(ImmutableModel):
     )
     parameters: Mapping[str, JsonValue] = Field(
         description="根类型为 object 的 JSON Schema 参数定义",
+    )
+    read_only: bool = Field(
+        default=False,
+        strict=True,
+        description="工具是否明确无副作用，可与其他只读工具并发执行",
     )
 
     @field_validator("name")
@@ -165,6 +171,7 @@ class ToolRegistry:
 
         每次调用都会创建独立的字典和嵌套 JSON 容器；调用方修改返回值不会
         改变注册表中的 ToolDefinition，也不会影响之后生成的 schema 快照。
+        read_only 是运行时元数据，不会暴露给模型供应商。
         """
         return tuple(
             {
