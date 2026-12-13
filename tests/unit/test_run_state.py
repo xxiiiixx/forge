@@ -368,6 +368,9 @@ def test_interrupted_run_resumes_to_queue_only_after_validation() -> None:
     assert resumed.checkpoint_seq == 1
     assert resumed.started_at == STARTED
     assert resumed.last_interrupted_at == LATER + timedelta(seconds=1)
+    assert resumed.pending_approvals == ()
+    assert resumed.pending_input_id is None
+    assert resumed.failure is None
 
 
 def test_interrupted_run_cannot_be_requeued_with_generic_transition() -> None:

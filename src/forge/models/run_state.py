@@ -552,9 +552,6 @@ class RunState(ImmutableModel):
             at=at,
             status=RunStatus.QUEUED,
             resume_count=self.resume_count + 1,
-            pending_approvals=(),
-            pending_input_id=None,
-            failure=None,
         )
 
     def advance_message_cursor(
