@@ -13,13 +13,64 @@ from pathlib import Path
 from threading import RLock
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.events import RuntimeEvent, RuntimeEventData, RuntimeEventType
+from forge.validation import normalize_utc_timestamp
 
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
 _MAX_WORKER_ID_LENGTH = 128
+
+
+@contextmanager
+def _write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """统一管理 SQLite 写事务的提交与回滚。"""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield connection
+    except Exception:
+        connection.rollback()
+        raise
+    else:
+        connection.commit()
+
+
+def _validate_page_size(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_PAGE_SIZE:
+        raise ValueError(f"{field_name} 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
+    return value
+
+
+def _validate_non_negative_int(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} 必须是非负整数")
+    return value
+
+
+def _validate_positive_finite(value: float, field_name: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field_name} 必须是有限的正数")
+    return value
+
+
+def _has_active_outbox_lease(
+    connection: sqlite3.Connection,
+    event_id: UUID,
+    lease_token: UUID,
+) -> bool:
+    row = connection.execute(
+        "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
+        (str(event_id),),
+    ).fetchone()
+    if row is None:
+        raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
+    if row["published_at"] is not None:
+        return False
+    if row["lease_token"] != str(lease_token):
+        raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+    return True
 
 
 class EventStoreError(RuntimeError):
@@ -45,9 +96,7 @@ class UnsupportedSchemaVersionError(EventStoreError):
 def _utc_datetime(value: datetime | None, field_name: str) -> datetime:
     """验证时区并将时间统一为 UTC。"""
     timestamp = value or datetime.now(UTC)
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        raise ValueError(f"{field_name} 必须包含时区信息")
-    return timestamp.astimezone(UTC)
+    return normalize_utc_timestamp(timestamp, field_name)
 
 
 def _encode_datetime(value: datetime) -> str:
@@ -68,10 +117,9 @@ def _validate_worker_id(value: str) -> str:
     return value
 
 
-class RuntimeEventDraft(BaseModel):
+class RuntimeEventDraft(ImmutableModel):
     """尚未分配 sequence 的新事件；sequence 只能由 EventStore 分配。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: int = Field(default=1, ge=1, strict=True)
     event_id: UUID = Field(default_factory=uuid4)
@@ -161,12 +209,7 @@ class SQLiteEventStore:
         *,
         timeout_seconds: float = 10.0,
     ) -> None:
-        if (
-            isinstance(timeout_seconds, bool)
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds 必须是有限的正数")
+        timeout_seconds = _validate_positive_finite(timeout_seconds, "timeout_seconds")
 
         self._database = str(database)
         self._timeout_seconds = timeout_seconds
@@ -219,8 +262,7 @@ class SQLiteEventStore:
             connection.close()
 
     def _migrate(self, connection: sqlite3.Connection) -> None:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with _write_transaction(connection):
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -297,10 +339,6 @@ class SQLiteEventStore:
                     (_SCHEMA_VERSION, _encode_datetime(datetime.now(UTC))),
                 )
 
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
 
     def append(self, draft: RuntimeEventDraft) -> RuntimeEvent:
         """原子追加一个事件及其 Outbox 记录。"""
@@ -308,15 +346,9 @@ class SQLiteEventStore:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """提供共享写事务，供 RunStateStore / MessageStore 与事件一起提交。"""
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                yield connection
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+        """提供共享写事务，供多个仓储在同一事务中提交。"""
+        with self._connection() as connection, _write_transaction(connection):
+            yield connection
 
     def append_many(self, drafts: Iterable[RuntimeEventDraft]) -> tuple[RuntimeEvent, ...]:
         """在同一事务中追加多个事件；任意失败都会回滚整批写入。"""
@@ -439,16 +471,8 @@ class SQLiteEventStore:
         limit: int = 100,
     ) -> tuple[RuntimeEvent, ...]:
         """按 run-scoped sequence 升序读取事件，适用于 SSE 重放。"""
-        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int):
-            raise ValueError("after_sequence 必须是非负整数")
-        if after_sequence < 0:
-            raise ValueError("after_sequence 必须是非负整数")
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"limit 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
+        after_sequence = _validate_non_negative_int(after_sequence, "after_sequence")
+        limit = _validate_page_size(limit, "limit")
 
         with self._connection() as connection:
             rows = connection.execute(
@@ -485,74 +509,58 @@ class SQLiteEventStore:
     ) -> tuple[ClaimedOutboxEvent, ...]:
         """原子领取待发布记录；过期租约可被其他 worker 接管。"""
         worker_id = _validate_worker_id(worker_id)
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"limit 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
-        if (
-            isinstance(lease_seconds, bool)
-            or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0
-        ):
-            raise ValueError("lease_seconds 必须是有限的正数")
+        limit = _validate_page_size(limit, "limit")
+        lease_seconds = _validate_positive_finite(lease_seconds, "lease_seconds")
 
         timestamp = _utc_datetime(now, "now")
         expires_at = timestamp + timedelta(seconds=lease_seconds)
         timestamp_text = _encode_datetime(timestamp)
         expires_text = _encode_datetime(expires_at)
 
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                rows = connection.execute(
+        with self.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT o.event_id, o.attempts, e.payload_json
+                FROM outbox AS o
+                JOIN runtime_events AS e ON e.event_id = o.event_id
+                WHERE o.published_at IS NULL
+                  AND o.available_at <= ?
+                  AND (o.locked_until IS NULL OR o.locked_until <= ?)
+                ORDER BY o.available_at ASC, e.run_id ASC, e.sequence ASC
+                LIMIT ?
+                """,
+                (timestamp_text, timestamp_text, limit),
+            ).fetchall()
+
+            claimed: list[ClaimedOutboxEvent] = []
+            for row in rows:
+                lease_token = uuid4()
+                attempts = int(row["attempts"]) + 1
+                connection.execute(
                     """
-                    SELECT o.event_id, o.attempts, e.payload_json
-                    FROM outbox AS o
-                    JOIN runtime_events AS e ON e.event_id = o.event_id
-                    WHERE o.published_at IS NULL
-                      AND o.available_at <= ?
-                      AND (o.locked_until IS NULL OR o.locked_until <= ?)
-                    ORDER BY o.available_at ASC, e.run_id ASC, e.sequence ASC
-                    LIMIT ?
+                    UPDATE outbox
+                    SET attempts = ?, locked_by = ?, lease_token = ?, locked_until = ?
+                    WHERE event_id = ? AND published_at IS NULL
                     """,
-                    (timestamp_text, timestamp_text, limit),
-                ).fetchall()
-
-                claimed: list[ClaimedOutboxEvent] = []
-                for row in rows:
-                    lease_token = uuid4()
-                    attempts = int(row["attempts"]) + 1
-                    connection.execute(
-                        """
-                        UPDATE outbox
-                        SET attempts = ?, locked_by = ?, lease_token = ?, locked_until = ?
-                        WHERE event_id = ? AND published_at IS NULL
-                        """,
-                        (
-                            attempts,
-                            worker_id,
-                            str(lease_token),
-                            expires_text,
-                            row["event_id"],
-                        ),
+                    (
+                        attempts,
+                        worker_id,
+                        str(lease_token),
+                        expires_text,
+                        row["event_id"],
+                    ),
+                )
+                claimed.append(
+                    ClaimedOutboxEvent(
+                        event=RuntimeEvent.model_validate_json(row["payload_json"]),
+                        attempts=attempts,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        lease_expires_at=expires_at,
                     )
-                    claimed.append(
-                        ClaimedOutboxEvent(
-                            event=RuntimeEvent.model_validate_json(row["payload_json"]),
-                            attempts=attempts,
-                            worker_id=worker_id,
-                            lease_token=lease_token,
-                            lease_expires_at=expires_at,
-                        )
-                    )
+                )
 
-                connection.commit()
-                return tuple(claimed)
-            except Exception:
-                connection.rollback()
-                raise
+            return tuple(claimed)
 
     def mark_published(
         self,
@@ -563,35 +571,20 @@ class SQLiteEventStore:
     ) -> bool:
         """确认投递成功；过期 worker 不能覆盖新租约的结果。"""
         published_at = _encode_datetime(_utc_datetime(now, "now"))
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                    (str(event_id),),
-                ).fetchone()
-                if row is None:
-                    raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-                if row["published_at"] is not None:
-                    connection.commit()
-                    return False
-                if row["lease_token"] != str(lease_token):
-                    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+        with self.transaction() as connection:
+            if not _has_active_outbox_lease(connection, event_id, lease_token):
+                return False
 
-                connection.execute(
-                    """
-                    UPDATE outbox
-                    SET published_at = ?, locked_by = NULL, lease_token = NULL,
-                        locked_until = NULL, last_error_code = NULL
-                    WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
-                    """,
-                    (published_at, str(event_id), str(lease_token)),
-                )
-                connection.commit()
-                return True
-            except Exception:
-                connection.rollback()
-                raise
+            connection.execute(
+                """
+                UPDATE outbox
+                SET published_at = ?, locked_by = NULL, lease_token = NULL,
+                    locked_until = NULL, last_error_code = NULL
+                WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
+                """,
+                (published_at, str(event_id), str(lease_token)),
+            )
+            return True
 
     def retry_outbox(
         self,
@@ -606,35 +599,20 @@ class SQLiteEventStore:
             raise ValueError("error_code 必须是小写字母开头的机器可读代码")
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                    (str(event_id),),
-                ).fetchone()
-                if row is None:
-                    raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-                if row["published_at"] is not None:
-                    connection.commit()
-                    return False
-                if row["lease_token"] != str(lease_token):
-                    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+        with self.transaction() as connection:
+            if not _has_active_outbox_lease(connection, event_id, lease_token):
+                return False
 
-                connection.execute(
-                    """
-                    UPDATE outbox
-                    SET available_at = ?, locked_by = NULL, lease_token = NULL,
-                        locked_until = NULL, last_error_code = ?
-                    WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
-                    """,
-                    (available_text, error_code, str(event_id), str(lease_token)),
-                )
-                connection.commit()
-                return True
-            except Exception:
-                connection.rollback()
-                raise
+            connection.execute(
+                """
+                UPDATE outbox
+                SET available_at = ?, locked_by = NULL, lease_token = NULL,
+                    locked_until = NULL, last_error_code = ?
+                WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
+                """,
+                (available_text, error_code, str(event_id), str(lease_token)),
+            )
+            return True
 
     def get_outbox_status(self, event_id: UUID) -> OutboxStatus | None:
         with self._connection() as connection:
@@ -706,24 +684,12 @@ class OutboxPublisher:
         base_retry_delay_seconds: float = 1.0,
         max_retry_delay_seconds: float = 60.0,
     ) -> None:
-        if (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, int)
-            or not 1 <= batch_size <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"batch_size 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
-        if (
-            isinstance(lease_seconds, bool)
-            or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0
-        ):
-            raise ValueError("lease_seconds 必须是有限的正数")
-        if (
-            isinstance(base_retry_delay_seconds, bool)
-            or not math.isfinite(base_retry_delay_seconds)
-            or base_retry_delay_seconds <= 0
-        ):
-            raise ValueError("base_retry_delay_seconds 必须是有限的正数")
+        batch_size = _validate_page_size(batch_size, "batch_size")
+        lease_seconds = _validate_positive_finite(lease_seconds, "lease_seconds")
+        base_retry_delay_seconds = _validate_positive_finite(
+            base_retry_delay_seconds,
+            "base_retry_delay_seconds",
+        )
         if (
             isinstance(max_retry_delay_seconds, bool)
             or not math.isfinite(max_retry_delay_seconds)

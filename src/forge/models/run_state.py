@@ -6,9 +6,11 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.models.model_response import TokenUsage
+from forge.validation import normalize_utc_timestamp, validate_non_blank, validate_trimmed_name
 
 
 class RunStatus(StrEnum):
@@ -35,10 +37,9 @@ class PlanStepStatus(StrEnum):
     BLOCKED = "blocked"
 
 
-class RunPlanStep(BaseModel):
+class RunPlanStep(ImmutableModel):
     """不可变的计划步骤快照。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: UUID = Field(default_factory=uuid4, description="计划步骤唯一标识")
     title: str = Field(min_length=1, max_length=256, description="步骤标题")
@@ -56,17 +57,12 @@ class RunPlanStep(BaseModel):
     @classmethod
     def validate_title(cls, value: str) -> str:
         """标题不能只有空白字符或带首尾空白。"""
-        if not value.strip():
-            raise ValueError("计划步骤标题不能为空")
-        if value != value.strip():
-            raise ValueError("计划步骤标题不能包含首尾空白")
-        return value
+        return validate_trimmed_name(value, "计划步骤标题")
 
 
-class RunPlan(BaseModel):
+class RunPlan(ImmutableModel):
     """运行任务的结构化计划。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     goal: str = Field(min_length=1, max_length=4000, description="计划对应的用户目标")
     steps: tuple[RunPlanStep, ...] = Field(
@@ -78,9 +74,7 @@ class RunPlan(BaseModel):
     @classmethod
     def validate_goal(cls, value: str) -> str:
         """计划目标不能只有空白字符。"""
-        if not value.strip():
-            raise ValueError("计划目标不能为空")
-        return value
+        return validate_non_blank(value, "goal", message="计划目标不能为空")
 
     @model_validator(mode="after")
     def validate_unique_step_ids(self) -> "RunPlan":
@@ -91,10 +85,9 @@ class RunPlan(BaseModel):
         return self
 
 
-class RunBudget(BaseModel):
+class RunBudget(ImmutableModel):
     """单次运行必须明确配置的资源上限。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     max_model_steps: int = Field(
         gt=0,
@@ -147,10 +140,9 @@ class RunBudget(BaseModel):
         return value
 
 
-class RunFailure(BaseModel):
+class RunFailure(ImmutableModel):
     """可持久化且经过脱敏的运行失败摘要。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     code: str = Field(
         min_length=1,
@@ -168,15 +160,12 @@ class RunFailure(BaseModel):
     @classmethod
     def validate_message(cls, value: str) -> str:
         """失败描述不能只有空白字符。"""
-        if not value.strip():
-            raise ValueError("失败描述不能为空")
-        return value
+        return validate_non_blank(value, "message", message="失败描述不能为空")
 
 
-class ResumeValidation(BaseModel):
+class ResumeValidation(ImmutableModel):
     """恢复协调器对中断任务执行的外部安全检查结果。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     checkpoint_verified: bool = Field(
         strict=True,
@@ -206,17 +195,9 @@ class ResumeValidation(BaseModel):
             raise ValueError(f"任务恢复校验未通过：{', '.join(failed_checks)}")
 
 
-def _normalize_timestamp(value: datetime, field_name: str) -> datetime:
-    """拒绝无时区时间，并统一转换为 UTC。"""
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{field_name} 必须包含时区信息")
-    return value.astimezone(UTC)
-
-
-class RunState(BaseModel):
+class RunState(ImmutableModel):
     """不可变的运行任务状态快照；状态变化必须通过显式方法创建新版本。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal[1] = Field(
         default=1,
@@ -332,7 +313,7 @@ class RunState(BaseModel):
         if value is None:
             return None
         field_name = getattr(info, "field_name", "timestamp")
-        return _normalize_timestamp(value, field_name)
+        return normalize_utc_timestamp(value, field_name)
 
     @model_validator(mode="after")
     def validate_state_consistency(self) -> "RunState":
@@ -415,7 +396,7 @@ class RunState(BaseModel):
 
     def _replace(self, *, at: datetime | None = None, **updates: object) -> "RunState":
         """创建 revision 加一的新快照，并拒绝时间倒退。"""
-        timestamp = _normalize_timestamp(at or datetime.now(UTC), "at")
+        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
         if timestamp < self.updated_at:
             raise ValueError("状态更新时间不能早于当前 updated_at")
 
@@ -479,7 +460,7 @@ class RunState(BaseModel):
         if target != RunStatus.FAILED and failure is not None:
             raise ValueError("只有进入 failed 状态时才能提供 failure")
 
-        timestamp = _normalize_timestamp(at or datetime.now(UTC), "at")
+        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
         updates: dict[str, object] = {
             "status": target,
             "pending_approvals": approval_ids,

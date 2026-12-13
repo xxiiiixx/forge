@@ -1,0 +1,38 @@
+"""跨模块复用的基础数据校验函数。"""
+
+from datetime import UTC, datetime
+
+
+def normalize_utc_timestamp(value: datetime, field_name: str) -> datetime:
+    """拒绝无时区时间，并将有效时间统一转换为 UTC。"""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field_name} 必须包含时区信息")
+    return value.astimezone(UTC)
+
+
+def validate_non_blank(
+    value: str,
+    field_name: str,
+    *,
+    message: str | None = None,
+) -> str:
+    """拒绝空白文本，但保留原始字符串内容。"""
+    if not value.strip():
+        raise ValueError(message or f"{field_name} 不能为空")
+    return value
+
+
+def validate_trimmed_name(value: str, label: str = "工具名称") -> str:
+    """校验名称非空且不包含首尾空白。"""
+    if not value.strip():
+        raise ValueError(f"{label}不能为空")
+    if value != value.strip():
+        raise ValueError(f"{label}不能包含首尾空白")
+    return value
+
+
+def validate_optional_non_blank(value: str | None, field_name: str) -> str | None:
+    """可选字符串存在时必须包含非空白字符。"""
+    if value is not None and not value.strip():
+        raise ValueError(f"{field_name} 不能是空白字符串")
+    return value

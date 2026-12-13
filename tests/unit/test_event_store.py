@@ -1,6 +1,7 @@
 """SQLite EventStore 与 Transactional Outbox 的单元测试。"""
 
 import sqlite3
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -48,6 +49,13 @@ def future_now(seconds: float = 1.0) -> datetime:
     return datetime.now(UTC) + timedelta(seconds=seconds)
 
 
+@pytest.fixture
+def store(tmp_path) -> Iterator[SQLiteEventStore]:
+    instance = SQLiteEventStore(tmp_path / "events.sqlite3")
+    yield instance
+    instance.close()
+
+
 def test_migrations_are_idempotent(tmp_path) -> None:
     database = tmp_path / "events.sqlite3"
     first = SQLiteEventStore(database)
@@ -76,9 +84,7 @@ def test_memory_database_is_supported_for_single_process_tests() -> None:
     store.close()
 
 
-def test_append_allocates_sequence_and_creates_outbox_atomically(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
-
+def test_append_allocates_sequence_and_creates_outbox_atomically(store) -> None:
     first = store.append(make_draft())
     second = store.append(make_draft(content="second"))
 
@@ -87,11 +93,9 @@ def test_append_allocates_sequence_and_creates_outbox_atomically(tmp_path) -> No
     assert store.latest_sequence(RUN_ID) == 2
     assert store.pending_outbox_count() == 2
     assert store.get_event(first.event_id) == first
-    store.close()
 
 
-def test_append_is_idempotent_for_same_event_id_and_content(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_is_idempotent_for_same_event_id_and_content(store) -> None:
     draft = make_draft(event_id=uuid4())
 
     first = store.append(draft)
@@ -101,11 +105,9 @@ def test_append_is_idempotent_for_same_event_id_and_content(tmp_path) -> None:
     assert retry.sequence == 1
     assert store.latest_sequence(RUN_ID) == 1
     assert store.pending_outbox_count() == 1
-    store.close()
 
 
-def test_append_rejects_reused_event_id_with_different_content(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_rejects_reused_event_id_with_different_content(store) -> None:
     event_id = uuid4()
     store.append(make_draft(event_id=event_id, content="original"))
 
@@ -114,22 +116,18 @@ def test_append_rejects_reused_event_id_with_different_content(tmp_path) -> None
 
     assert store.latest_sequence(RUN_ID) == 1
     assert store.pending_outbox_count() == 1
-    store.close()
 
 
-def test_append_rejects_a_run_linked_to_multiple_sessions(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_rejects_a_run_linked_to_multiple_sessions(store) -> None:
     store.append(make_draft())
 
     with pytest.raises(EventConflictError, match="多个 session_id"):
         store.append(make_draft(session_id=uuid4()))
 
     assert store.latest_sequence(RUN_ID) == 1
-    store.close()
 
 
-def test_append_many_is_atomic_and_allocates_contiguous_sequences(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_many_is_atomic_and_allocates_contiguous_sequences(store) -> None:
     drafts = [make_draft(content=f"chunk-{index}") for index in range(4)]
 
     events = store.append_many(drafts)
@@ -137,11 +135,9 @@ def test_append_many_is_atomic_and_allocates_contiguous_sequences(tmp_path) -> N
     assert [event.sequence for event in events] == [1, 2, 3, 4]
     assert store.latest_sequence(RUN_ID) == 4
     assert store.pending_outbox_count() == 4
-    store.close()
 
 
-def test_shared_transaction_rolls_back_event_and_outbox_together(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_shared_transaction_rolls_back_event_and_outbox_together(store) -> None:
     draft = make_draft()
 
     with pytest.raises(RuntimeError, match="abort transaction"):
@@ -164,11 +160,9 @@ def test_shared_transaction_rolls_back_event_and_outbox_together(tmp_path) -> No
             "AND name = 'transaction_probe'"
         ).fetchone()
     assert table is None
-    store.close()
 
 
-def test_append_many_rolls_back_all_writes_on_conflict(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_many_rolls_back_all_writes_on_conflict(store) -> None:
     duplicate_id = uuid4()
     store.append(make_draft(event_id=duplicate_id, content="original"))
 
@@ -182,11 +176,9 @@ def test_append_many_rolls_back_all_writes_on_conflict(tmp_path) -> None:
 
     assert store.latest_sequence(RUN_ID) == 1
     assert store.pending_outbox_count() == 1
-    store.close()
 
 
-def test_append_many_deduplicates_repeated_id_inside_same_batch(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_append_many_deduplicates_repeated_id_inside_same_batch(store) -> None:
     draft = make_draft(event_id=uuid4())
 
     first, duplicate = store.append_many([draft, draft])
@@ -195,11 +187,9 @@ def test_append_many_deduplicates_repeated_id_inside_same_batch(tmp_path) -> Non
     assert first.sequence == 1
     assert store.latest_sequence(RUN_ID) == 1
     assert store.pending_outbox_count() == 1
-    store.close()
 
 
-def test_sequence_is_scoped_to_run_and_session_is_consistent(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_sequence_is_scoped_to_run_and_session_is_consistent(store) -> None:
     another_run = uuid4()
 
     first = store.append(make_draft())
@@ -207,11 +197,9 @@ def test_sequence_is_scoped_to_run_and_session_is_consistent(tmp_path) -> None:
     second = store.append(make_draft(content="next"))
 
     assert (first.sequence, other.sequence, second.sequence) == (1, 1, 2)
-    store.close()
 
 
-def test_list_events_supports_cursor_pagination(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_list_events_supports_cursor_pagination(store) -> None:
     store.append_many([make_draft(content=f"chunk-{index}") for index in range(5)])
 
     first_page = store.list_events(RUN_ID, limit=2)
@@ -222,18 +210,15 @@ def test_list_events_supports_cursor_pagination(tmp_path) -> None:
     assert [event.sequence for event in second_page] == [3, 4]
     assert [event.sequence for event in final_page] == [5]
     assert store.list_events(RUN_ID, after_sequence=5) == ()
-    store.close()
 
 
 @pytest.mark.parametrize(
     ("after_sequence", "limit"),
     [(-1, 10), (True, 10), (1.5, 10), (0, 0), (0, 1001), (0, True)],
 )
-def test_list_events_rejects_invalid_pagination(tmp_path, after_sequence, limit) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_list_events_rejects_invalid_pagination(store, after_sequence, limit) -> None:
     with pytest.raises(ValueError):
         store.list_events(RUN_ID, after_sequence=after_sequence, limit=limit)
-    store.close()
 
 
 def test_concurrent_appends_allocate_unique_contiguous_sequences(tmp_path) -> None:
@@ -276,8 +261,7 @@ def test_committed_outbox_survives_store_reopen_before_publish(tmp_path) -> None
     reopened_store.close()
 
 
-def test_claim_is_exclusive_until_lease_expires(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_claim_is_exclusive_until_lease_expires(store) -> None:
     store.append(make_draft())
     now = future_now()
 
@@ -288,11 +272,9 @@ def test_claim_is_exclusive_until_lease_expires(tmp_path) -> None:
     assert second == ()
     assert first[0].attempts == 1
     assert first[0].worker_id == "worker-a"
-    store.close()
 
 
-def test_expired_lease_can_be_reclaimed_with_a_new_fencing_token(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_expired_lease_can_be_reclaimed_with_a_new_fencing_token(store) -> None:
     event = store.append(make_draft())
     now = future_now()
 
@@ -307,11 +289,9 @@ def test_expired_lease_can_be_reclaimed_with_a_new_fencing_token(tmp_path) -> No
     assert second.attempts == 2
     assert second.lease_token != first.lease_token
     assert second.worker_id == "worker-b"
-    store.close()
 
 
-def test_stale_worker_cannot_ack_after_lease_was_reclaimed(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_stale_worker_cannot_ack_after_lease_was_reclaimed(store) -> None:
     event = store.append(make_draft())
     now = future_now()
 
@@ -327,21 +307,17 @@ def test_stale_worker_cannot_ack_after_lease_was_reclaimed(tmp_path) -> None:
 
     assert store.mark_published(event.event_id, second.lease_token) is True
     assert store.pending_outbox_count() == 0
-    store.close()
 
 
-def test_mark_published_is_idempotent_after_success(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_mark_published_is_idempotent_after_success(store) -> None:
     event = store.append(make_draft())
     claim = store.claim_outbox("worker-a", now=future_now())[0]
 
     assert store.mark_published(event.event_id, claim.lease_token) is True
     assert store.mark_published(event.event_id, claim.lease_token) is False
-    store.close()
 
 
-def test_retry_releases_lease_and_respects_available_at(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_retry_releases_lease_and_respects_available_at(store) -> None:
     event = store.append(make_draft())
     now = future_now()
     claim = store.claim_outbox("worker-a", now=now)[0]
@@ -362,11 +338,9 @@ def test_retry_releases_lease_and_respects_available_at(tmp_path) -> None:
     next_claim = store.claim_outbox("worker-b", now=retry_at)
     assert len(next_claim) == 1
     assert next_claim[0].attempts == 2
-    store.close()
 
 
-def test_retry_rejects_invalid_error_code(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_retry_rejects_invalid_error_code(store) -> None:
     event = store.append(make_draft())
     claim = store.claim_outbox("worker-a", now=future_now())[0]
 
@@ -377,11 +351,9 @@ def test_retry_rejects_invalid_error_code(tmp_path) -> None:
             available_at=future_now(),
             error_code="Transport Error",
         )
-    store.close()
 
 
-def test_publisher_marks_successful_delivery(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_publisher_marks_successful_delivery(store) -> None:
     event = store.append(make_draft())
     delivered = []
     publisher = OutboxPublisher(
@@ -395,13 +367,11 @@ def test_publisher_marks_successful_delivery(tmp_path) -> None:
     assert delivered == [event.event_id]
     assert (result.claimed, result.published, result.retried) == (1, 1, 0)
     assert store.pending_outbox_count() == 0
-    store.close()
 
 
 def test_publisher_schedules_exponential_retry_without_persisting_exception_text(
-    tmp_path,
+    store,
 ) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
     event = store.append(make_draft())
 
     def fail(_: object) -> None:
@@ -423,11 +393,9 @@ def test_publisher_schedules_exponential_retry_without_persisting_exception_text
     assert status.last_error_code == "publish_failed"
     assert status.available_at == now + timedelta(seconds=3)
     assert "sensitive token" not in repr(status)
-    store.close()
 
 
-def test_publisher_continues_after_one_event_fails(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_publisher_continues_after_one_event_fails(store) -> None:
     events = store.append_many([make_draft(content="first"), make_draft(content="second")])
     delivered = []
 
@@ -444,11 +412,9 @@ def test_publisher_continues_after_one_event_fails(tmp_path) -> None:
     assert result.retried == 1
     assert delivered == [events[1].event_id]
     assert store.pending_outbox_count() == 1
-    store.close()
 
 
-def test_publish_then_crash_before_ack_causes_safe_duplicate_delivery(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_publish_then_crash_before_ack_causes_safe_duplicate_delivery(store) -> None:
     event = store.append(make_draft())
     now = future_now()
     delivered_event_ids = []
@@ -468,18 +434,15 @@ def test_publish_then_crash_before_ack_causes_safe_duplicate_delivery(tmp_path) 
     assert delivered_event_ids == [event.event_id, event.event_id]
     assert store.latest_sequence(RUN_ID) == 1
     assert store.pending_outbox_count() == 0
-    store.close()
 
 
-def test_claimed_events_are_returned_in_run_sequence_order(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_claimed_events_are_returned_in_run_sequence_order(store) -> None:
     events = store.append_many([make_draft(content=f"chunk-{i}") for i in range(3)])
 
     claimed = store.claim_outbox("worker-a", now=future_now(), limit=3)
 
     assert [item.event.event_id for item in claimed] == [event.event_id for event in events]
     assert [item.event.sequence for item in claimed] == [1, 2, 3]
-    store.close()
 
 
 def test_draft_rejects_mismatched_event_payload() -> None:
@@ -497,8 +460,7 @@ def test_draft_rejects_mismatched_event_payload() -> None:
         )
 
 
-def test_store_rejects_operations_after_close(tmp_path) -> None:
-    store = SQLiteEventStore(tmp_path / "events.sqlite3")
+def test_store_rejects_operations_after_close(store) -> None:
     store.close()
 
     with pytest.raises(RuntimeError, match="已关闭"):
