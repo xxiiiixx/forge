@@ -24,6 +24,19 @@ _MAX_PAGE_SIZE = 1000
 _MAX_WORKER_ID_LENGTH = 128
 
 
+@contextmanager
+def _write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """统一管理 SQLite 写事务的提交与回滚。"""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        yield connection
+    except Exception:
+        connection.rollback()
+        raise
+    else:
+        connection.commit()
+
+
 class EventStoreError(RuntimeError):
     """EventStore 操作失败。"""
 
@@ -218,8 +231,7 @@ class SQLiteEventStore:
             connection.close()
 
     def _migrate(self, connection: sqlite3.Connection) -> None:
-        connection.execute("BEGIN IMMEDIATE")
-        try:
+        with _write_transaction(connection):
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -296,10 +308,6 @@ class SQLiteEventStore:
                     (_SCHEMA_VERSION, _encode_datetime(datetime.now(UTC))),
                 )
 
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
 
     def append(self, draft: RuntimeEventDraft) -> RuntimeEvent:
         """原子追加一个事件及其 Outbox 记录。"""
@@ -307,15 +315,9 @@ class SQLiteEventStore:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """提供共享写事务，供 RunStateStore / MessageStore 与事件一起提交。"""
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                yield connection
-                connection.commit()
-            except Exception:
-                connection.rollback()
-                raise
+        """提供共享写事务，供多个仓储在同一事务中提交。"""
+        with self._connection() as connection, _write_transaction(connection):
+            yield connection
 
     def append_many(self, drafts: Iterable[RuntimeEventDraft]) -> tuple[RuntimeEvent, ...]:
         """在同一事务中追加多个事件；任意失败都会回滚整批写入。"""
@@ -502,56 +504,50 @@ class SQLiteEventStore:
         timestamp_text = _encode_datetime(timestamp)
         expires_text = _encode_datetime(expires_at)
 
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                rows = connection.execute(
+        with self.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT o.event_id, o.attempts, e.payload_json
+                FROM outbox AS o
+                JOIN runtime_events AS e ON e.event_id = o.event_id
+                WHERE o.published_at IS NULL
+                  AND o.available_at <= ?
+                  AND (o.locked_until IS NULL OR o.locked_until <= ?)
+                ORDER BY o.available_at ASC, e.run_id ASC, e.sequence ASC
+                LIMIT ?
+                """,
+                (timestamp_text, timestamp_text, limit),
+            ).fetchall()
+
+            claimed: list[ClaimedOutboxEvent] = []
+            for row in rows:
+                lease_token = uuid4()
+                attempts = int(row["attempts"]) + 1
+                connection.execute(
                     """
-                    SELECT o.event_id, o.attempts, e.payload_json
-                    FROM outbox AS o
-                    JOIN runtime_events AS e ON e.event_id = o.event_id
-                    WHERE o.published_at IS NULL
-                      AND o.available_at <= ?
-                      AND (o.locked_until IS NULL OR o.locked_until <= ?)
-                    ORDER BY o.available_at ASC, e.run_id ASC, e.sequence ASC
-                    LIMIT ?
+                    UPDATE outbox
+                    SET attempts = ?, locked_by = ?, lease_token = ?, locked_until = ?
+                    WHERE event_id = ? AND published_at IS NULL
                     """,
-                    (timestamp_text, timestamp_text, limit),
-                ).fetchall()
-
-                claimed: list[ClaimedOutboxEvent] = []
-                for row in rows:
-                    lease_token = uuid4()
-                    attempts = int(row["attempts"]) + 1
-                    connection.execute(
-                        """
-                        UPDATE outbox
-                        SET attempts = ?, locked_by = ?, lease_token = ?, locked_until = ?
-                        WHERE event_id = ? AND published_at IS NULL
-                        """,
-                        (
-                            attempts,
-                            worker_id,
-                            str(lease_token),
-                            expires_text,
-                            row["event_id"],
-                        ),
+                    (
+                        attempts,
+                        worker_id,
+                        str(lease_token),
+                        expires_text,
+                        row["event_id"],
+                    ),
+                )
+                claimed.append(
+                    ClaimedOutboxEvent(
+                        event=RuntimeEvent.model_validate_json(row["payload_json"]),
+                        attempts=attempts,
+                        worker_id=worker_id,
+                        lease_token=lease_token,
+                        lease_expires_at=expires_at,
                     )
-                    claimed.append(
-                        ClaimedOutboxEvent(
-                            event=RuntimeEvent.model_validate_json(row["payload_json"]),
-                            attempts=attempts,
-                            worker_id=worker_id,
-                            lease_token=lease_token,
-                            lease_expires_at=expires_at,
-                        )
-                    )
+                )
 
-                connection.commit()
-                return tuple(claimed)
-            except Exception:
-                connection.rollback()
-                raise
+            return tuple(claimed)
 
     def mark_published(
         self,
@@ -562,35 +558,28 @@ class SQLiteEventStore:
     ) -> bool:
         """确认投递成功；过期 worker 不能覆盖新租约的结果。"""
         published_at = _encode_datetime(_utc_datetime(now, "now"))
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                    (str(event_id),),
-                ).fetchone()
-                if row is None:
-                    raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-                if row["published_at"] is not None:
-                    connection.commit()
-                    return False
-                if row["lease_token"] != str(lease_token):
-                    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
+                (str(event_id),),
+            ).fetchone()
+            if row is None:
+                raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
+            if row["published_at"] is not None:
+                return False
+            if row["lease_token"] != str(lease_token):
+                raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
-                connection.execute(
-                    """
-                    UPDATE outbox
-                    SET published_at = ?, locked_by = NULL, lease_token = NULL,
-                        locked_until = NULL, last_error_code = NULL
-                    WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
-                    """,
-                    (published_at, str(event_id), str(lease_token)),
-                )
-                connection.commit()
-                return True
-            except Exception:
-                connection.rollback()
-                raise
+            connection.execute(
+                """
+                UPDATE outbox
+                SET published_at = ?, locked_by = NULL, lease_token = NULL,
+                    locked_until = NULL, last_error_code = NULL
+                WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
+                """,
+                (published_at, str(event_id), str(lease_token)),
+            )
+            return True
 
     def retry_outbox(
         self,
@@ -605,35 +594,28 @@ class SQLiteEventStore:
             raise ValueError("error_code 必须是小写字母开头的机器可读代码")
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))
-        with self._connection() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            try:
-                row = connection.execute(
-                    "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                    (str(event_id),),
-                ).fetchone()
-                if row is None:
-                    raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-                if row["published_at"] is not None:
-                    connection.commit()
-                    return False
-                if row["lease_token"] != str(lease_token):
-                    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+        with self.transaction() as connection:
+            row = connection.execute(
+                "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
+                (str(event_id),),
+            ).fetchone()
+            if row is None:
+                raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
+            if row["published_at"] is not None:
+                return False
+            if row["lease_token"] != str(lease_token):
+                raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
-                connection.execute(
-                    """
-                    UPDATE outbox
-                    SET available_at = ?, locked_by = NULL, lease_token = NULL,
-                        locked_until = NULL, last_error_code = ?
-                    WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
-                    """,
-                    (available_text, error_code, str(event_id), str(lease_token)),
-                )
-                connection.commit()
-                return True
-            except Exception:
-                connection.rollback()
-                raise
+            connection.execute(
+                """
+                UPDATE outbox
+                SET available_at = ?, locked_by = NULL, lease_token = NULL,
+                    locked_until = NULL, last_error_code = ?
+                WHERE event_id = ? AND lease_token = ? AND published_at IS NULL
+                """,
+                (available_text, error_code, str(event_id), str(lease_token)),
+            )
+            return True
 
     def get_outbox_status(self, event_id: UUID) -> OutboxStatus | None:
         with self._connection() as connection:
