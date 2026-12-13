@@ -1,8 +1,8 @@
 """共享 SQLite 数据库中的运行状态、会话消息与事件事务。"""
 
-import sqlite3
 from collections.abc import Iterable
 from datetime import UTC, datetime
+import sqlite3
 from uuid import UUID
 
 from pydantic import Field
