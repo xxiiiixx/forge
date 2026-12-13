@@ -23,9 +23,13 @@ from forge.validation import (
     normalize_utc_timestamp,
 )
 
+# SQLite 持久化结构版本；结构变更时必须通过迁移递增，不能随意覆盖。
 _SCHEMA_VERSION = 1
+# 对外分页上限，避免一次查询占用过多内存或长时间持有数据库锁。
 _MAX_PAGE_SIZE = 1000
+# Worker 标识长度上限，防止异常长的标识进入租约记录。
 _MAX_WORKER_ID_LENGTH = 128
+# 批量 IN 查询的参数数量保守低于 SQLite 常见的 999 个变量上限。
 _EVENT_ID_LOOKUP_BATCH_SIZE = 900
 
 

@@ -16,11 +16,14 @@ from forge.models import (
     RunPlanStep,
     RunState,
     RunStatus,
+    TokenUsage,
 )
 
+# 固定时间线用于验证状态迁移和时间戳约束，避免测试依赖系统当前时间。
 CREATED = datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
 STARTED = CREATED + timedelta(seconds=1)
 LATER = CREATED + timedelta(seconds=2)
+# 固定 UUID 让测试数据稳定、可读，并避免随机值掩盖对象之间的关联关系。
 SESSION_ID = UUID("00000000-0000-0000-0000-000000000001")
 TOOL_CALL_ID = UUID("00000000-0000-0000-0000-000000000002")
 INPUT_ID = UUID("00000000-0000-0000-0000-000000000003")
@@ -60,6 +63,8 @@ def test_run_state_starts_queued_with_explicit_budget() -> None:
     assert state.revision == 0
     assert state.message_cursor == 0
     assert state.checkpoint_seq == 0
+    assert state.token_usage.input_tokens is None
+    assert state.token_usage.output_tokens is None
     assert state.started_at is None
     assert state.finished_at is None
 
@@ -133,6 +138,18 @@ def test_run_state_serializes_and_round_trips_as_json() -> None:
     assert restored == state
     assert restored.model_dump(mode="json")["status"] == "queued"
     assert restored.model_dump(mode="json")["schema_version"] == 1
+
+
+def test_run_state_preserves_partial_token_usage_across_json_round_trip() -> None:
+    # 未知的输出计数必须在持久化往返后继续保持未知，不能被当作零。
+    usage = TokenUsage(input_tokens=1200)
+    state = make_state(token_usage=usage)
+
+    restored = RunState.model_validate_json(state.model_dump_json())
+
+    assert restored.token_usage == usage
+    assert restored.token_usage.input_tokens == 1200
+    assert restored.token_usage.output_tokens is None
 
 
 def test_queued_run_can_start_and_records_first_start_time() -> None:

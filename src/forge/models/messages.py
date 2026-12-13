@@ -14,10 +14,10 @@ from forge.validation import normalize_utc_timestamp
 class MessageRole(StrEnum):
     """消息发送方角色。"""
 
-    SYSTEM = "system"
-    USER = "user"
-    ASSISTANT = "assistant"
-    TOOL = "tool"
+    SYSTEM = "system"  # 运行时提供的系统级指令。
+    USER = "user"  # 用户输入或补充信息。
+    ASSISTANT = "assistant"  # 模型生成的回复或工具调用请求。
+    TOOL = "tool"  # 工具执行后返回给模型的结果。
 
 
 class Message(ImmutableModel):
