@@ -358,9 +358,8 @@ result = await runtime.run(state, messages)
 
 当前实现是内存执行协调器，不声称已经提供持久化运行时：
 
-- 消息历史由调用方传入并在 `AgentRunResult` 中返回；尚未写入会话消息仓储。
-- RunState 的新快照由调用方保存；尚未接入 revision compare-and-swap 仓储。
-- 尚未写入 RuntimeEvent / Outbox，也没有 SSE 事件发布。
+- `SQLiteRuntimeStore` 已提供消息、RunState revision compare-and-swap，以及状态、消息、RuntimeEvent 和 Outbox 的原子提交接口；当前 `AgentRuntime.run` 尚未自动调用该仓储，仍由调用方传入和接收内存消息序列。
+- SSE 事件发布尚未实现。
 - ToolDispatcher 的授权策略只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。
 - 上下文压缩、流式生成、断点恢复和运行中外部取消 API 暂不实现。
 - 外部取消会中断当前异步任务并传播给调用方；要将取消变成可恢复的持久化状态，需要后续任务管理层配合。
@@ -521,6 +520,19 @@ Outbox Publisher 的工作流程：
 失败重试采用有上限的指数退避。数据库只保存稳定的错误代码，不保存异常文本、堆栈或可能含密钥的传输错误。Publisher 的投递回调应以 `event_id` 作为消费者幂等键。
 
 数据库使用 WAL 和 FULL synchronous。文件数据库每次操作使用独立连接；`:memory:` 仅用于单进程测试。事件表不提供原地更新接口。事件保留与清理策略暂不实现。
+
+### 8.4.1 SQLiteRuntimeStore
+
+`SQLiteRuntimeStore` 复用 `SQLiteEventStore` 的数据库连接和写事务，管理 `runtime_runs` 与 `session_messages`：
+
+- `runtime_runs` 以 `run_id` 为主键保存 RunState JSON、revision、session_id 和状态索引字段。
+- `session_messages` 使用 `(session_id, sequence)` 作为会话内主键，并对全局 `message_id` 建唯一约束；每条消息同时记录所属 run_id。
+- `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
+- `append_messages` 在 `BEGIN IMMEDIATE` 事务中分配连续会话序号；可传入 `expected_session_sequence` 拒绝过期写入。相同 message_id 和相同内容的重试返回原记录，不重复插入；内容或归属不同则冲突。
+- `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。任何一步失败都会整体回滚。
+- `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
+
+单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息和事件一致时，应使用 `commit_run_update`。当前 AgentRuntime 尚未自动调用这些持久化接口，后续再接入运行循环和恢复协调器。
 
 ### 8.5 SSE 断线续传
 
