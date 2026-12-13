@@ -333,40 +333,40 @@ class ModelAdapter(Protocol):
 
 ## 4. 智能体执行循环
 
-以下为概念算法，并非可直接用于生产环境的完整实现：
+第一阶段由 `AgentRuntime` 实现单次运行的核心模型—工具闭环。入口为：
 
 ```python
-async def run(run_id):
-    state = await sessions.load_run(run_id)
-    await stop_controller.check(state)
-
-    while state.status == "running":
-        context = await context_engine.build(state)
-        response = await model.generate(context.messages, tools=registry.schemas())
-        await sessions.append_assistant_response(state, response)
-        await events.publish(response_events(response))
-
-        if response.finish_reason == "tool_calls":
-            outcomes = await dispatcher.dispatch_many(
-                response.message.tool_calls,
-                run_context=state.to_context(),
-            )
-            await sessions.append_tool_outcomes(state, outcomes)
-            await events.publish(tool_outcome_events(outcomes))
-            state = await sessions.checkpoint(state)
-            continue
-
-        if response.requests_user_input:
-            await sessions.transition(state, "waiting_for_input")
-            break
-
-        await sessions.transition(state, "completed")
-        break
-
-    return await sessions.load_run(run_id)
+result = await runtime.run(state, messages)
 ```
 
-实际实现还必须处理取消、模型供应商错误、格式异常的响应、预算耗尽、审批暂停、执行超时和进程中断。
+其中 `state` 是 `RunState`，`messages` 是以最新 user 消息结束的标准消息序列。返回的 `AgentRunResult` 包含更新后的状态、完整内存消息序列，以及任务成功时的最终 assistant 消息。
+
+执行顺序：
+
+1. 验证输入消息与运行状态；queued 任务迁移为 running。
+2. 每次模型请求前由 StopController 检查取消、墙钟时长、模型轮数和 Token 预算。
+3. 从 ToolDispatcher 所持有的同一个 ToolRegistry 导出工具 Schema，交给 ModelAdapter。
+4. 收到响应后记录模型轮数和可确认的累计 Token 用量，并再次检查墙钟预算，避免超时返回的响应继续驱动后续操作。
+5. finish_reason 为 tool_calls 时，将 assistant 工具调用消息加入历史，交给 ToolDispatcher 执行，并将每个 ToolResult 转成关联原始 ToolCall ID 的 tool 消息。
+6. 工具结果追加到消息历史后，回到模型请求步骤。
+7. finish_reason 为 end_turn 且最终文本非空时，将运行迁移为 completed；模型错误、无效响应、未知结束原因或预算耗尽则迁移为 failed。
+8. 外部 asyncio 任务取消向上传播，不会被伪装成普通模型或工具错误。
+
+`AgentRuntime` 与 `ToolDispatcher` 必须共享同一个 StopController，确保模型请求和工具调用使用同一套运行预算时钟。模型请求和工具执行异常只写入经过脱敏的稳定错误摘要，不把异常原文暴露给模型或用户。
+
+### 4.1 当前实现边界
+
+当前实现是内存执行协调器，不声称已经提供持久化运行时：
+
+- 消息历史由调用方传入并在 `AgentRunResult` 中返回；尚未写入会话消息仓储。
+- RunState 的新快照由调用方保存；尚未接入 revision compare-and-swap 仓储。
+- 尚未写入 RuntimeEvent / Outbox，也没有 SSE 事件发布。
+- ToolDispatcher 的授权策略只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。
+- 上下文压缩、流式生成、断点恢复和运行中外部取消 API 暂不实现。
+- 外部取消会中断当前异步任务并传播给调用方；要将取消变成可恢复的持久化状态，需要后续任务管理层配合。
+
+本阶段的目标是以确定性测试证明模型响应、工具调用、消息关联和预算停止能够形成正确闭环，而不是提前引入尚无实现基础的会话与事件基础设施。
+
 
 ## 5. 工具调度生命周期
 
@@ -549,7 +549,7 @@ SSE endpoint、事件保留周期、会话级聚合流和压缩后的快照格�
 
 #### 9.1 StopController 第一阶段实现边界
 
-StopController 在模型请求和工具调度的边界执行同步预检，不负责持久化状态或发布事件；检查失败时抛出带有结构化停止原因、预算名称、上限和观测值的 StopRequested，由 AgentRuntime 负责完成状态迁移和事件记录。
+StopController 在模型请求和工具调度的边界执行同步预检，不负责持久化状态或发布事件；检查失败时抛出带有结构化停止原因、预算名称、上限和观测值的 StopRequested；当前 AgentRuntime 负责完成内存状态迁移，事件记录将在后续持久化协调层接入。
 
 - 模型请求前检查取消请求、运行时长、已消耗模型轮数，以及已配置的输入和输出 Token 上限。
 - 工具调度前检查取消请求、运行时长，并将本批 requested_count 与已消耗工具次数合并预检；整批超限时全部拒绝，不部分放行。
