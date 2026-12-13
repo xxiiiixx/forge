@@ -13,9 +13,11 @@ from pathlib import Path
 from threading import RLock
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.events import RuntimeEvent, RuntimeEventData, RuntimeEventType
+from forge.validation import normalize_utc_timestamp
 
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
@@ -45,9 +47,7 @@ class UnsupportedSchemaVersionError(EventStoreError):
 def _utc_datetime(value: datetime | None, field_name: str) -> datetime:
     """验证时区并将时间统一为 UTC。"""
     timestamp = value or datetime.now(UTC)
-    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-        raise ValueError(f"{field_name} 必须包含时区信息")
-    return timestamp.astimezone(UTC)
+    return normalize_utc_timestamp(timestamp, field_name)
 
 
 def _encode_datetime(value: datetime) -> str:
@@ -68,10 +68,9 @@ def _validate_worker_id(value: str) -> str:
     return value
 
 
-class RuntimeEventDraft(BaseModel):
+class RuntimeEventDraft(ImmutableModel):
     """尚未分配 sequence 的新事件；sequence 只能由 EventStore 分配。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: int = Field(default=1, ge=1, strict=True)
     event_id: UUID = Field(default_factory=uuid4)

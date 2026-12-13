@@ -2,9 +2,11 @@
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.models.messages import Message, MessageRole
+from forge.validation import validate_optional_non_blank
 
 
 class FinishReason(StrEnum):
@@ -17,10 +19,9 @@ class FinishReason(StrEnum):
     UNKNOWN = "unknown"
 
 
-class TokenUsage(BaseModel):
+class TokenUsage(ImmutableModel):
     """模型响应的 Token 使用统计。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     input_tokens: int | None = Field(
         default=None,
@@ -36,10 +37,9 @@ class TokenUsage(BaseModel):
     )
 
 
-class ModelResponse(BaseModel):
+class ModelResponse(ImmutableModel):
     """模型适配器返回给运行时的统一完整响应。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     message: Message = Field(description="模型生成的 assistant 消息")
     finish_reason: FinishReason = Field(description="模型本轮响应的结束原因")
@@ -63,9 +63,7 @@ class ModelResponse(BaseModel):
     @classmethod
     def validate_source_id(cls, value: str | None) -> str | None:
         """如果提供供应商响应标识，则必须包含非空白字符。"""
-        if value is not None and not value.strip():
-            raise ValueError("source_id 不能是空白字符串")
-        return value
+        return validate_optional_non_blank(value, "source_id")
 
     @model_validator(mode="after")
     def validate_response(self) -> "ModelResponse":

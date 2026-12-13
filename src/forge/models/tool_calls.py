@@ -6,14 +6,10 @@ from types import MappingProxyType
 from typing import Any
 from uuid import UUID, uuid4
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    JsonValue,
-    field_serializer,
-    field_validator,
-)
+from pydantic import Field, JsonValue, field_serializer, field_validator
+
+from forge.base import ImmutableModel
+from forge.validation import validate_optional_non_blank, validate_trimmed_name
 
 
 def _freeze_json(value: Any) -> Any:
@@ -36,10 +32,9 @@ def _thaw_json(value: Any) -> Any:
     return value
 
 
-class ToolCall(BaseModel):
+class ToolCall(ImmutableModel):
     """描述模型请求运行时执行的一次工具调用。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: UUID = Field(default_factory=uuid4, description="Forge 内部生成的工具调用唯一标识")
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
@@ -55,19 +50,13 @@ class ToolCall(BaseModel):
     @classmethod
     def validate_name(cls, value: str) -> str:
         """工具名称不能为空，也不能带首尾空白。"""
-        if not value.strip():
-            raise ValueError("工具名称不能为空")
-        if value != value.strip():
-            raise ValueError("工具名称不能包含首尾空白")
-        return value
+        return validate_trimmed_name(value)
 
     @field_validator("source_id")
     @classmethod
     def validate_source_id(cls, value: str | None) -> str | None:
         """如果提供供应商调用标识，则必须包含非空白字符。"""
-        if value is not None and not value.strip():
-            raise ValueError("source_id 不能是空白字符串")
-        return value
+        return validate_optional_non_blank(value, "source_id")
 
     @field_validator("arguments", mode="after")
     @classmethod

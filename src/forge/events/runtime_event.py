@@ -5,9 +5,11 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.models.run_state import RunStatus
+from forge.validation import normalize_utc_timestamp, validate_non_blank, validate_trimmed_name
 
 
 class RuntimeEventType(StrEnum):
@@ -30,33 +32,9 @@ class RuntimeEventType(StrEnum):
     CONTEXT_COMPACTED = "context.compacted"
 
 
-class _EventData(BaseModel):
+class _EventData(ImmutableModel):
     """事件专属数据的不可变基类。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-def _normalize_timestamp(value: datetime, field_name: str) -> datetime:
-    """拒绝无时区时间，并统一转换为 UTC。"""
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError(f"{field_name} 必须包含时区信息")
-    return value.astimezone(UTC)
-
-
-def _validate_name(value: str) -> str:
-    """校验工具名称非空且不带首尾空白。"""
-    if not value.strip():
-        raise ValueError("工具名称不能为空")
-    if value != value.strip():
-        raise ValueError("工具名称不能包含首尾空白")
-    return value
-
-
-def _validate_message(value: str, field_name: str) -> str:
-    """校验面向用户或模型的脱敏消息。"""
-    if not value.strip():
-        raise ValueError(f"{field_name} 不能为空")
-    return value
 
 
 class RunStartedData(_EventData):
@@ -67,7 +45,7 @@ class RunStartedData(_EventData):
     @field_validator("started_at")
     @classmethod
     def normalize_started_at(cls, value: datetime) -> datetime:
-        return _normalize_timestamp(value, "started_at")
+        return normalize_utc_timestamp(value, "started_at")
 
 
 class RunStatusChangedData(_EventData):
@@ -95,7 +73,7 @@ class RunInputRequiredData(_EventData):
     @field_validator("prompt")
     @classmethod
     def validate_prompt(cls, value: str) -> str:
-        return _validate_message(value, "prompt")
+        return validate_non_blank(value, "prompt")
 
 
 class RunInterruptedData(_EventData):
@@ -106,7 +84,7 @@ class RunInterruptedData(_EventData):
     @field_validator("reason")
     @classmethod
     def validate_reason(cls, value: str) -> str:
-        return _validate_message(value, "reason")
+        return validate_non_blank(value, "reason")
 
 
 class RunBudgetExceededData(_EventData):
@@ -158,7 +136,7 @@ class RunFailedData(_EventData):
     @field_validator("message")
     @classmethod
     def validate_failure_message(cls, value: str) -> str:
-        return _validate_message(value, "message")
+        return validate_non_blank(value, "message")
 
 
 class RunCancelledData(_EventData):
@@ -185,7 +163,7 @@ class AssistantDeltaData(_EventData):
     @field_validator("content")
     @classmethod
     def validate_content(cls, value: str) -> str:
-        return _validate_message(value, "content")
+        return validate_non_blank(value, "content")
 
 
 class ToolCallStartedData(_EventData):
@@ -197,7 +175,7 @@ class ToolCallStartedData(_EventData):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
-        return _validate_name(value)
+        return validate_trimmed_name(value)
 
 
 class ToolApprovalRequiredData(_EventData):
@@ -210,7 +188,7 @@ class ToolApprovalRequiredData(_EventData):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
-        return _validate_name(value)
+        return validate_trimmed_name(value)
 
 
 class ToolCallCompletedData(_EventData):
@@ -223,7 +201,7 @@ class ToolCallCompletedData(_EventData):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
-        return _validate_name(value)
+        return validate_trimmed_name(value)
 
 
 class ToolCallFailedData(_EventData):
@@ -242,12 +220,12 @@ class ToolCallFailedData(_EventData):
     @field_validator("name")
     @classmethod
     def validate_name(cls, value: str) -> str:
-        return _validate_name(value)
+        return validate_trimmed_name(value)
 
     @field_validator("message")
     @classmethod
     def validate_failure_message(cls, value: str) -> str:
-        return _validate_message(value, "message")
+        return validate_non_blank(value, "message")
 
 
 class ContextCompactedData(_EventData):
@@ -302,10 +280,9 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
 }
 
 
-class RuntimeEvent(BaseModel):
+class RuntimeEvent(ImmutableModel):
     """不可变的单次运行事件信封。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal[1] = Field(default=1, description="事件协议版本")
     event_id: UUID = Field(default_factory=uuid4, description="全局唯一事件标识")
@@ -332,7 +309,7 @@ class RuntimeEvent(BaseModel):
     @field_validator("created_at")
     @classmethod
     def normalize_created_at(cls, value: datetime) -> datetime:
-        return _normalize_timestamp(value, "created_at")
+        return normalize_utc_timestamp(value, "created_at")
 
     @model_validator(mode="after")
     def validate_event_data(self) -> "RuntimeEvent":

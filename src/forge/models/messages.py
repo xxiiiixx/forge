@@ -4,9 +4,11 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 
+from forge.base import ImmutableModel
 from forge.models.tool_calls import ToolCall
+from forge.validation import normalize_utc_timestamp
 
 
 class MessageRole(StrEnum):
@@ -18,10 +20,9 @@ class MessageRole(StrEnum):
     TOOL = "tool"
 
 
-class Message(BaseModel):
+class Message(ImmutableModel):
     """Forge 内部使用的标准消息。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     id: UUID = Field(default_factory=uuid4, description="消息唯一标识")
     role: MessageRole = Field(description="消息发送方角色")
@@ -54,9 +55,7 @@ class Message(BaseModel):
     @classmethod
     def normalize_created_at(cls, value: datetime) -> datetime:
         """拒绝无时区时间，并将有效时间统一转换为 UTC。"""
-        if value.tzinfo is None or value.utcoffset() is None:
-            raise ValueError("created_at 必须包含时区信息")
-        return value.astimezone(UTC)
+        return normalize_utc_timestamp(value, "created_at")
 
     @model_validator(mode="after")
     def validate_role_fields(self) -> "Message":

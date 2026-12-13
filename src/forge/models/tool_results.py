@@ -2,13 +2,15 @@
 
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
+
+from forge.base import ImmutableModel
+from forge.validation import validate_non_blank, validate_trimmed_name
 
 
-class ToolError(BaseModel):
+class ToolError(ImmutableModel):
     """可安全返回给模型和用户的工具错误信息。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     code: str = Field(
         min_length=1,
@@ -26,15 +28,12 @@ class ToolError(BaseModel):
     @classmethod
     def validate_message(cls, value: str) -> str:
         """错误描述不能只有空白字符。"""
-        if not value.strip():
-            raise ValueError("错误描述不能为空")
-        return value
+        return validate_non_blank(value, "message", message="错误描述不能为空")
 
 
-class ToolResult(BaseModel):
+class ToolResult(ImmutableModel):
     """描述一次工具调用的最终结果，不包含执行过程状态。"""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
 
     tool_call_id: UUID = Field(description="对应 ToolCall 的 Forge 内部唯一标识")
     name: str = Field(
@@ -55,11 +54,7 @@ class ToolResult(BaseModel):
     @classmethod
     def validate_name(cls, value: str) -> str:
         """工具名称不能为空，也不能带首尾空白。"""
-        if not value.strip():
-            raise ValueError("工具名称不能为空")
-        if value != value.strip():
-            raise ValueError("工具名称不能包含首尾空白")
-        return value
+        return validate_trimmed_name(value)
 
     @model_validator(mode="after")
     def validate_outcome(self) -> "ToolResult":
