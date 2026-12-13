@@ -76,6 +76,16 @@ class ToolDispatcher:
         self._stop_controller = stop_controller or StopController()
         self._tool_timeout_seconds = float(tool_timeout_seconds)
 
+    @property
+    def registry(self) -> ToolRegistry:
+        """返回本调度器使用的注册表，供 AgentRuntime 导出同一份工具契约。"""
+        return self._registry
+
+    @property
+    def stop_controller(self) -> StopController:
+        """返回本调度器使用的停止控制器，确保模型与工具共用预算时钟。"""
+        return self._stop_controller
+
     async def dispatch(
         self,
         state: RunState,

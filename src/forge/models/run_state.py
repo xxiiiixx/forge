@@ -577,6 +577,55 @@ class RunState(ImmutableModel):
             raise ValueError("message_cursor 必须严格递增")
         return self._replace(at=at, message_cursor=message_sequence)
 
+    def record_model_step(
+        self,
+        usage: TokenUsage | None,
+        *,
+        at: datetime | None = None,
+    ) -> "RunState":
+        """记录一次已完成的模型请求，并累计可确认的 Token 用量。"""
+        if self.status != RunStatus.RUNNING:
+            raise ValueError("只有 running 状态的任务才能记录模型轮数")
+        if self.step_count >= self.budget.max_model_steps:
+            raise ValueError("模型轮数已达到预算上限")
+        if usage is not None and not isinstance(usage, TokenUsage):
+            raise TypeError("usage 必须是 TokenUsage 或 None")
+
+        # 首轮响应直接作为累计值；后续任一轮未知时，累计值也必须保持未知。
+        def accumulate(field_name: str) -> int | None:
+            current = getattr(self.token_usage, field_name)
+            observed = getattr(usage, field_name) if usage is not None else None
+            if self.step_count == 0:
+                return observed
+            if current is None or observed is None:
+                return None
+            return current + observed
+
+        total_usage = TokenUsage(
+            input_tokens=accumulate("input_tokens"),
+            output_tokens=accumulate("output_tokens"),
+        )
+        return self._replace(
+            at=at,
+            step_count=self.step_count + 1,
+            token_usage=total_usage,
+        )
+
+    def record_tool_calls(
+        self,
+        count: int,
+        *,
+        at: datetime | None = None,
+    ) -> "RunState":
+        """记录一批已经交给 ToolDispatcher 处理的调用数量。"""
+        if self.status != RunStatus.RUNNING:
+            raise ValueError("只有 running 状态的任务才能记录工具调用")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ValueError("工具调用数量必须是正整数")
+        if self.tool_call_count + count > self.budget.max_tool_calls:
+            raise ValueError("工具调用数量超过预算上限")
+        return self._replace(at=at, tool_call_count=self.tool_call_count + count)
+
     def record_checkpoint(self, *, at: datetime | None = None) -> "RunState":
         """记录一个已成功持久化的连续检查点序号。"""
         if self.status not in {
