@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from sqlite3 import Connection
+from sqlite3 import Connection, Row
 from uuid import UUID
 
 from pydantic import Field
@@ -402,7 +402,7 @@ class SQLiteRuntimeStore:
         )
 
     @staticmethod
-    def _get_run_row(connection: Connection, run_id: UUID) -> sqlite3.Row | None:
+    def _get_run_row(connection: Connection, run_id: UUID) -> Row | None:
         return connection.execute(
             """
             SELECT session_id, revision, status, payload_json
@@ -414,7 +414,7 @@ class SQLiteRuntimeStore:
 
     @staticmethod
     def _check_run_revision(
-        row: sqlite3.Row,
+        row: Row,
         state: RunState,
         expected_revision: int,
     ) -> None:
@@ -546,7 +546,7 @@ class SQLiteRuntimeStore:
         return tuple(stored)
 
     @staticmethod
-    def _stored_message(row: sqlite3.Row) -> StoredMessage:
+    def _stored_message(row: Row) -> StoredMessage:
         return StoredMessage(
             session_id=UUID(row["session_id"]),
             run_id=UUID(row["run_id"]),
