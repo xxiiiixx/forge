@@ -1,7 +1,7 @@
 # 智能体运行时设计
 
 - 文档状态：**初稿 / 协议设计提案**
-- 最后更新：2026-12-11
+- 最后更新：2026-12-13
 - 适用范围：单智能体运行循环、工具执行、事件流、暂停与恢复
 
 ## 1. 设计目标
@@ -290,6 +290,32 @@ ModelResponse 包装已有的 assistant Message，不重复定义消息正文或
 - 第一版 ModelResponse 表示完整响应；流式输出的中间片段由后续 RuntimeEvent 协议承载。
 
 模型适配器应负责将供应商的结束原因、用量、拒绝标记和原始响应 ID 映射到上述字段。不同供应商没有提供的信息保持为空或使用 `unknown`，不得臆造。
+
+### 3.6 模型适配器接口
+
+核心接口定义在 `forge.runtime.model_adapter.ModelAdapter`，采用异步 Protocol，不依赖任何供应商 SDK：
+
+```python
+class ModelAdapter(Protocol):
+    async def generate(
+        self,
+        *,
+        messages: Sequence[Message],
+        tools: Sequence[ToolSchema] = (),
+    ) -> ModelResponse: ...
+```
+
+- `messages` 只使用 Forge 的不可变 `Message` 协议；供应商消息格式由具体适配器负责转换。
+- `tools` 使用供应商无关的工具定义，每项包含 `name`、`description` 和 JSON Schema `parameters`；具体供应商的函数调用包装格式不得泄漏到运行时。
+- 适配器返回完整的 `ModelResponse`。流式增量输出留待后续单独设计，不以不完整响应伪装成完整响应。
+- 供应商原始工具调用 ID 写入 `ToolCall.source_id`；Forge 内部 `ToolCall.id` 必须由 Forge 生成。
+- 适配器只负责请求和协议转换，不执行工具、不判断权限，也不决定是否批准工具调用。
+- 请求失败或响应无法转换时抛出 `ModelAdapterError`，不得构造伪造的 `ModelResponse`。
+- 任务取消必须向上传播，不得被转换为普通供应商错误。
+- 供应商密钥和私有原始响应不得进入消息、工具参数、运行状态或普通日志。
+
+测试使用确定性的 `ScriptedModelAdapter`，按预设顺序返回响应并记录请求，不访问网络，也不依赖真实模型供应商。该测试替身只用于测试，不作为生产模型实现。
+
 
 ## 4. 智能体执行循环
 
