@@ -18,6 +18,7 @@ def make_tool(
     *,
     description: str = "读取工作区文件",
     parameters: dict | None = None,
+    read_only: bool = False,
 ) -> ToolDefinition:
     """创建具有默认参数 Schema 的测试工具。"""
     schema = parameters if parameters is not None else {
@@ -28,7 +29,12 @@ def make_tool(
         "required": ["path"],
         "additionalProperties": False,
     }
-    return ToolDefinition(name=name, description=description, parameters=schema)
+    return ToolDefinition(
+        name=name,
+        description=description,
+        parameters=schema,
+        read_only=read_only,
+    )
 
 
 def test_tool_definition_accepts_valid_object_schema() -> None:
