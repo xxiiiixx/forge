@@ -1,8 +1,27 @@
 # 智能体运行时设计
 
-- 文档状态：**初稿 / 协议设计提案**
-- 最后更新：2026-12-13
+- 文档状态：**运行时设计基线（协议、核心循环和 SQLite 仓储部分已实现）**
+- 最后更新：2026-12-14
 - 适用范围：单智能体运行循环、工具执行、事件流、暂停与恢复
+
+## 当前实现状态
+
+| 能力 | 状态 | 代码位置 / 说明 |
+|---|---|---|
+| 消息、工具调用、模型响应、运行状态与预算模型 | 已实现 | `src/forge/models/` |
+| RuntimeEvent 与事件载荷协议 | 已实现 | `src/forge/events/runtime_event.py` |
+| ModelAdapter 协议 | 已实现 | `src/forge/runtime/model_adapter.py`；没有真实供应商适配器 |
+| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；目前使用内存消息序列 |
+| StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
+| ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
+| SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
+| SQLiteRuntimeStore | 已实现 | `src/forge/persistence/runtime_store.py`；尚未接入 AgentRuntime |
+| 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
+| PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
+| 检查点协调与进程重启恢复 | 未实现 | 只有状态模型和仓储原语，尚无恢复协调器 |
+| SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
+
+当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
 
 ## 1. 设计目标
 
@@ -367,7 +386,7 @@ result = await runtime.run(state, messages)
 本阶段的目标是以确定性测试证明模型响应、工具调用、消息关联和预算停止能够形成正确闭环，而不是提前引入尚无实现基础的会话与事件基础设施。
 
 
-## 5. 工具调度生命周期
+## 5. 工具调度生命周期（目标生命周期；审批协调尚未实现）
 
 每次工具调用都必须遵循确定性的步骤：
 
@@ -397,7 +416,7 @@ result = await runtime.run(state, messages)
 
 第一版可以让所有修改类工具串行执行，只允许只读工具有限并发。
 
-## 7. 上下文引擎接口
+## 7. 上下文引擎接口（设计提案；尚未实现）
 
 上下文引擎必须在明确的 Token 预算内构建模型输入。建议按以下优先级组织内容：
 
@@ -589,7 +608,7 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 不得盲目重试提交代码或产生外部副作用等非幂等操作。
 
-## 11. 取消与恢复
+## 11. 取消与恢复（目标设计；恢复协调器尚未实现）
 
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
@@ -603,4 +622,6 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 ## 12. 测试策略
 
-单元测试覆盖消息规范化、状态迁移、预算控制、上下文选择、权限决策和事件顺序。集成测试使用确定性的模拟模型和模拟执行后端。端到端测试在沙箱中运行一个临时 Git 仓库，并验证实际结果（代码差异和测试结果），而不是相信模型自称完成。
+当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、EventStore 和 RuntimeStore。`tests/integration/` 与 `tests/e2e/` 目前只有目录占位文件，尚无实际集成或端到端用例。
+
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环，以及 EventStore / RuntimeStore 的事务和并发行为。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
