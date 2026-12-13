@@ -408,6 +408,21 @@ def test_state_timestamps_are_normalized_to_utc() -> None:
     assert state.created_at.tzinfo == UTC
 
 
+def test_transition_normalizes_non_utc_timestamp() -> None:
+    local_time = datetime.fromisoformat("2026-12-12T18:00:00+08:00")
+    transitioned = start_state().transition(RunStatus.RUNNING, at=local_time)
+
+    assert transitioned.started_at == local_time.astimezone(UTC)
+    assert transitioned.updated_at == local_time.astimezone(UTC)
+
+
+def test_transition_rejects_naive_timestamp() -> None:
+    naive_time = datetime(2026, 12, 12, 18, 0)
+
+    with pytest.raises(ValueError, match="at 必须包含时区信息"):
+        start_state().transition(RunStatus.RUNNING, at=naive_time)
+
+
 def test_state_rejects_time_travel() -> None:
     state = start_state()
 

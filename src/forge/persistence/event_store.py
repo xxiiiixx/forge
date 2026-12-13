@@ -390,17 +390,7 @@ class SQLiteEventStore:
             if draft.run_id not in next_sequences:
                 row = connection.execute(
                     """
-                    SELECT COALESCE(MAX(sequence), 0) AS sequence
-                    FROM runtime_events
-                    WHERE run_id = ?
-                    """,
-                    (str(draft.run_id),),
-                ).fetchone()
-                next_sequences[draft.run_id] = int(row["sequence"]) + 1
-
-                session_row = connection.execute(
-                    """
-                    SELECT session_id
+                    SELECT sequence, session_id
                     FROM runtime_events
                     WHERE run_id = ?
                     ORDER BY sequence DESC
@@ -408,8 +398,9 @@ class SQLiteEventStore:
                     """,
                     (str(draft.run_id),),
                 ).fetchone()
-                if session_row is not None:
-                    session_ids[draft.run_id] = UUID(session_row["session_id"])
+                next_sequences[draft.run_id] = int(row["sequence"]) + 1 if row else 1
+                if row is not None:
+                    session_ids[draft.run_id] = UUID(row["session_id"])
 
             known_session = session_ids.get(draft.run_id)
             if known_session is not None and known_session != draft.session_id:

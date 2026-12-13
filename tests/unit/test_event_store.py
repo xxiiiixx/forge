@@ -199,6 +199,23 @@ def test_sequence_is_scoped_to_run_and_session_is_consistent(store) -> None:
     assert (first.sequence, other.sequence, second.sequence) == (1, 1, 2)
 
 
+def test_append_many_allocates_sequences_per_run_and_reuses_session(store) -> None:
+    run_a, run_b = uuid4(), uuid4()
+    session_a, session_b = uuid4(), uuid4()
+    store.append(make_draft(run_id=run_a, session_id=session_a, content="existing"))
+
+    events = store.append_many(
+        [
+            make_draft(run_id=run_a, session_id=session_a, content="a-2"),
+            make_draft(run_id=run_b, session_id=session_b, content="b-1"),
+            make_draft(run_id=run_a, session_id=session_a, content="a-3"),
+        ]
+    )
+
+    assert [event.sequence for event in events] == [2, 1, 3]
+    assert [event.session_id for event in events] == [session_a, session_b, session_a]
+
+
 def test_list_events_supports_cursor_pagination(store) -> None:
     store.append_many([make_draft(content=f"chunk-{index}") for index in range(5)])
 

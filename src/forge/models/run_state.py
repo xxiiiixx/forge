@@ -479,7 +479,7 @@ class RunState(ImmutableModel):
         if target != RunStatus.FAILED and failure is not None:
             raise ValueError("只有进入 failed 状态时才能提供 failure")
 
-        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
+        timestamp = at or datetime.now(UTC)
         updates: dict[str, object] = {
             "status": target,
             "pending_approvals": approval_ids,
@@ -489,7 +489,7 @@ class RunState(ImmutableModel):
 
         if target == RunStatus.RUNNING and self.started_at is None:
             updates["started_at"] = timestamp
-        if target in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
+        if target in _TERMINAL_STATUSES:
             updates["finished_at"] = timestamp
         if target == RunStatus.CANCELLING:
             updates["cancel_requested_at"] = timestamp
@@ -564,7 +564,7 @@ class RunState(ImmutableModel):
         at: datetime | None = None,
     ) -> "RunState":
         """推进该运行已关联的会话消息位置。"""
-        if self.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
+        if self.status in _TERMINAL_STATUSES:
             raise ValueError("终态运行不能再关联新消息")
         if message_sequence <= self.message_cursor:
             raise ValueError("message_cursor 必须严格递增")
