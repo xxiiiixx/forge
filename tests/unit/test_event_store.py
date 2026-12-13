@@ -211,6 +211,39 @@ def test_append_many_deduplicates_repeated_id_inside_same_batch(store) -> None:
     assert store.pending_outbox_count() == 1
 
 
+def test_append_many_reuses_event_lookup_for_duplicate_ids(store) -> None:
+    draft = make_draft(event_id=uuid4())
+    statements = []
+
+    with store.transaction() as connection:
+        connection.set_trace_callback(statements.append)
+        first, duplicate = store.append_many_in_transaction(connection, [draft, draft])
+        connection.set_trace_callback(None)
+
+    lookups = [
+        statement
+        for statement in statements
+        if statement.startswith("SELECT payload_json FROM runtime_events WHERE event_id")
+    ]
+    assert first == duplicate
+    assert len(lookups) == 1
+
+
+def test_append_many_rejects_conflicting_duplicate_ids_inside_batch(store) -> None:
+    event_id = uuid4()
+
+    with pytest.raises(EventConflictError, match="内容不一致"):
+        store.append_many(
+            [
+                make_draft(event_id=event_id, content="first"),
+                make_draft(event_id=event_id, content="different"),
+            ]
+        )
+
+    assert store.latest_sequence(RUN_ID) == 0
+    assert store.pending_outbox_count() == 0
+
+
 def test_sequence_is_scoped_to_run_and_session_is_consistent(store) -> None:
     run_a, run_b = uuid4(), uuid4()
     session_a, session_b = uuid4(), uuid4()

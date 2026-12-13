@@ -373,15 +373,21 @@ class SQLiteEventStore:
 
         next_sequences: dict[UUID, int] = {}
         session_ids: dict[UUID, UUID] = {}
+        events_by_id: dict[UUID, RuntimeEvent] = {}
         appended: list[RuntimeEvent] = []
 
         for draft in items:
-            existing = connection.execute(
-                "SELECT payload_json FROM runtime_events WHERE event_id = ?",
-                (str(draft.event_id),),
-            ).fetchone()
-            if existing is not None:
-                stored = RuntimeEvent.model_validate_json(existing["payload_json"])
+            stored = events_by_id.get(draft.event_id)
+            if stored is None:
+                existing = connection.execute(
+                    "SELECT payload_json FROM runtime_events WHERE event_id = ?",
+                    (str(draft.event_id),),
+                ).fetchone()
+                if existing is not None:
+                    stored = RuntimeEvent.model_validate_json(existing["payload_json"])
+                    events_by_id[draft.event_id] = stored
+
+            if stored is not None:
                 candidate = draft.to_event(sequence=stored.sequence)
                 if stored != candidate:
                     raise EventConflictError(
@@ -443,6 +449,7 @@ class SQLiteEventStore:
 
             next_sequences[draft.run_id] = sequence + 1
             session_ids[draft.run_id] = draft.session_id
+            events_by_id[event.event_id] = event
             appended.append(event)
 
         return tuple(appended)
