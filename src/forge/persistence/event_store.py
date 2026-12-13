@@ -17,7 +17,11 @@ from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.events import RuntimeEvent, RuntimeEventData, RuntimeEventType
-from forge.validation import normalize_utc_timestamp
+from forge.validation import (
+    MACHINE_CODE_MAX_LENGTH,
+    MACHINE_CODE_PATTERN,
+    normalize_utc_timestamp,
+)
 
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
@@ -586,7 +590,10 @@ class SQLiteEventStore:
         error_code: str = "publish_failed",
     ) -> bool:
         """释放租约并安排重试；只保存稳定错误代码，不保存异常原文。"""
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code):
+        if (
+            len(error_code) > MACHINE_CODE_MAX_LENGTH
+            or re.fullmatch(MACHINE_CODE_PATTERN, error_code) is None
+        ):
             raise ValueError("error_code 必须是小写字母开头的机器可读代码")
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))

@@ -347,7 +347,8 @@ def test_retry_releases_lease_and_respects_available_at(store) -> None:
     assert next_claim[0].attempts == 2
 
 
-def test_retry_rejects_invalid_error_code(store) -> None:
+@pytest.mark.parametrize("error_code", ["Transport Error", "", "a" * 65])
+def test_retry_rejects_invalid_error_code(store, error_code: str) -> None:
     event = store.append(make_draft())
     claim = store.claim_outbox("worker-a", now=future_now())[0]
 
@@ -356,8 +357,22 @@ def test_retry_rejects_invalid_error_code(store) -> None:
             event.event_id,
             claim.lease_token,
             available_at=future_now(),
-            error_code="Transport Error",
+            error_code=error_code,
         )
+
+
+def test_retry_accepts_maximum_length_error_code(store) -> None:
+    event = store.append(make_draft())
+    claim = store.claim_outbox("worker-a", now=future_now())[0]
+    error_code = "a" * 64
+
+    assert store.retry_outbox(
+        event.event_id,
+        claim.lease_token,
+        available_at=future_now(),
+        error_code=error_code,
+    )
+    assert store.get_outbox_status(event.event_id).last_error_code == error_code
 
 
 def test_publisher_marks_successful_delivery(store) -> None:

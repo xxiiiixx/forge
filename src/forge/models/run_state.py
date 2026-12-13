@@ -11,6 +11,7 @@ from pydantic import Field, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.models.model_response import TokenUsage
 from forge.validation import (
+    MACHINE_CODE_MAX_LENGTH,
     MACHINE_CODE_PATTERN,
     normalize_utc_timestamp,
     validate_non_blank,
@@ -191,7 +192,7 @@ class RunFailure(ImmutableModel):
 
     code: str = Field(
         min_length=1,
-        max_length=64,
+        max_length=MACHINE_CODE_MAX_LENGTH,
         pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读失败代码",
     )

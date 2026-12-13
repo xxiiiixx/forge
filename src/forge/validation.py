@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+MACHINE_CODE_MAX_LENGTH = 64
 MACHINE_CODE_PATTERN = r"^[a-z][a-z0-9_]*$"
 
 

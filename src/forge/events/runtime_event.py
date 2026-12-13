@@ -10,6 +10,7 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.models.run_state import RunStatus
 from forge.validation import (
+    MACHINE_CODE_MAX_LENGTH,
     MACHINE_CODE_PATTERN,
     normalize_utc_timestamp,
     validate_non_blank,
@@ -141,7 +142,7 @@ class RunFailedData(_EventData):
 
     error_code: str = Field(
         min_length=1,
-        max_length=64,
+        max_length=MACHINE_CODE_MAX_LENGTH,
         pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读失败代码",
     )
@@ -192,7 +193,7 @@ class ToolCallFailedData(_EventData):
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
     error_code: str = Field(
         min_length=1,
-        max_length=64,
+        max_length=MACHINE_CODE_MAX_LENGTH,
         pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读错误代码",
     )
