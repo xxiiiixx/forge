@@ -14,7 +14,6 @@ from forge.models import (
     Message,
     MessageRole,
     RunBudget,
-    RunFailure,
     RunState,
     RunStatus,
 )
