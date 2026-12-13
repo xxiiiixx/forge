@@ -2,8 +2,8 @@
 
 from collections.abc import Iterable
 from datetime import UTC, datetime
-import sqlite3
 from uuid import UUID
+import sqlite3
 
 from pydantic import Field
 
