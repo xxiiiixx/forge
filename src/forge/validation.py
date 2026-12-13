@@ -3,6 +3,9 @@
 from datetime import UTC, datetime
 
 
+MACHINE_CODE_PATTERN = r"^[a-z][a-z0-9_]*$"
+
+
 def normalize_utc_timestamp(value: datetime, field_name: str) -> datetime:
     """拒绝无时区时间，并将有效时间统一转换为 UTC。"""
     if value.tzinfo is None or value.utcoffset() is None:

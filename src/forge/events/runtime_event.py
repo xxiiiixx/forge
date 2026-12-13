@@ -10,6 +10,7 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.models.run_state import RunStatus
 from forge.validation import (
+    MACHINE_CODE_PATTERN,
     normalize_utc_timestamp,
     validate_non_blank,
     validate_optional_non_blank,
@@ -138,7 +139,7 @@ class RunFailedData(_EventData):
     error_code: str = Field(
         min_length=1,
         max_length=64,
-        pattern=r"^[a-z][a-z0-9_]*$",
+        pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读失败代码",
     )
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的失败描述")
@@ -195,7 +196,7 @@ class ToolCallFailedData(_EventData):
     error_code: str = Field(
         min_length=1,
         max_length=64,
-        pattern=r"^[a-z][a-z0-9_]*$",
+        pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读错误代码",
     )
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的错误描述")
@@ -252,6 +253,17 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.CONTEXT_COMPACTED: ContextCompactedData,
 }
 
+_STATE_EVENT_TYPES = frozenset(
+    {
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.RUN_STATUS_CHANGED,
+        RuntimeEventType.RUN_COMPLETED,
+        RuntimeEventType.RUN_FAILED,
+        RuntimeEventType.RUN_CANCELLED,
+        RuntimeEventType.RUN_INTERRUPTED,
+    }
+)
+
 
 class RuntimeEvent(ImmutableModel):
     """不可变的单次运行事件信封。"""
@@ -294,15 +306,7 @@ class RuntimeEvent(ImmutableModel):
                 f"实际收到 {type(self.data).__name__}"
             )
 
-        state_events = {
-            RuntimeEventType.RUN_STARTED,
-            RuntimeEventType.RUN_STATUS_CHANGED,
-            RuntimeEventType.RUN_COMPLETED,
-            RuntimeEventType.RUN_FAILED,
-            RuntimeEventType.RUN_CANCELLED,
-            RuntimeEventType.RUN_INTERRUPTED,
-        }
-        if self.type in state_events:
+        if self.type in _STATE_EVENT_TYPES:
             if self.state_revision is None:
                 raise ValueError(f"type={self.type.value} 必须提供 state_revision")
             if self.state_revision == 0:

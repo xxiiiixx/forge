@@ -5,7 +5,7 @@ from uuid import UUID
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.validation import validate_non_blank, validate_trimmed_name
+from forge.validation import MACHINE_CODE_PATTERN, validate_non_blank, validate_trimmed_name
 
 
 class ToolError(ImmutableModel):
@@ -15,7 +15,7 @@ class ToolError(ImmutableModel):
     code: str = Field(
         min_length=1,
         max_length=64,
-        pattern=r"^[a-z][a-z0-9_]*$",
+        pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读错误代码",
     )
     message: str = Field(

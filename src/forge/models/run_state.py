@@ -10,7 +10,12 @@ from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.models.model_response import TokenUsage
-from forge.validation import normalize_utc_timestamp, validate_non_blank, validate_trimmed_name
+from forge.validation import (
+    MACHINE_CODE_PATTERN,
+    normalize_utc_timestamp,
+    validate_non_blank,
+    validate_trimmed_name,
+)
 
 
 class RunStatus(StrEnum):
@@ -187,7 +192,7 @@ class RunFailure(ImmutableModel):
     code: str = Field(
         min_length=1,
         max_length=64,
-        pattern=r"^[a-z][a-z0-9_]*$",
+        pattern=MACHINE_CODE_PATTERN,
         description="稳定的机器可读失败代码",
     )
     message: str = Field(
