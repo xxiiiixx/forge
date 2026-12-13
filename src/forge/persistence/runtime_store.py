@@ -1,8 +1,8 @@
 """共享 SQLite 数据库中的运行状态、会话消息与事件事务。"""
 
+import sqlite3
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from sqlite3 import Connection, Row
 from uuid import UUID
 
 from pydantic import Field
@@ -13,10 +13,8 @@ from forge.models import Message, RunState, RunStatus
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 
 
-# 独立迁移版本，避免与 EventStore 自身的 schema 版本互相覆盖。
-_RUNTIME_STORE_SCHEMA_VERSION = 1
-# 消息分页上限，避免一次查询加载过多会话历史。
-_MAX_MESSAGE_PAGE_SIZE = 1000
+_RUNTIME_STORE_SCHEMA_VERSION = 1  # 独立迁移版本，避免与 EventStore 自身的 schema 版本互相覆盖。
+_MAX_MESSAGE_PAGE_SIZE = 1000  # 消息分页上限，避免一次查询加载过多会话历史。
 
 
 class RuntimeStoreError(RuntimeError):
@@ -385,7 +383,7 @@ class SQLiteRuntimeStore:
             return committed_state, stored_messages, stored_events
 
     @staticmethod
-    def _insert_run(connection: Connection, state: RunState) -> None:
+    def _insert_run(connection: sqlite3.Connection, state: RunState) -> None:
         """在调用方事务中插入初始运行状态。"""
         connection.execute(
             """
@@ -402,7 +400,7 @@ class SQLiteRuntimeStore:
         )
 
     @staticmethod
-    def _get_run_row(connection: Connection, run_id: UUID) -> Row | None:
+    def _get_run_row(connection: sqlite3.Connection, run_id: UUID) -> sqlite3.Row | None:
         return connection.execute(
             """
             SELECT session_id, revision, status, payload_json
@@ -414,7 +412,7 @@ class SQLiteRuntimeStore:
 
     @staticmethod
     def _check_run_revision(
-        row: Row,
+        row: sqlite3.Row,
         state: RunState,
         expected_revision: int,
     ) -> None:
@@ -439,7 +437,7 @@ class SQLiteRuntimeStore:
             raise ValueError("新 RunState.revision 必须等于 expected_revision + 1")
 
     @staticmethod
-    def _check_message_cursor(connection: Connection, state: RunState) -> None:
+    def _check_message_cursor(connection: sqlite3.Connection, state: RunState) -> None:
         """拒绝把运行游标推进到尚未持久化的会话消息位置。"""
         row = connection.execute(
             """
@@ -454,7 +452,7 @@ class SQLiteRuntimeStore:
 
     def _append_messages_in_transaction(
         self,
-        connection: Connection,
+        connection: sqlite3.Connection,
         session_id: UUID,
         run_id: UUID,
         messages: tuple[Message, ...],
@@ -546,7 +544,7 @@ class SQLiteRuntimeStore:
         return tuple(stored)
 
     @staticmethod
-    def _stored_message(row: Row) -> StoredMessage:
+    def _stored_message(row: sqlite3.Row) -> StoredMessage:
         return StoredMessage(
             session_id=UUID(row["session_id"]),
             run_id=UUID(row["run_id"]),
