@@ -37,6 +37,42 @@ def _write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Conne
         connection.commit()
 
 
+def _validate_page_size(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _MAX_PAGE_SIZE:
+        raise ValueError(f"{field_name} 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
+    return value
+
+
+def _validate_non_negative_int(value: int, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} 必须是非负整数")
+    return value
+
+
+def _validate_positive_finite(value: float, field_name: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field_name} 必须是有限的正数")
+    return value
+
+
+def _has_active_outbox_lease(
+    connection: sqlite3.Connection,
+    event_id: UUID,
+    lease_token: UUID,
+) -> bool:
+    row = connection.execute(
+        "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
+        (str(event_id),),
+    ).fetchone()
+    if row is None:
+        raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
+    if row["published_at"] is not None:
+        return False
+    if row["lease_token"] != str(lease_token):
+        raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
+    return True
+
+
 class EventStoreError(RuntimeError):
     """EventStore 操作失败。"""
 
@@ -173,12 +209,7 @@ class SQLiteEventStore:
         *,
         timeout_seconds: float = 10.0,
     ) -> None:
-        if (
-            isinstance(timeout_seconds, bool)
-            or not math.isfinite(timeout_seconds)
-            or timeout_seconds <= 0
-        ):
-            raise ValueError("timeout_seconds 必须是有限的正数")
+        timeout_seconds = _validate_positive_finite(timeout_seconds, "timeout_seconds")
 
         self._database = str(database)
         self._timeout_seconds = timeout_seconds
@@ -440,16 +471,8 @@ class SQLiteEventStore:
         limit: int = 100,
     ) -> tuple[RuntimeEvent, ...]:
         """按 run-scoped sequence 升序读取事件，适用于 SSE 重放。"""
-        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int):
-            raise ValueError("after_sequence 必须是非负整数")
-        if after_sequence < 0:
-            raise ValueError("after_sequence 必须是非负整数")
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"limit 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
+        after_sequence = _validate_non_negative_int(after_sequence, "after_sequence")
+        limit = _validate_page_size(limit, "limit")
 
         with self._connection() as connection:
             rows = connection.execute(
@@ -486,18 +509,8 @@ class SQLiteEventStore:
     ) -> tuple[ClaimedOutboxEvent, ...]:
         """原子领取待发布记录；过期租约可被其他 worker 接管。"""
         worker_id = _validate_worker_id(worker_id)
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not 1 <= limit <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"limit 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
-        if (
-            isinstance(lease_seconds, bool)
-            or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0
-        ):
-            raise ValueError("lease_seconds 必须是有限的正数")
+        limit = _validate_page_size(limit, "limit")
+        lease_seconds = _validate_positive_finite(lease_seconds, "lease_seconds")
 
         timestamp = _utc_datetime(now, "now")
         expires_at = timestamp + timedelta(seconds=lease_seconds)
@@ -559,16 +572,8 @@ class SQLiteEventStore:
         """确认投递成功；过期 worker 不能覆盖新租约的结果。"""
         published_at = _encode_datetime(_utc_datetime(now, "now"))
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                (str(event_id),),
-            ).fetchone()
-            if row is None:
-                raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-            if row["published_at"] is not None:
+            if not _has_active_outbox_lease(connection, event_id, lease_token):
                 return False
-            if row["lease_token"] != str(lease_token):
-                raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
             connection.execute(
                 """
@@ -595,16 +600,8 @@ class SQLiteEventStore:
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
-                (str(event_id),),
-            ).fetchone()
-            if row is None:
-                raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
-            if row["published_at"] is not None:
+            if not _has_active_outbox_lease(connection, event_id, lease_token):
                 return False
-            if row["lease_token"] != str(lease_token):
-                raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
             connection.execute(
                 """
@@ -687,24 +684,12 @@ class OutboxPublisher:
         base_retry_delay_seconds: float = 1.0,
         max_retry_delay_seconds: float = 60.0,
     ) -> None:
-        if (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, int)
-            or not 1 <= batch_size <= _MAX_PAGE_SIZE
-        ):
-            raise ValueError(f"batch_size 必须在 1 到 {_MAX_PAGE_SIZE} 之间")
-        if (
-            isinstance(lease_seconds, bool)
-            or not math.isfinite(lease_seconds)
-            or lease_seconds <= 0
-        ):
-            raise ValueError("lease_seconds 必须是有限的正数")
-        if (
-            isinstance(base_retry_delay_seconds, bool)
-            or not math.isfinite(base_retry_delay_seconds)
-            or base_retry_delay_seconds <= 0
-        ):
-            raise ValueError("base_retry_delay_seconds 必须是有限的正数")
+        batch_size = _validate_page_size(batch_size, "batch_size")
+        lease_seconds = _validate_positive_finite(lease_seconds, "lease_seconds")
+        base_retry_delay_seconds = _validate_positive_finite(
+            base_retry_delay_seconds,
+            "base_retry_delay_seconds",
+        )
         if (
             isinstance(max_retry_delay_seconds, bool)
             or not math.isfinite(max_retry_delay_seconds)
