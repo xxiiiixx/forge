@@ -417,7 +417,7 @@ def test_state_rejects_time_travel() -> None:
     with pytest.raises(ValueError, match="不能早于"):
         state.transition(RunStatus.COMPLETED, at=CREATED)
     with pytest.raises(ValueError, match="at 必须包含时区信息"):
-        state.transition(RunStatus.RUNNING, at=datetime(2026, 12, 12, 18, 0))
+        make_state().transition(RunStatus.RUNNING, at=datetime(2026, 12, 12, 18, 0))
 
 
 @pytest.mark.parametrize(
