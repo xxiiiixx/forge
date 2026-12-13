@@ -258,8 +258,8 @@ class SQLiteEventStore:
             timeout=self._timeout_seconds,
             isolation_level=None,
         )
-        self._configure_connection(connection)
         try:
+            self._configure_connection(connection)
             yield connection
         finally:
             connection.close()

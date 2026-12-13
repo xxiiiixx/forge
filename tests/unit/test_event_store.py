@@ -504,6 +504,23 @@ def test_draft_rejects_mismatched_event_payload() -> None:
         )
 
 
+def test_connection_closes_when_configuration_fails(store, monkeypatch) -> None:
+    connection = sqlite3.connect(":memory:")
+
+    def fail_configuration(_connection) -> None:
+        raise RuntimeError("configuration failed")
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connection)
+    monkeypatch.setattr(store, "_configure_connection", fail_configuration)
+
+    with pytest.raises(RuntimeError, match="configuration failed"):
+        with store._connection():
+            pass
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+
 def test_store_rejects_operations_after_close(store) -> None:
     store.close()
 
