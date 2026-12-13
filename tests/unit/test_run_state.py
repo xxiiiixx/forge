@@ -415,6 +415,56 @@ def test_state_rejects_time_travel() -> None:
         state.transition(RunStatus.COMPLETED, at=CREATED)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {
+                "status": RunStatus.CANCELLED,
+                "cancel_requested_at": CREATED - timedelta(seconds=1),
+                "finished_at": STARTED,
+                "updated_at": STARTED,
+            },
+            "不能早于 created_at",
+        ),
+        (
+            {
+                "status": RunStatus.CANCELLING,
+                "started_at": STARTED,
+                "cancel_requested_at": CREATED,
+                "updated_at": LATER,
+            },
+            "不能早于 started_at",
+        ),
+        (
+            {
+                "status": RunStatus.CANCELLING,
+                "started_at": STARTED,
+                "cancel_requested_at": LATER,
+                "updated_at": STARTED,
+            },
+            "不能晚于 updated_at",
+        ),
+        (
+            {
+                "status": RunStatus.CANCELLED,
+                "started_at": STARTED,
+                "cancel_requested_at": LATER + timedelta(seconds=1),
+                "finished_at": LATER,
+                "updated_at": LATER + timedelta(seconds=1),
+            },
+            "不能晚于 finished_at",
+        ),
+    ],
+)
+def test_cancel_requested_at_must_fit_run_lifecycle(
+    overrides: dict[str, object],
+    message: str,
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        make_state(**overrides)
+
+
 def test_state_rejects_inconsistent_waiting_snapshot() -> None:
     with pytest.raises(ValidationError, match="pending_input_id"):
         make_state(status=RunStatus.WAITING_FOR_INPUT, started_at=STARTED)
