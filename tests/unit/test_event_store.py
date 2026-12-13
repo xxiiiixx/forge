@@ -14,6 +14,7 @@ from forge.persistence import (
     EventConflictError,
     OutboxLeaseLostError,
     OutboxPublisher,
+    OutboxRecordNotFoundError,
     RuntimeEventDraft,
     SQLiteEventStore,
 )
@@ -137,6 +138,28 @@ def test_append_many_is_atomic_and_allocates_contiguous_sequences(store) -> None
     assert store.pending_outbox_count() == 4
 
 
+def test_transaction_rolls_back_when_commit_fails() -> None:
+    store = SQLiteEventStore(":memory:")
+    with store._connection() as connection:
+        connection.execute("CREATE TABLE transaction_parent (id INTEGER PRIMARY KEY)")
+        connection.execute(
+            "CREATE TABLE transaction_child ("
+            "parent_id INTEGER REFERENCES transaction_parent(id) "
+            "DEFERRABLE INITIALLY DEFERRED)"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        with store.transaction() as connection:
+            connection.execute("INSERT INTO transaction_child VALUES (1)")
+
+    with store.transaction() as connection:
+        connection.execute("INSERT INTO transaction_parent VALUES (1)")
+
+    with store._connection() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM transaction_child").fetchone()[0] == 0
+    store.close()
+
+
 def test_shared_transaction_rolls_back_event_and_outbox_together(store) -> None:
     draft = make_draft()
 
@@ -189,14 +212,78 @@ def test_append_many_deduplicates_repeated_id_inside_same_batch(store) -> None:
     assert store.pending_outbox_count() == 1
 
 
+def test_append_many_reuses_event_lookup_for_duplicate_ids(store) -> None:
+    draft = make_draft(event_id=uuid4())
+    statements = []
+
+    with store.transaction() as connection:
+        connection.set_trace_callback(statements.append)
+        first, duplicate = store.append_many_in_transaction(connection, [draft, draft])
+        connection.set_trace_callback(None)
+
+    lookups = [
+        statement
+        for statement in statements
+        if statement.startswith(
+            "SELECT event_id, payload_json FROM runtime_events WHERE event_id IN"
+        )
+    ]
+    assert first == duplicate
+    assert len(lookups) == 1
+
+
+def test_append_many_chunks_event_id_lookups_to_fit_sqlite_limit(store) -> None:
+    drafts = [make_draft(event_id=uuid4()) for _ in range(901)]
+    statements = []
+
+    with store.transaction() as connection:
+        connection.set_trace_callback(statements.append)
+        events = store.append_many_in_transaction(connection, drafts)
+        connection.set_trace_callback(None)
+
+    lookups = [
+        statement
+        for statement in statements
+        if statement.startswith(
+            "SELECT event_id, payload_json FROM runtime_events WHERE event_id IN"
+        )
+    ]
+    assert len(events) == 901
+    assert [event.sequence for event in events[:2]] == [1, 2]
+    assert events[-1].sequence == 901
+    assert len(lookups) == 2
+
+
+def test_append_many_rejects_conflicting_duplicate_ids_inside_batch(store) -> None:
+    event_id = uuid4()
+
+    with pytest.raises(EventConflictError, match="内容不一致"):
+        store.append_many(
+            [
+                make_draft(event_id=event_id, content="first"),
+                make_draft(event_id=event_id, content="different"),
+            ]
+        )
+
+    assert store.latest_sequence(RUN_ID) == 0
+    assert store.pending_outbox_count() == 0
+
+
 def test_sequence_is_scoped_to_run_and_session_is_consistent(store) -> None:
-    another_run = uuid4()
+    run_a, run_b = uuid4(), uuid4()
+    session_a, session_b = uuid4(), uuid4()
+    store.append(make_draft(run_id=run_a, session_id=session_a, content="existing"))
 
-    first = store.append(make_draft())
-    other = store.append(make_draft(run_id=another_run, session_id=uuid4()))
-    second = store.append(make_draft(content="next"))
+    events = store.append_many(
+        [
+            make_draft(run_id=run_a, session_id=session_a, content="a-2"),
+            make_draft(run_id=run_b, session_id=session_b, content="b-1"),
+            make_draft(run_id=run_a, session_id=session_a, content="a-3"),
+        ]
+    )
 
-    assert (first.sequence, other.sequence, second.sequence) == (1, 1, 2)
+    assert [event.sequence for event in events] == [2, 1, 3]
+    assert [event.session_id for event in events] == [session_a, session_b, session_a]
 
 
 def test_list_events_supports_cursor_pagination(store) -> None:
@@ -309,6 +396,60 @@ def test_stale_worker_cannot_ack_after_lease_was_reclaimed(store) -> None:
     assert store.pending_outbox_count() == 0
 
 
+@pytest.mark.parametrize("operation", ["mark", "retry"])
+def test_outbox_lease_success_uses_one_update(operation: str) -> None:
+    store = SQLiteEventStore(":memory:")
+    try:
+        event = store.append(make_draft())
+        now = future_now()
+        claim = store.claim_outbox("worker-a", now=now)[0]
+        statements = []
+
+        with store._connection() as connection:
+            connection.set_trace_callback(statements.append)
+            if operation == "mark":
+                result = store.mark_published(event.event_id, claim.lease_token, now=now)
+            else:
+                result = store.retry_outbox(
+                    event.event_id,
+                    claim.lease_token,
+                    available_at=now + timedelta(seconds=10),
+                )
+            connection.set_trace_callback(None)
+
+        updates = [
+            statement for statement in statements if statement.lstrip().startswith("UPDATE outbox")
+        ]
+        lease_reads = [
+            statement
+            for statement in statements
+            if statement.startswith("SELECT published_at, lease_token FROM outbox")
+        ]
+        assert result is True
+        assert len(updates) == 1
+        assert lease_reads == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("operation", ["mark", "retry"])
+def test_outbox_lease_update_preserves_missing_record_error(operation: str) -> None:
+    store = SQLiteEventStore(":memory:")
+    try:
+        event_id, lease_token = uuid4(), uuid4()
+        with pytest.raises(OutboxRecordNotFoundError):
+            if operation == "mark":
+                store.mark_published(event_id, lease_token)
+            else:
+                store.retry_outbox(
+                    event_id,
+                    lease_token,
+                    available_at=future_now(),
+                )
+    finally:
+        store.close()
+
+
 def test_mark_published_is_idempotent_after_success(store) -> None:
     event = store.append(make_draft())
     claim = store.claim_outbox("worker-a", now=future_now())[0]
@@ -340,7 +481,8 @@ def test_retry_releases_lease_and_respects_available_at(store) -> None:
     assert next_claim[0].attempts == 2
 
 
-def test_retry_rejects_invalid_error_code(store) -> None:
+@pytest.mark.parametrize("error_code", ["Transport Error", "", "a" * 65])
+def test_retry_rejects_invalid_error_code(store, error_code: str) -> None:
     event = store.append(make_draft())
     claim = store.claim_outbox("worker-a", now=future_now())[0]
 
@@ -349,8 +491,22 @@ def test_retry_rejects_invalid_error_code(store) -> None:
             event.event_id,
             claim.lease_token,
             available_at=future_now(),
-            error_code="Transport Error",
+            error_code=error_code,
         )
+
+
+def test_retry_accepts_maximum_length_error_code(store) -> None:
+    event = store.append(make_draft())
+    claim = store.claim_outbox("worker-a", now=future_now())[0]
+    error_code = "a" * 64
+
+    assert store.retry_outbox(
+        event.event_id,
+        claim.lease_token,
+        available_at=future_now(),
+        error_code=error_code,
+    )
+    assert store.get_outbox_status(event.event_id).last_error_code == error_code
 
 
 def test_publisher_marks_successful_delivery(store) -> None:
@@ -458,6 +614,23 @@ def test_draft_rejects_mismatched_event_payload() -> None:
             ),
             state_revision=1,
         )
+
+
+def test_connection_closes_when_configuration_fails(store, monkeypatch) -> None:
+    connection = sqlite3.connect(":memory:")
+
+    def fail_configuration(_connection) -> None:
+        raise RuntimeError("configuration failed")
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connection)
+    monkeypatch.setattr(store, "_configure_connection", fail_configuration)
+
+    with pytest.raises(RuntimeError, match="configuration failed"):
+        with store._connection():
+            pass
+
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
 
 
 def test_store_rejects_operations_after_close(store) -> None:

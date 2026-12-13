@@ -368,6 +368,9 @@ def test_interrupted_run_resumes_to_queue_only_after_validation() -> None:
     assert resumed.checkpoint_seq == 1
     assert resumed.started_at == STARTED
     assert resumed.last_interrupted_at == LATER + timedelta(seconds=1)
+    assert resumed.pending_approvals == ()
+    assert resumed.pending_input_id is None
+    assert resumed.failure is None
 
 
 def test_interrupted_run_cannot_be_requeued_with_generic_transition() -> None:
@@ -403,9 +406,12 @@ def test_terminal_run_cannot_transition_again() -> None:
 def test_state_timestamps_are_normalized_to_utc() -> None:
     local_created = datetime.fromisoformat("2026-12-11T18:00:00+08:00")
     state = make_state(created_at=local_created)
+    transitioned = state.transition(RunStatus.RUNNING, at=local_created + timedelta(hours=1))
 
     assert state.created_at == CREATED
     assert state.created_at.tzinfo == UTC
+    assert transitioned.started_at == transitioned.updated_at
+    assert transitioned.updated_at == local_created.astimezone(UTC) + timedelta(hours=1)
 
 
 def test_state_rejects_time_travel() -> None:
@@ -413,6 +419,8 @@ def test_state_rejects_time_travel() -> None:
 
     with pytest.raises(ValueError, match="不能早于"):
         state.transition(RunStatus.COMPLETED, at=CREATED)
+    with pytest.raises(ValueError, match="at 必须包含时区信息"):
+        make_state().transition(RunStatus.RUNNING, at=datetime(2026, 12, 12, 18, 0))
 
 
 @pytest.mark.parametrize(

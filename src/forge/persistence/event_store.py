@@ -17,11 +17,16 @@ from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.events import RuntimeEvent, RuntimeEventData, RuntimeEventType
-from forge.validation import normalize_utc_timestamp
+from forge.validation import (
+    MACHINE_CODE_MAX_LENGTH,
+    MACHINE_CODE_PATTERN,
+    normalize_utc_timestamp,
+)
 
 _SCHEMA_VERSION = 1
 _MAX_PAGE_SIZE = 1000
 _MAX_WORKER_ID_LENGTH = 128
+_EVENT_ID_LOOKUP_BATCH_SIZE = 900
 
 
 @contextmanager
@@ -30,11 +35,10 @@ def _write_transaction(connection: sqlite3.Connection) -> Iterator[sqlite3.Conne
     connection.execute("BEGIN IMMEDIATE")
     try:
         yield connection
+        connection.commit()
     except Exception:
         connection.rollback()
         raise
-    else:
-        connection.commit()
 
 
 def _validate_page_size(value: int, field_name: str) -> int:
@@ -55,11 +59,16 @@ def _validate_positive_finite(value: float, field_name: str) -> float:
     return value
 
 
-def _has_active_outbox_lease(
+def _update_outbox_lease(
     connection: sqlite3.Connection,
     event_id: UUID,
     lease_token: UUID,
+    statement: str,
+    parameters: tuple[object, ...],
 ) -> bool:
+    if connection.execute(statement, parameters).rowcount:
+        return True
+
     row = connection.execute(
         "SELECT published_at, lease_token FROM outbox WHERE event_id = ?",
         (str(event_id),),
@@ -68,9 +77,7 @@ def _has_active_outbox_lease(
         raise OutboxRecordNotFoundError(f"event_id={event_id} 不存在于 Outbox")
     if row["published_at"] is not None:
         return False
-    if row["lease_token"] != str(lease_token):
-        raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
-    return True
+    raise OutboxLeaseLostError(f"event_id={event_id} 的租约已失效")
 
 
 class EventStoreError(RuntimeError):
@@ -255,8 +262,8 @@ class SQLiteEventStore:
             timeout=self._timeout_seconds,
             isolation_level=None,
         )
-        self._configure_connection(connection)
         try:
+            self._configure_connection(connection)
             yield connection
         finally:
             connection.close()
@@ -368,17 +375,30 @@ class SQLiteEventStore:
         if not items:
             return ()
 
+        event_ids = tuple(dict.fromkeys(draft.event_id for draft in items))
+        events_by_id: dict[UUID, RuntimeEvent] = {}
+        for offset in range(0, len(event_ids), _EVENT_ID_LOOKUP_BATCH_SIZE):
+            batch = event_ids[offset : offset + _EVENT_ID_LOOKUP_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = connection.execute(
+                "SELECT event_id, payload_json FROM runtime_events "
+                f"WHERE event_id IN ({placeholders})",
+                tuple(str(event_id) for event_id in batch),
+            ).fetchall()
+            events_by_id.update(
+                {
+                    UUID(row["event_id"]): RuntimeEvent.model_validate_json(row["payload_json"])
+                    for row in rows
+                }
+            )
+
         next_sequences: dict[UUID, int] = {}
         session_ids: dict[UUID, UUID] = {}
         appended: list[RuntimeEvent] = []
 
         for draft in items:
-            existing = connection.execute(
-                "SELECT payload_json FROM runtime_events WHERE event_id = ?",
-                (str(draft.event_id),),
-            ).fetchone()
-            if existing is not None:
-                stored = RuntimeEvent.model_validate_json(existing["payload_json"])
+            stored = events_by_id.get(draft.event_id)
+            if stored is not None:
                 candidate = draft.to_event(sequence=stored.sequence)
                 if stored != candidate:
                     raise EventConflictError(
@@ -390,17 +410,7 @@ class SQLiteEventStore:
             if draft.run_id not in next_sequences:
                 row = connection.execute(
                     """
-                    SELECT COALESCE(MAX(sequence), 0) AS sequence
-                    FROM runtime_events
-                    WHERE run_id = ?
-                    """,
-                    (str(draft.run_id),),
-                ).fetchone()
-                next_sequences[draft.run_id] = int(row["sequence"]) + 1
-
-                session_row = connection.execute(
-                    """
-                    SELECT session_id
+                    SELECT sequence, session_id
                     FROM runtime_events
                     WHERE run_id = ?
                     ORDER BY sequence DESC
@@ -408,8 +418,9 @@ class SQLiteEventStore:
                     """,
                     (str(draft.run_id),),
                 ).fetchone()
-                if session_row is not None:
-                    session_ids[draft.run_id] = UUID(session_row["session_id"])
+                next_sequences[draft.run_id] = int(row["sequence"]) + 1 if row else 1
+                if row is not None:
+                    session_ids[draft.run_id] = UUID(row["session_id"])
 
             known_session = session_ids.get(draft.run_id)
             if known_session is not None and known_session != draft.session_id:
@@ -449,6 +460,7 @@ class SQLiteEventStore:
 
             next_sequences[draft.run_id] = sequence + 1
             session_ids[draft.run_id] = draft.session_id
+            events_by_id[event.event_id] = event
             appended.append(event)
 
         return tuple(appended)
@@ -572,10 +584,10 @@ class SQLiteEventStore:
         """确认投递成功；过期 worker 不能覆盖新租约的结果。"""
         published_at = _encode_datetime(_utc_datetime(now, "now"))
         with self.transaction() as connection:
-            if not _has_active_outbox_lease(connection, event_id, lease_token):
-                return False
-
-            connection.execute(
+            return _update_outbox_lease(
+                connection,
+                event_id,
+                lease_token,
                 """
                 UPDATE outbox
                 SET published_at = ?, locked_by = NULL, lease_token = NULL,
@@ -584,7 +596,6 @@ class SQLiteEventStore:
                 """,
                 (published_at, str(event_id), str(lease_token)),
             )
-            return True
 
     def retry_outbox(
         self,
@@ -595,15 +606,18 @@ class SQLiteEventStore:
         error_code: str = "publish_failed",
     ) -> bool:
         """释放租约并安排重试；只保存稳定错误代码，不保存异常原文。"""
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code):
+        if (
+            len(error_code) > MACHINE_CODE_MAX_LENGTH
+            or re.fullmatch(MACHINE_CODE_PATTERN, error_code) is None
+        ):
             raise ValueError("error_code 必须是小写字母开头的机器可读代码")
 
         available_text = _encode_datetime(_utc_datetime(available_at, "available_at"))
         with self.transaction() as connection:
-            if not _has_active_outbox_lease(connection, event_id, lease_token):
-                return False
-
-            connection.execute(
+            return _update_outbox_lease(
+                connection,
+                event_id,
+                lease_token,
                 """
                 UPDATE outbox
                 SET available_at = ?, locked_by = NULL, lease_token = NULL,
@@ -612,7 +626,6 @@ class SQLiteEventStore:
                 """,
                 (available_text, error_code, str(event_id), str(lease_token)),
             )
-            return True
 
     def get_outbox_status(self, event_id: UUID) -> OutboxStatus | None:
         with self._connection() as connection:
