@@ -185,7 +185,7 @@ ToolCall 只描述模型提出的调用请求，不描述工具是否已经执�
 
 #### 3.3.5 工具定义与注册表
 
-`ToolDefinition` 是向模型公开的不可变工具描述，包含唯一名称、非空用途说明和参数 JSON Schema。参数 Schema 的根类型必须为 `object`；如果提供 `properties`、`required` 或 `additionalProperties`，注册时会检查其基础结构。注册后，Schema 中的嵌套对象和数组也不可修改。
+`ToolDefinition` 是向模型公开的不可变工具描述，包含唯一名称、非空用途说明和参数 JSON Schema；另有默认 `False` 的运行时元数据 `read_only`，只有明确无副作用的工具才能设为 `True`，该字段不会导出给模型供应商。参数 Schema 的根类型必须为 `object`；如果提供 `properties`、`required` 或 `additionalProperties`，注册时会检查其基础结构。注册后，Schema 中的嵌套对象和数组也不可修改。
 
 `ToolRegistry` 负责按注册顺序管理 `ToolDefinition`：
 

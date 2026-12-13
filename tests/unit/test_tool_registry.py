@@ -40,6 +40,24 @@ def test_tool_definition_accepts_valid_object_schema() -> None:
     assert tool.parameters["required"] == ("path",)
 
 
+def test_tool_definition_defaults_to_serial_execution() -> None:
+    assert make_tool().read_only is False
+
+
+def test_tool_definition_can_explicitly_mark_read_only_tools() -> None:
+    assert make_tool(read_only=True).read_only is True
+
+
+def test_tool_definition_requires_boolean_read_only_flag() -> None:
+    with pytest.raises(ValidationError):
+        ToolDefinition(
+            name="example.tool",
+            description="示例工具",
+            parameters={"type": "object"},
+            read_only=1,
+        )
+
+
 @pytest.mark.parametrize("name", ["", " ", " filesystem.read_file"])
 def test_tool_definition_rejects_invalid_name(name: str) -> None:
     with pytest.raises(ValidationError):
