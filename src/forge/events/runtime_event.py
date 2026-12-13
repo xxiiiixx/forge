@@ -53,6 +53,16 @@ class _EventData(ImmutableModel):
         """统一校验必填文本字段，同时保留字段级错误信息。"""
         return validate_non_blank(value, info.field_name)
 
+    @field_validator("reason", check_fields=False)
+    @classmethod
+    def validate_reason(cls, value: str | None, info: ValidationInfo) -> str | None:
+        """根据原因字段是否必填，统一校验非空白内容。"""
+        if value is None:
+            return None
+        if cls.model_fields[info.field_name].is_required():
+            return validate_non_blank(value, info.field_name)
+        return validate_optional_non_blank(value, info.field_name)
+
 
 class RunStartedData(_EventData):
     """运行任务开始事件的数据。"""
@@ -76,7 +86,6 @@ class RunStatusChangedData(_EventData):
     def validate_status_change(self) -> "RunStatusChangedData":
         if self.from_status == self.to_status:
             raise ValueError("状态变化事件的 from_status 和 to_status 不能相同")
-        validate_optional_non_blank(self.reason, "reason")
         return self
 
 
@@ -91,12 +100,6 @@ class RunInterruptedData(_EventData):
     """运行任务进程异常中断事件的数据。"""
 
     reason: str = Field(min_length=1, max_length=4000, description="脱敏后的中断原因")
-
-    @field_validator("reason")
-    @classmethod
-    def validate_reason(cls, value: str) -> str:
-        return validate_non_blank(value, "reason")
-
 
 class RunBudgetExceededData(_EventData):
     """运行任务触发整数型资源预算上限事件的数据。"""
@@ -150,12 +153,6 @@ class RunCancelledData(_EventData):
 
     requested_by: Literal["user", "system"] = Field(description="取消请求来源")
     reason: str | None = Field(default=None, max_length=512, description="可选的取消原因")
-
-    @field_validator("reason")
-    @classmethod
-    def validate_cancel_reason(cls, value: str | None) -> str | None:
-        return validate_optional_non_blank(value, "reason")
-
 
 class AssistantDeltaData(_EventData):
     """模型流式文本片段事件的数据。"""

@@ -320,6 +320,22 @@ def test_run_status_changed_requires_different_states() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("event_model", "values"),
+    [
+        (
+            RunStatusChangedData,
+            {"from_status": "queued", "to_status": "running", "reason": " "},
+        ),
+        (RunInterruptedData, {"reason": " "}),
+        (RunCancelledData, {"requested_by": "user", "reason": " "}),
+    ],
+)
+def test_event_reason_fields_reject_blank_text(event_model, values) -> None:
+    with pytest.raises(ValidationError, match="reason"):
+        event_model(**values)
+
+
 def test_assistant_delta_is_bounded_and_non_empty() -> None:
     with pytest.raises(ValidationError):
         AssistantDeltaData(response_id=RESPONSE_ID, chunk_index=0, content=" ")
