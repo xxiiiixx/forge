@@ -23,8 +23,8 @@ from forge.workspaces import (
     WorkspaceGitMetadataError,
     WorkspaceGitNotRepositoryError,
     WorkspaceGitOutputTooLargeError,
-    create_workspace_git_handlers,
     WorkspaceRegistry,
+    create_workspace_git_handlers,
 )
 
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
@@ -219,7 +219,7 @@ def test_git_inspector_rejects_linked_worktree_git_file(tmp_path) -> None:
 
 
 def test_git_inspector_rejects_config_includes_and_object_alternates(git_workspace) -> None:
-    root, registry, workspace, git = git_workspace
+    root, registry, workspace, _git = git_workspace
     config = root / ".git" / "config"
     config.write_text(
         config.read_text(encoding="utf-8") + '\n[include]\n\tpath = /outside/secret-config\n',
@@ -244,7 +244,7 @@ def test_git_inspector_rejects_config_includes_and_object_alternates(git_workspa
 
 
 def test_git_inspector_rejects_symlinks_inside_git_metadata(git_workspace, tmp_path) -> None:
-    root, registry, workspace, git = git_workspace
+    root, registry, workspace, _git = git_workspace
     outside = tmp_path / "outside-pack"
     outside.write_text("not a pack", encoding="utf-8")
     pack_directory = root / ".git" / "objects" / "pack"
@@ -259,7 +259,7 @@ def test_git_inspector_rejects_symlinks_inside_git_metadata(git_workspace, tmp_p
 
 
 def test_git_diff_enforces_output_limit(git_workspace) -> None:
-    root, registry, workspace, git = git_workspace
+    root, registry, workspace, _git = git_workspace
     (root / "README.md").write_text("x" * 2_000 + "\n", encoding="utf-8")
     inspector = WorkspaceGitInspector(registry, max_output_bytes=256)
 
@@ -271,7 +271,7 @@ def test_git_diff_enforces_output_limit(git_workspace) -> None:
 async def test_git_tools_are_exposed_as_read_only_replay_safe_dispatcher_tools(
     git_workspace,
 ) -> None:
-    root, registry, workspace, git = git_workspace
+    _root, registry, workspace, _git = git_workspace
     (root / "README.md").write_text("visible change\n", encoding="utf-8")
     dispatcher = make_dispatcher(WorkspaceGitInspector(registry))
     calls = (
@@ -304,7 +304,7 @@ async def test_git_tools_are_exposed_as_read_only_replay_safe_dispatcher_tools(
 
 @pytest.mark.asyncio
 async def test_git_tools_obey_dispatcher_authorization(git_workspace) -> None:
-    root, registry, workspace, git = git_workspace
+    _root, registry, workspace, _git = git_workspace
     dispatcher = make_dispatcher(WorkspaceGitInspector(registry), allow=False)
     call = ToolCall(
         name=WORKSPACE_GIT_STATUS,
@@ -319,7 +319,7 @@ async def test_git_tools_obey_dispatcher_authorization(git_workspace) -> None:
 
 @pytest.mark.asyncio
 async def test_git_tool_handlers_validate_workspace_and_options(git_workspace) -> None:
-    root, registry, workspace, git = git_workspace
+    _root, registry, workspace, _git = git_workspace
     dispatcher = make_dispatcher(WorkspaceGitInspector(registry))
     invalid_id = ToolCall(
         name=WORKSPACE_GIT_STATUS,
