@@ -22,15 +22,9 @@ from forge.validation import validate_trimmed_name
 # 认证器必须从可信凭据解析主体；不得从审批请求体读取 reviewer_id。
 PrincipalResolver = Callable[[Request], str | Awaitable[str]]
 # 访问策略可根据主体、运行记录和工作区归属判断是否允许查看/审批。
-RunAccessAuthorizer = Callable[
-    [str, UUID, SQLiteRuntimeStore],
-    bool | Awaitable[bool],
-]
+RunAccessAuthorizer = Callable[[str, UUID, SQLiteRuntimeStore], bool | Awaitable[bool]]
 # AgentRuntime 由宿主按主体和运行上下文提供，API 不自行构造模型或工具执行环境。
-AgentRuntimeProvider = Callable[
-    [str, UUID],
-    AgentRuntime | Awaitable[AgentRuntime],
-]
+AgentRuntimeProvider = Callable[[str, UUID], AgentRuntime | Awaitable[AgentRuntime]]
 
 
 class ApprovalSummary(ImmutableModel):
@@ -89,10 +83,7 @@ def create_approval_router(
 
     async def authorize_run(request: Request, run_id: UUID) -> tuple[str, SQLiteRuntimeStore]:
         if principal_resolver is None or run_authorizer is None:
-            raise HTTPException(
-                status_code=503,
-                detail="审批 API 尚未配置身份认证和运行访问策略",
-            )
+            raise HTTPException(status_code=503, detail="审批 API 尚未配置身份认证和运行访问策略")
         principal = await _maybe_await(principal_resolver(request))
         if (
             not isinstance(principal, str)
@@ -111,10 +102,7 @@ def create_approval_router(
             raise HTTPException(status_code=404, detail="运行任务不存在")
         return validate_trimmed_name(principal, "principal_id"), store
 
-    @router.get(
-        "/runs/{run_id}/approvals",
-        response_model=ApprovalListResponse,
-    )
+    @router.get("/runs/{run_id}/approvals", response_model=ApprovalListResponse)
     async def list_approvals(run_id: UUID, request: Request) -> ApprovalListResponse:
         """列出当前主体有权访问的运行审批记录。"""
         _, store = await authorize_run(request, run_id)
@@ -141,15 +129,9 @@ def create_approval_router(
             ),
         )
 
-    @router.post(
-        "/runs/{run_id}/approvals/{approval_id}",
-        response_model=ApprovalDecisionResponse,
-    )
+    @router.post("/runs/{run_id}/approvals/{approval_id}", response_model=ApprovalDecisionResponse)
     async def decide_approval(
-        run_id: UUID,
-        approval_id: UUID,
-        payload: ApprovalDecisionRequest,
-        request: Request,
+        run_id: UUID, approval_id: UUID, payload: ApprovalDecisionRequest, request: Request
     ) -> ApprovalDecisionResponse:
         """从认证主体取得 reviewer_id，持久化决定并按需恢复原工具批次。"""
         principal, _ = await authorize_run(request, run_id)
@@ -160,17 +142,13 @@ def create_approval_router(
             raise HTTPException(status_code=503, detail="运行时审批服务不可用")
         try:
             result = await runtime.resolve_tool_approval(
-                run_id,
-                approval_id,
-                approved=payload.approved,
-                reviewer_id=principal,
+                run_id, approval_id, approved=payload.approved, reviewer_id=principal
             )
         except RunNotFoundError as error:
             raise HTTPException(status_code=404, detail="运行任务或审批请求不存在") from error
         except (RunConflictError, ToolApprovalConflictError) as error:
             raise HTTPException(
-                status_code=409,
-                detail="审批请求已处理或运行状态已变化，请刷新后重试",
+                status_code=409, detail="审批请求已处理或运行状态已变化，请刷新后重试"
             ) from error
         state = result.state
         return ApprovalDecisionResponse(

@@ -16,12 +16,9 @@ from uuid import UUID
 from pydantic import Field
 
 from forge.base import ImmutableModel
+from forge.validation import validate_limit
 from forge.workspaces.file_access import WorkspaceCodeSearcher
-from forge.workspaces.registry import (
-    WorkspaceError,
-    WorkspacePathResolver,
-    WorkspaceRegistry,
-)
+from forge.workspaces.registry import WorkspaceError, WorkspacePathResolver, WorkspaceRegistry
 
 
 class WorkspaceGitError(WorkspaceError):
@@ -85,9 +82,7 @@ class WorkspaceGitStatus(ImmutableModel):
     behind: int = Field(ge=0, strict=True, description="落后上游的提交数")
     changes: tuple[WorkspaceGitChange, ...] = Field(description="文件状态；默认省略敏感路径")
     sensitive_changes_omitted: int = Field(
-        ge=0,
-        strict=True,
-        description="因敏感路径或默认忽略目录而省略的状态记录数",
+        ge=0, strict=True, description="因敏感路径或默认忽略目录而省略的状态记录数"
     )
 
 
@@ -169,20 +164,10 @@ class WorkspaceGitInspector:
             or not math.isfinite(timeout_seconds)
             or not 0.05 <= timeout_seconds <= self._MAX_TIMEOUT_SECONDS
         ):
-            raise ValueError(
-                f"timeout_seconds 必须在 0.05 到 {self._MAX_TIMEOUT_SECONDS} 秒之间"
-            )
-        self._validate_limit(
-            "max_output_bytes",
-            max_output_bytes,
-            256,
-            self._MAX_CONFIGURED_OUTPUT_BYTES,
-        )
-        self._validate_limit(
-            "max_metadata_entries",
-            max_metadata_entries,
-            100,
-            self._MAX_METADATA_ENTRIES,
+            raise ValueError(f"timeout_seconds 必须在 0.05 到 {self._MAX_TIMEOUT_SECONDS} 秒之间")
+        validate_limit("max_output_bytes", max_output_bytes, 256, self._MAX_CONFIGURED_OUTPUT_BYTES)
+        validate_limit(
+            "max_metadata_entries", max_metadata_entries, 100, self._MAX_METADATA_ENTRIES
         )
 
         self._registry = registry
@@ -233,16 +218,10 @@ class WorkspaceGitInspector:
                     "--ignore-submodules=all",
                 ],
             )
-        return self._parse_status(
-            output,
-            include_sensitive_metadata=include_sensitive_metadata,
-        )
+        return self._parse_status(output, include_sensitive_metadata=include_sensitive_metadata)
 
     def diff_stats(
-        self,
-        workspace_id: UUID,
-        *,
-        staged: bool = False,
+        self, workspace_id: UUID, *, staged: bool = False
     ) -> tuple[WorkspaceGitFileStat, ...]:
         """返回每个文件的增删行数，不读取或输出文件内容。"""
         if not isinstance(staged, bool):
@@ -289,14 +268,12 @@ class WorkspaceGitInspector:
         with self._registered_repository(workspace_id) as root:
             output = self._run_git(root, arguments)
         return WorkspaceGitDiff(
-            staged=staged,
-            diff=output.decode("utf-8", errors="replace"),
-            bytes_read=len(output),
+            staged=staged, diff=output.decode("utf-8", errors="replace"), bytes_read=len(output)
         )
 
     def log(self, workspace_id: UUID, *, limit: int = 10) -> WorkspaceGitLog:
         """读取 HEAD 可达的最近提交摘要，不读取提交文件内容。"""
-        self._validate_limit("limit", limit, 1, 50)
+        validate_limit("limit", limit, 1, 50)
         format_string = "%H%x1f%an%x1f%aI%x1f%s%x1e"
         with self._registered_repository(workspace_id) as root:
             output = self._run_git(
@@ -313,37 +290,19 @@ class WorkspaceGitInspector:
         return self._parse_log(output)
 
     @staticmethod
-    def _validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not minimum <= value <= maximum
-        ):
-            raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
-
-    @staticmethod
     def _is_sensitive_path(path: str) -> bool:
         """复用工作区搜索器的凭据和生成目录排除规则。"""
         parts = tuple(part for part in path.replace("\\", "/").split("/") if part)
         if not parts:
             return True
-        if any(
-            WorkspaceCodeSearcher._is_ignored_directory(part) for part in parts
-        ):
+        if any(WorkspaceCodeSearcher._is_ignored_directory(part) for part in parts):
             return True
         return any(WorkspaceCodeSearcher._is_ignored_file(part) for part in parts)
 
     @classmethod
     def _sensitive_pathspec_exclusions(cls) -> list[str]:
         """生成 Git pathspec 排除项，避免 diff 将敏感文件内容送入模型上下文。"""
-        patterns = [
-            ".env",
-            "**/.env",
-            ".env/**",
-            "**/.env/**",
-            ".env.*",
-            "**/.env.*",
-        ]
+        patterns = [".env", "**/.env", ".env/**", "**/.env/**", ".env.*", "**/.env.*"]
         for directory in sorted(WorkspaceCodeSearcher._IGNORED_DIRECTORIES):
             patterns.extend((f"{directory}/**", f"**/{directory}/**"))
         for filename in sorted(WorkspaceCodeSearcher._IGNORED_FILENAMES):
@@ -402,10 +361,7 @@ class WorkspaceGitInspector:
 
     @classmethod
     def _parse_status(
-        cls,
-        output: bytes,
-        *,
-        include_sensitive_metadata: bool = False,
+        cls, output: bytes, *, include_sensitive_metadata: bool = False
     ) -> WorkspaceGitStatus:
         """解析 Git porcelain v2 -z 输出；不解析含义不明的状态记录。"""
         branch: str | None = None
@@ -550,8 +506,8 @@ class WorkspaceGitInspector:
                 raise WorkspaceGitMetadataError("Git 配置文件在打开期间发生替换")
             content_buffer = bytearray()
             while len(content_buffer) <= WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES:
-                remaining = WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES + 1 - len(
-                    content_buffer
+                remaining = (
+                    WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES + 1 - len(content_buffer)
                 )
                 chunk = os.read(config_fd, min(64 * 1_024, remaining))
                 if not chunk:
@@ -571,11 +527,7 @@ class WorkspaceGitInspector:
             stripped = line.strip()
             if stripped.startswith(("#", ";")):
                 continue
-            if re.match(
-                r"^\[\s*include(?:if)?(?:\s+[^]]*)?\s*\]$",
-                stripped,
-                flags=re.IGNORECASE,
-            ):
+            if re.match(r"^\[\s*include(?:if)?(?:\s+[^]]*)?\s*\]$", stripped, flags=re.IGNORECASE):
                 raise WorkspaceGitMetadataError("Git 配置 include 可能读取工作区外文件")
         return content
 
@@ -597,9 +549,7 @@ class WorkspaceGitInspector:
                     for entry in entries:
                         entries_seen += 1
                         if entries_seen > self._max_metadata_entries:
-                            raise WorkspaceGitMetadataError(
-                                "Git 元数据目录项超过安全检查上限"
-                            )
+                            raise WorkspaceGitMetadataError("Git 元数据目录项超过安全检查上限")
                         try:
                             metadata = entry.stat(follow_symlinks=False)
                         except OSError as error:
@@ -607,21 +557,15 @@ class WorkspaceGitInspector:
                                 "Git 元数据在检查期间发生变化"
                             ) from error
                         if stat.S_ISLNK(metadata.st_mode):
-                            raise WorkspaceGitMetadataError(
-                                "Git 元数据包含符号链接，拒绝访问"
-                            )
+                            raise WorkspaceGitMetadataError("Git 元数据包含符号链接，拒绝访问")
                         if stat.S_ISDIR(metadata.st_mode):
                             pending.append(Path(entry.path))
                         elif not stat.S_ISREG(metadata.st_mode):
-                            raise WorkspaceGitMetadataError(
-                                "Git 元数据包含特殊文件，拒绝访问"
-                            )
+                            raise WorkspaceGitMetadataError("Git 元数据包含特殊文件，拒绝访问")
             except WorkspaceGitMetadataError:
                 raise
             except OSError as error:
-                raise WorkspaceGitMetadataError(
-                    "无法安全检查 Git 元数据目录"
-                ) from error
+                raise WorkspaceGitMetadataError("无法安全检查 Git 元数据目录") from error
 
     @contextmanager
     def _registered_repository(self, workspace_id: UUID) -> Iterator[Path]:
@@ -645,9 +589,7 @@ class WorkspaceGitInspector:
             if self._git_executable is None:
                 raise WorkspaceGitUnavailableError("当前宿主机没有安装 Git")
             output = self._run_git(
-                root,
-                ["rev-parse", "--show-toplevel", "--absolute-git-dir"],
-                output_limit=4_096,
+                root, ["rev-parse", "--show-toplevel", "--absolute-git-dir"], output_limit=4_096
             )
             lines = output.decode("utf-8", errors="replace").splitlines()
             if len(lines) != 2:
@@ -662,11 +604,7 @@ class WorkspaceGitInspector:
             yield root
 
     def _run_git(
-        self,
-        root: Path,
-        arguments: list[str],
-        *,
-        output_limit: int | None = None,
+        self, root: Path, arguments: list[str], *, output_limit: int | None = None
     ) -> bytes:
         """执行固定参数数组，并对时间、stdout 和 stderr 设置硬限制。"""
         if self._git_executable is None:
@@ -731,11 +669,7 @@ class WorkspaceGitInspector:
         output_too_large = threading.Event()
 
         def drain(
-            stream: Any,
-            destination: bytearray,
-            limit: int,
-            *,
-            terminate_on_overflow: bool,
+            stream: Any, destination: bytearray, limit: int, *, terminate_on_overflow: bool
         ) -> None:
             """并行排空管道，避免子进程阻塞；stdout 超限时立即终止 Git。"""
             while True:

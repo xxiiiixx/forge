@@ -83,10 +83,7 @@ class WorkspaceToolset:
             raise TypeError("workspace_registry 必须是 WorkspaceRegistry 实例")
         if not isinstance(runtime_store, SQLiteRuntimeStore):
             raise TypeError("runtime_store 必须是 SQLiteRuntimeStore 实例")
-        if permission_engine is not None and not isinstance(
-            permission_engine,
-            PermissionEngine,
-        ):
+        if permission_engine is not None and not isinstance(permission_engine, PermissionEngine):
             raise TypeError("permission_engine 必须是 PermissionEngine 或 None")
         if authorizer is not None and not callable(authorizer):
             raise TypeError("authorizer 必须可调用或 None")
@@ -102,10 +99,7 @@ class WorkspaceToolset:
         self._file_writer = WorkspaceFileWriter(workspace_registry)
         self._patch_applier = WorkspacePatchApplier(workspace_registry)
         self._git_inspector = WorkspaceGitInspector(workspace_registry)
-        self._change_reviewer = WorkspaceChangeReviewer(
-            workspace_registry,
-            self._git_inspector,
-        )
+        self._change_reviewer = WorkspaceChangeReviewer(workspace_registry, self._git_inspector)
 
         self._tool_registry = ToolRegistry(_WORKSPACE_TOOL_DEFINITIONS)
         handlers: dict[str, ToolHandler] = {}
@@ -129,8 +123,7 @@ class WorkspaceToolset:
             handlers[SANDBOX.name] = check_handler(workspace_registry, execution_backend)
 
         contextual_handlers = create_workspace_review_ledger_handlers(
-            self._change_reviewer,
-            runtime_store,
+            self._change_reviewer, runtime_store
         )
         duplicate_names = handlers.keys() & contextual_handlers.keys()
         if duplicate_names:
@@ -173,9 +166,7 @@ class WorkspaceToolset:
         return self._tool_registry.list_tools()
 
     def create_agent_runtime(
-        self,
-        model_adapter: ModelAdapter,
-        **runtime_options: Any,
+        self, model_adapter: ModelAdapter, **runtime_options: Any
     ) -> AgentRuntime:
         """创建共享同一调度器和 SQLite 仓储的 AgentRuntime。
 
@@ -188,8 +179,5 @@ class WorkspaceToolset:
         if supplied_store is not self._runtime_store:
             raise ValueError("AgentRuntime 必须与 WorkspaceToolset 使用同一个 runtime_store")
         return AgentRuntime(
-            model_adapter,
-            self._dispatcher,
-            runtime_store=self._runtime_store,
-            **runtime_options,
+            model_adapter, self._dispatcher, runtime_store=self._runtime_store, **runtime_options
         )

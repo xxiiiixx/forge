@@ -78,8 +78,7 @@ def create_app(
                 batch_size=config.worker_reaper_batch_size,
             )
             reaper_task = asyncio.create_task(
-                reaper.run(stop_event),
-                name="forge-worker-lease-reaper",
+                reaper.run(stop_event), name="forge-worker-lease-reaper"
             )
             app.state.settings = config
             app.state.event_store = event_store
@@ -96,11 +95,7 @@ def create_app(
             finally:
                 event_store.close()
 
-    app = FastAPI(
-        title="Forge API",
-        version="0.1.0",
-        lifespan=lifespan,
-    )
+    app = FastAPI(title="Forge API", version="0.1.0", lifespan=lifespan)
 
     @app.get("/health", response_model=HealthResponse, tags=["health"])
     async def health() -> HealthResponse:

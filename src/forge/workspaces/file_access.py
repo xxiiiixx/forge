@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 from pydantic import Field
 
 from forge.base import ImmutableModel
+from forge.validation import validate_limit
 from forge.workspaces.registry import (
     Workspace,
     WorkspaceError,
@@ -68,10 +69,7 @@ class WorkspaceFileReader:
     _READ_CHUNK_BYTES = 64 * 1_024
 
     def __init__(
-        self,
-        registry: WorkspaceRegistry,
-        *,
-        max_read_bytes: int = _DEFAULT_MAX_READ_BYTES,
+        self, registry: WorkspaceRegistry, *, max_read_bytes: int = _DEFAULT_MAX_READ_BYTES
     ) -> None:
         if not isinstance(registry, WorkspaceRegistry):
             raise TypeError("registry 必须是 WorkspaceRegistry 实例")
@@ -80,9 +78,7 @@ class WorkspaceFileReader:
             or not isinstance(max_read_bytes, int)
             or not 1 <= max_read_bytes <= self._MAX_CONFIGURED_READ_BYTES
         ):
-            raise ValueError(
-                f"max_read_bytes 必须在 1 到 {self._MAX_CONFIGURED_READ_BYTES} 之间"
-            )
+            raise ValueError(f"max_read_bytes 必须在 1 到 {self._MAX_CONFIGURED_READ_BYTES} 之间")
 
         self._registry = registry
         self._max_read_bytes = max_read_bytes
@@ -92,11 +88,7 @@ class WorkspaceFileReader:
         """返回单次读取允许的最大字节数。"""
         return self._max_read_bytes
 
-    def read_bytes(
-        self,
-        workspace_id: UUID,
-        relative_path: str | PathLike[str],
-    ) -> bytes:
+    def read_bytes(self, workspace_id: UUID, relative_path: str | PathLike[str]) -> bytes:
         """读取授权工作区中的普通文件，超限或特殊文件一律拒绝。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
@@ -109,11 +101,7 @@ class WorkspaceFileReader:
             return self._read_registered_file(workspace, parts)
 
     def read_text(
-        self,
-        workspace_id: UUID,
-        relative_path: str | PathLike[str],
-        *,
-        encoding: str = "utf-8",
+        self, workspace_id: UUID, relative_path: str | PathLike[str], *, encoding: str = "utf-8"
     ) -> str:
         """读取文本文件；解码错误不会被替换字符静默掩盖。"""
         if not isinstance(encoding, str) or not encoding.strip():
@@ -125,25 +113,11 @@ class WorkspaceFileReader:
         except UnicodeDecodeError as error:
             raise WorkspaceFileDecodeError("文件内容无法按指定编码解码") from error
 
-    def _read_registered_file(
-        self,
-        workspace: Workspace,
-        parts: tuple[str, ...],
-    ) -> bytes:
+    def _read_registered_file(self, workspace: Workspace, parts: tuple[str, ...]) -> bytes:
         """逐级打开目录并读取最终文件；整个过程不跟随任何符号链接。"""
         self._require_secure_open_support()
-        directory_flags = (
-            os.O_RDONLY
-            | os.O_DIRECTORY
-            | os.O_NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        file_flags = (
-            os.O_RDONLY
-            | os.O_NOFOLLOW
-            | os.O_NONBLOCK
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 
         directory_fds: list[int] = []
         file_fd: int | None = None
@@ -151,11 +125,7 @@ class WorkspaceFileReader:
             directory_fds.append(self._open_root_directory(workspace, directory_flags))
             for component in parts[:-1]:
                 try:
-                    entry = os.stat(
-                        component,
-                        dir_fd=directory_fds[-1],
-                        follow_symlinks=False,
-                    )
+                    entry = os.stat(component, dir_fd=directory_fds[-1], follow_symlinks=False)
                 except FileNotFoundError as error:
                     raise WorkspaceFileNotFoundError("工作区路径组件不存在") from error
                 except OSError as error:
@@ -164,17 +134,11 @@ class WorkspaceFileReader:
                     raise WorkspacePathError("工作区路径组件必须是普通目录，不能是符号链接")
 
                 try:
-                    next_fd = os.open(
-                        component,
-                        directory_flags,
-                        dir_fd=directory_fds[-1],
-                    )
+                    next_fd = os.open(component, directory_flags, dir_fd=directory_fds[-1])
                 except FileNotFoundError as error:
                     raise WorkspaceFileNotFoundError("工作区路径组件不存在") from error
                 except OSError as error:
-                    raise WorkspacePathError(
-                        "工作区路径组件无法通过 no-follow 方式打开"
-                    ) from error
+                    raise WorkspacePathError("工作区路径组件无法通过 no-follow 方式打开") from error
                 opened_directory = os.fstat(next_fd)
                 if (
                     opened_directory.st_dev != entry.st_dev
@@ -185,11 +149,7 @@ class WorkspaceFileReader:
                 directory_fds.append(next_fd)
 
             try:
-                entry = os.stat(
-                    parts[-1],
-                    dir_fd=directory_fds[-1],
-                    follow_symlinks=False,
-                )
+                entry = os.stat(parts[-1], dir_fd=directory_fds[-1], follow_symlinks=False)
             except FileNotFoundError as error:
                 raise WorkspaceFileNotFoundError("工作区文件不存在") from error
             except OSError as error:
@@ -198,11 +158,7 @@ class WorkspaceFileReader:
                 raise WorkspaceSpecialFileError("只允许读取普通文件")
 
             try:
-                file_fd = os.open(
-                    parts[-1],
-                    file_flags,
-                    dir_fd=directory_fds[-1],
-                )
+                file_fd = os.open(parts[-1], file_flags, dir_fd=directory_fds[-1])
             except FileNotFoundError as error:
                 raise WorkspaceFileNotFoundError("工作区文件不存在") from error
             except OSError as error:
@@ -270,9 +226,7 @@ class WorkspaceFileReader:
                     continue
                 entry = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
                 if not stat.S_ISDIR(entry.st_mode):
-                    raise WorkspaceRootUnavailableError(
-                        "工作区根目录路径包含非目录或符号链接组件"
-                    )
+                    raise WorkspaceRootUnavailableError("工作区根目录路径包含非目录或符号链接组件")
                 next_fd = os.open(component, flags, dir_fd=current_fd)
                 opened_directory = os.fstat(next_fd)
                 if (
@@ -280,16 +234,11 @@ class WorkspaceFileReader:
                     or opened_directory.st_ino != entry.st_ino
                 ):
                     os.close(next_fd)
-                    raise WorkspaceRootUnavailableError(
-                        "工作区根目录组件在打开期间发生替换"
-                    )
+                    raise WorkspaceRootUnavailableError("工作区根目录组件在打开期间发生替换")
                 os.close(current_fd)
                 current_fd = next_fd
             metadata = os.fstat(current_fd)
-            if (
-                metadata.st_dev != workspace.root_device
-                or metadata.st_ino != workspace.root_inode
-            ):
+            if metadata.st_dev != workspace.root_device or metadata.st_ino != workspace.root_inode:
                 raise WorkspaceRootUnavailableError("工作区根目录已被替换")
             return current_fd
         except (OSError, WorkspaceRootUnavailableError) as error:
@@ -330,10 +279,7 @@ class WorkspaceFileWriter:
     _MAX_CONFIGURED_WRITE_BYTES = 16 * 1_048_576
 
     def __init__(
-        self,
-        registry: WorkspaceRegistry,
-        *,
-        max_write_bytes: int = _DEFAULT_MAX_WRITE_BYTES,
+        self, registry: WorkspaceRegistry, *, max_write_bytes: int = _DEFAULT_MAX_WRITE_BYTES
     ) -> None:
         if not isinstance(registry, WorkspaceRegistry):
             raise TypeError("registry 必须是 WorkspaceRegistry 实例")
@@ -342,9 +288,7 @@ class WorkspaceFileWriter:
             or not isinstance(max_write_bytes, int)
             or not 1 <= max_write_bytes <= self._MAX_CONFIGURED_WRITE_BYTES
         ):
-            raise ValueError(
-                f"max_write_bytes 必须在 1 到 {self._MAX_CONFIGURED_WRITE_BYTES} 之间"
-            )
+            raise ValueError(f"max_write_bytes 必须在 1 到 {self._MAX_CONFIGURED_WRITE_BYTES} 之间")
         self._registry = registry
         self._max_write_bytes = max_write_bytes
 
@@ -368,12 +312,7 @@ class WorkspaceFileWriter:
             encoded = content.encode("utf-8")
         except UnicodeEncodeError as error:
             raise WorkspaceFileDecodeError("写入内容不能编码为 UTF-8") from error
-        return self.write_bytes(
-            workspace_id,
-            relative_path,
-            encoded,
-            overwrite=overwrite,
-        )
+        return self.write_bytes(workspace_id, relative_path, encoded, overwrite=overwrite)
 
     def write_bytes(
         self,
@@ -405,11 +344,7 @@ class WorkspaceFileWriter:
             return self._write_registered_file(workspace, parts, content, overwrite)
 
     def _write_registered_file(
-        self,
-        workspace: Workspace,
-        parts: tuple[str, ...],
-        content: bytes,
-        overwrite: bool,
+        self, workspace: Workspace, parts: tuple[str, ...], content: bytes, overwrite: bool
     ) -> WorkspaceWriteResult:
         """使用目录 fd 安全遍历父目录，并在同一目录内原子发布文件。"""
         WorkspaceFileReader._require_secure_open_support()
@@ -423,18 +358,9 @@ class WorkspaceFileWriter:
                 "当前平台不支持安全的原子工作区写入，已拒绝文件修改"
             )
 
-        directory_flags = (
-            os.O_RDONLY
-            | os.O_DIRECTORY
-            | os.O_NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         temp_flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | os.O_NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0)
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         )
         directory_fds: list[int] = []
         temp_fd: int | None = None
@@ -447,11 +373,7 @@ class WorkspaceFileWriter:
             )
             for component in parts[:-1]:
                 try:
-                    entry = os.stat(
-                        component,
-                        dir_fd=directory_fds[-1],
-                        follow_symlinks=False,
-                    )
+                    entry = os.stat(component, dir_fd=directory_fds[-1], follow_symlinks=False)
                 except FileNotFoundError as error:
                     raise WorkspaceFileNotFoundError("目标父目录不存在") from error
                 except OSError as error:
@@ -459,11 +381,7 @@ class WorkspaceFileWriter:
                 if not stat.S_ISDIR(entry.st_mode):
                     raise WorkspacePathError("目标父目录必须是普通目录，不能是符号链接")
                 try:
-                    next_fd = os.open(
-                        component,
-                        directory_flags,
-                        dir_fd=directory_fds[-1],
-                    )
+                    next_fd = os.open(component, directory_flags, dir_fd=directory_fds[-1])
                 except OSError as error:
                     raise WorkspacePathError("目标父目录无法通过 no-follow 方式打开") from error
                 opened = os.fstat(next_fd)
@@ -474,11 +392,7 @@ class WorkspaceFileWriter:
 
             parent_fd = directory_fds[-1]
             try:
-                original_entry = os.stat(
-                    target_name,
-                    dir_fd=parent_fd,
-                    follow_symlinks=False,
-                )
+                original_entry = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
                 original_entry = None
                 created = True
@@ -493,12 +407,7 @@ class WorkspaceFileWriter:
 
             temp_name = f".forge-write-{uuid4().hex}.tmp"
             try:
-                temp_fd = os.open(
-                    temp_name,
-                    temp_flags,
-                    0o600,
-                    dir_fd=parent_fd,
-                )
+                temp_fd = os.open(temp_name, temp_flags, 0o600, dir_fd=parent_fd)
             except OSError as error:
                 raise WorkspacePathError("无法在目标目录创建独占临时文件") from error
 
@@ -517,11 +426,7 @@ class WorkspaceFileWriter:
 
             # 二次检查目标身份，避免覆盖在检查期间被替换的路径项。
             try:
-                current_entry = os.stat(
-                    target_name,
-                    dir_fd=parent_fd,
-                    follow_symlinks=False,
-                )
+                current_entry = os.stat(target_name, dir_fd=parent_fd, follow_symlinks=False)
             except FileNotFoundError:
                 current_entry = None
             if original_entry is None:
@@ -536,21 +441,11 @@ class WorkspaceFileWriter:
                 raise WorkspacePathError("目标文件在写入期间发生替换")
 
             if overwrite:
-                os.rename(
-                    temp_name,
-                    target_name,
-                    src_dir_fd=parent_fd,
-                    dst_dir_fd=parent_fd,
-                )
+                os.rename(temp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             else:
                 # 同目录硬链接是原子的 no-replace 发布；若目标刚被创建则失败。
                 try:
-                    os.link(
-                        temp_name,
-                        target_name,
-                        src_dir_fd=parent_fd,
-                        dst_dir_fd=parent_fd,
-                    )
+                    os.link(temp_name, target_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 except FileExistsError as error:
                     raise WorkspaceFileExistsError("目标文件在写入期间被其他进程创建") from error
                 os.unlink(temp_name, dir_fd=parent_fd)
@@ -577,6 +472,7 @@ class WorkspaceFileWriter:
             finally:
                 for directory_fd in reversed(directory_fds):
                     os.close(directory_fd)
+
 
 class WorkspaceCodeSearcher:
     """通过目录文件描述符递归搜索已登记工作区中的 UTF-8 文本文件。
@@ -665,15 +561,10 @@ class WorkspaceCodeSearcher:
     ) -> None:
         if not isinstance(registry, WorkspaceRegistry):
             raise TypeError("registry 必须是 WorkspaceRegistry 实例")
-        self._validate_limit("max_file_bytes", max_file_bytes, 1, self._MAX_CONFIGURED_FILE_BYTES)
-        self._validate_limit(
-            "max_total_bytes",
-            max_total_bytes,
-            1,
-            self._MAX_CONFIGURED_TOTAL_BYTES,
-        )
-        self._validate_limit("max_files", max_files, 1, self._MAX_CONFIGURED_FILES)
-        self._validate_limit("max_depth", max_depth, 1, self._MAX_CONFIGURED_DEPTH)
+        validate_limit("max_file_bytes", max_file_bytes, 1, self._MAX_CONFIGURED_FILE_BYTES)
+        validate_limit("max_total_bytes", max_total_bytes, 1, self._MAX_CONFIGURED_TOTAL_BYTES)
+        validate_limit("max_files", max_files, 1, self._MAX_CONFIGURED_FILES)
+        validate_limit("max_depth", max_depth, 1, self._MAX_CONFIGURED_DEPTH)
         self._registry = registry
         self._max_file_bytes = max_file_bytes
         self._max_total_bytes = max_total_bytes
@@ -697,7 +588,7 @@ class WorkspaceCodeSearcher:
             raise ValueError("query 最长为 256 个字符，且不能包含 NUL 或换行")
         if not isinstance(case_sensitive, bool):
             raise TypeError("case_sensitive 必须是布尔值")
-        self._validate_limit("max_results", max_results, 1, self._MAX_RESULTS)
+        validate_limit("max_results", max_results, 1, self._MAX_RESULTS)
 
         pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
         matches: list[WorkspaceSearchMatch] = []
@@ -710,18 +601,8 @@ class WorkspaceCodeSearcher:
             "bytes_scanned": 0,
             "stop": False,
         }
-        directory_flags = (
-            os.O_RDONLY
-            | os.O_DIRECTORY
-            | os.O_NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0)
-        )
-        file_flags = (
-            os.O_RDONLY
-            | os.O_NOFOLLOW
-            | os.O_NONBLOCK
-            | getattr(os, "O_CLOEXEC", 0)
-        )
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 
         with self._registry.access(workspace_id) as workspace:
             WorkspaceFileReader._require_secure_open_support()
@@ -890,8 +771,7 @@ class WorkspaceCodeSearcher:
                 content = bytearray()
                 while len(content) < opened.st_size:
                     chunk = os.read(
-                        file_fd,
-                        min(self._READ_CHUNK_BYTES, opened.st_size - len(content)),
+                        file_fd, min(self._READ_CHUNK_BYTES, opened.st_size - len(content))
                     )
                     if not chunk:
                         break
@@ -966,13 +846,3 @@ class WorkspaceCodeSearcher:
             or normalized in cls._IGNORED_FILENAMES
             or normalized.endswith(cls._IGNORED_SUFFIXES)
         )
-
-    @staticmethod
-    def _validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not minimum <= value <= maximum
-        ):
-            raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
-

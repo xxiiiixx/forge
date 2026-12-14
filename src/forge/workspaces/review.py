@@ -12,17 +12,14 @@ from uuid import UUID, uuid4
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.validation import normalize_utc_timestamp
+from forge.validation import normalize_utc_timestamp, validate_limit
 from forge.workspaces.file_access import WorkspaceFileReader, WorkspaceFileTooLargeError
 from forge.workspaces.git_access import (
     WorkspaceGitChange,
     WorkspaceGitFileStat,
     WorkspaceGitInspector,
 )
-from forge.workspaces.registry import (
-    WorkspaceError,
-    WorkspaceRegistry,
-)
+from forge.workspaces.registry import WorkspaceError, WorkspaceRegistry
 
 
 class WorkspaceChangeReviewError(WorkspaceError):
@@ -34,20 +31,10 @@ class WorkspaceChangeReviewLimitError(WorkspaceChangeReviewError, ValueError):
 
 
 WorkspaceChangeKind = Literal[
-    "added",
-    "modified",
-    "deleted",
-    "untracked",
-    "replaced",
-    "conflicted",
-    "type_changed",
+    "added", "modified", "deleted", "untracked", "replaced", "conflicted", "type_changed"
 ]
 WorkspaceChangeHashState = Literal[
-    "hashed",
-    "deleted",
-    "skipped_sensitive",
-    "too_large",
-    "unreadable",
+    "hashed", "deleted", "skipped_sensitive", "too_large", "unreadable"
 ]
 WorkspaceChangeRisk = Literal[
     "sensitive_path",
@@ -141,9 +128,7 @@ class WorkspaceChangeReview(ImmutableModel):
     sensitive_files: int = Field(ge=0, strict=True, description="命中敏感路径规则的文件数")
     high_risk_files: int = Field(ge=0, strict=True, description="至少命中一个高风险标记的文件数")
     sensitive_changes_omitted: int = Field(
-        ge=0,
-        strict=True,
-        description="Git 状态层面仍未能纳入的敏感路径数量",
+        ge=0, strict=True, description="Git 状态层面仍未能纳入的敏感路径数量"
     )
     verification_ready: bool = Field(
         description="所有变更文件都具备可验证的工作区证据；否则验证必须 fail closed"
@@ -151,8 +136,7 @@ class WorkspaceChangeReview(ImmutableModel):
     warnings: tuple[str, ...] = Field(description="审查不完整或需要注意的原因代码")
     reviewed_at: datetime = Field(description="审查生成时间")
     snapshot_sha256: str = Field(
-        pattern="^[0-9a-f]{64}$",
-        description="不包含时间戳的规范化审查快照 SHA-256",
+        pattern="^[0-9a-f]{64}$", description="不包含时间戳的规范化审查快照 SHA-256"
     )
 
     @field_validator("reviewed_at")
@@ -190,8 +174,7 @@ class WorkspaceChangeReview(ImmutableModel):
             raise ValueError("verification_ready 与文件证据完整性不一致")
 
         payload = self.model_dump(
-            mode="json",
-            exclude={"review_id", "reviewed_at", "snapshot_sha256"},
+            mode="json", exclude={"review_id", "reviewed_at", "snapshot_sha256"}
         )
         expected_digest = _snapshot_digest(payload)
         if not hmac.compare_digest(expected_digest, self.snapshot_sha256):
@@ -202,28 +185,23 @@ class WorkspaceChangeReview(ImmutableModel):
 class WorkspaceChangeReviewVerification(ImmutableModel):
     """一次审查快照与当前工作区证据的比较结果。"""
 
-    verification_id: UUID = Field(
-        default_factory=uuid4,
-        description="验证记录唯一标识",
-    )
+    verification_id: UUID = Field(default_factory=uuid4, description="验证记录唯一标识")
     review_id: UUID | None = Field(default=None, description="被验证的原始审查记录")
     workspace_id: UUID = Field(description="被验证的已登记工作区")
     expected_snapshot_sha256: str = Field(
-        pattern="^[0-9a-f]{64}$",
-        description="调用方持有的原始审查快照摘要",
+        pattern="^[0-9a-f]{64}$", description="调用方持有的原始审查快照摘要"
     )
     actual_snapshot_sha256: str | None = Field(
-        default=None,
-        pattern="^[0-9a-f]{64}$",
-        description="重新审查得到的当前快照摘要",
+        default=None, pattern="^[0-9a-f]{64}$", description="重新审查得到的当前快照摘要"
     )
     verifiable: bool = Field(description="原始和当前快照是否都具备完整验证证据")
     matches: bool | None = Field(description="快照是否一致；证据不完整时为空")
-    reason: Literal[
-        "original_review_not_verifiable",
-        "current_review_not_verifiable",
-        "workspace_changed",
-    ] | None = Field(default=None, description="无法验证或摘要不一致时的原因")
+    reason: (
+        Literal[
+            "original_review_not_verifiable", "current_review_not_verifiable", "workspace_changed"
+        ]
+        | None
+    ) = Field(default=None, description="无法验证或摘要不一致时的原因")
     checked_at: datetime = Field(description="验证时间")
 
     @field_validator("checked_at")
@@ -250,12 +228,9 @@ class WorkspaceChangeReviewVerification(ImmutableModel):
 
 def _snapshot_digest(payload: Mapping[str, object]) -> str:
     """计算键顺序稳定、无空白差异的 UTF-8 JSON 摘要。"""
-    encoded = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -342,13 +317,8 @@ class WorkspaceChangeReviewer:
             raise TypeError("git_inspector 必须是 WorkspaceGitInspector 实例")
         if git_inspector.registry is not registry:
             raise ValueError("git_inspector 必须使用同一个 WorkspaceRegistry")
-        self._validate_limit(
-            "max_review_files",
-            max_review_files,
-            1,
-            self._MAX_REVIEW_FILES,
-        )
-        self._validate_limit(
+        validate_limit("max_review_files", max_review_files, 1, self._MAX_REVIEW_FILES)
+        validate_limit(
             "max_file_hash_bytes",
             max_file_hash_bytes,
             1,
@@ -363,21 +333,7 @@ class WorkspaceChangeReviewer:
         self._max_review_files = max_review_files
         self._clock = clock or (lambda: datetime.now(UTC))
 
-    @staticmethod
-    def _validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not minimum <= value <= maximum
-        ):
-            raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
-
-    def review(
-        self,
-        workspace_id: UUID,
-        *,
-        review_id: UUID | None = None,
-    ) -> WorkspaceChangeReview:
+    def review(self, workspace_id: UUID, *, review_id: UUID | None = None) -> WorkspaceChangeReview:
         """创建不可变快照；文件数量或 Git 输出超限时拒绝生成部分审查。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
@@ -385,9 +341,7 @@ class WorkspaceChangeReviewer:
         # RLock 可重入；覆盖状态读取和逐文件哈希，避免 Forge 内部写入插入审查过程。
         with self._registry.access(workspace_id):
             status = self._git.status(
-                workspace_id,
-                include_sensitive_metadata=True,
-                include_untracked_files=True,
+                workspace_id, include_sensitive_metadata=True, include_untracked_files=True
             )
             changes = self._coalesce_changes(status.changes)
             if len(changes) > self._max_review_files:
@@ -396,12 +350,10 @@ class WorkspaceChangeReviewer:
                 )
 
             staged_stats = {
-                item.path: item
-                for item in self._git.diff_stats(workspace_id, staged=True)
+                item.path: item for item in self._git.diff_stats(workspace_id, staged=True)
             }
             unstaged_stats = {
-                item.path: item
-                for item in self._git.diff_stats(workspace_id, staged=False)
+                item.path: item for item in self._git.diff_stats(workspace_id, staged=False)
             }
             files = tuple(
                 self._review_file(
@@ -476,10 +428,10 @@ class WorkspaceChangeReviewer:
         """重新生成快照并比较摘要；任一侧证据不完整时 fail closed。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
-        if not isinstance(expected_snapshot_sha256, str) or re.fullmatch(
-            r"[0-9a-fA-F]{64}",
-            expected_snapshot_sha256,
-        ) is None:
+        if (
+            not isinstance(expected_snapshot_sha256, str)
+            or re.fullmatch(r"[0-9a-fA-F]{64}", expected_snapshot_sha256) is None
+        ):
             raise ValueError("expected_snapshot_sha256 必须是 64 位十六进制 SHA-256")
         if not isinstance(original_verification_ready, bool):
             raise TypeError("original_verification_ready 必须是布尔值")
@@ -553,9 +505,7 @@ class WorkspaceChangeReviewer:
                 or len(untracked) != 1
                 or tracked[0].index_status != "D"
             ):
-                raise WorkspaceChangeReviewError(
-                    "Git status 为同一路径返回无法安全合并的多条记录"
-                )
+                raise WorkspaceChangeReviewError("Git status 为同一路径返回无法安全合并的多条记录")
             original = tracked[0]
             combined.append(
                 WorkspaceGitChange(
@@ -573,11 +523,7 @@ class WorkspaceChangeReviewer:
             )
         return tuple(combined)
 
-    def _has_gitmodules(
-        self,
-        workspace_id: UUID,
-        changes: tuple[WorkspaceGitChange, ...],
-    ) -> bool:
+    def _has_gitmodules(self, workspace_id: UUID, changes: tuple[WorkspaceGitChange, ...]) -> bool:
         """检测仓库是否声明 Git submodule；其内容不在本审查器的授权范围内。"""
         if any(change.path == ".gitmodules" for change in changes):
             return True
@@ -701,11 +647,7 @@ class WorkspaceChangeReviewer:
 
         modes = {
             mode
-            for mode in (
-                change.head_mode,
-                change.index_mode,
-                change.worktree_mode,
-            )
+            for mode in (change.head_mode, change.index_mode, change.worktree_mode)
             if mode is not None
         }
         if len(modes) > 1:
@@ -746,4 +688,3 @@ class WorkspaceChangeReviewer:
         elif hash_state == "unreadable":
             flags.add("unreadable_worktree_file")
         return tuple(sorted(flags))
-

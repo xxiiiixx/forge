@@ -41,8 +41,7 @@ class RecoveryIssue(ImmutableModel):
     code: str = Field(min_length=1, description="稳定的问题代码")
     message: str = Field(min_length=1, description="不包含敏感数据的问题说明")
     tool_call_id: UUID | None = Field(
-        default=None,
-        description="问题关联的工具调用；运行级问题为空",
+        default=None, description="问题关联的工具调用；运行级问题为空"
     )
 
 
@@ -53,12 +52,10 @@ class RecoveryPlan(ImmutableModel):
     state_revision: int = Field(ge=0, strict=True, description="生成计划时的 RunState revision")
     message_cursor: int = Field(ge=0, strict=True, description="生成计划时已验证的消息游标")
     actions: tuple[RecoveryAction, ...] = Field(
-        default_factory=tuple,
-        description="按原始调用顺序排列的工具处理建议",
+        default_factory=tuple, description="按原始调用顺序排列的工具处理建议"
     )
     issues: tuple[RecoveryIssue, ...] = Field(
-        default_factory=tuple,
-        description="检查过程中发现的问题",
+        default_factory=tuple, description="检查过程中发现的问题"
     )
     validation: ResumeValidation = Field(description="RunState.resume 所需的安全检查结果")
 
@@ -118,9 +115,7 @@ class RecoveryPlanner:
         if any(not isinstance(item, StoredMessage) for item in message_items):
             raise TypeError("messages 中的每一项都必须是 StoredMessage")
         if any(not isinstance(item, StoredToolInvocation) for item in invocation_items):
-            raise TypeError(
-                "tool_invocations 中的每一项都必须是 StoredToolInvocation"
-            )
+            raise TypeError("tool_invocations 中的每一项都必须是 StoredToolInvocation")
         if session_items is not None and any(
             not isinstance(item, StoredMessage) for item in session_items
         ):
@@ -131,36 +126,21 @@ class RecoveryPlanner:
         checkpoint_verified = True
         tool_calls_reconciled = True
 
-        def checkpoint_issue(
-            code: str,
-            message: str,
-            *,
-            tool_call_id: UUID | None = None,
-        ) -> None:
+        def checkpoint_issue(code: str, message: str, *, tool_call_id: UUID | None = None) -> None:
             nonlocal checkpoint_verified, tool_calls_reconciled
             checkpoint_verified = False
             tool_calls_reconciled = False
-            issues.append(
-                RecoveryIssue(code=code, message=message, tool_call_id=tool_call_id)
-            )
+            issues.append(RecoveryIssue(code=code, message=message, tool_call_id=tool_call_id))
 
-        def tool_issue(
-            code: str,
-            message: str,
-            *,
-            tool_call_id: UUID | None = None,
-        ) -> None:
+        def tool_issue(code: str, message: str, *, tool_call_id: UUID | None = None) -> None:
             nonlocal tool_calls_reconciled
             tool_calls_reconciled = False
-            issues.append(
-                RecoveryIssue(code=code, message=message, tool_call_id=tool_call_id)
-            )
+            issues.append(RecoveryIssue(code=code, message=message, tool_call_id=tool_call_id))
 
         # 当前版本尚无检查点仓储；非零序号不能被误认为已经验证。
         if state.checkpoint_seq != 0:
             checkpoint_issue(
-                "checkpoint_unavailable",
-                "当前仓储尚未实现检查点读取，无法验证非零 checkpoint_seq",
+                "checkpoint_unavailable", "当前仓储尚未实现检查点读取，无法验证非零 checkpoint_seq"
             )
 
         # 运行消息按会话序号排序；同一会话的其他运行可能占据中间序号。
@@ -170,8 +150,7 @@ class RecoveryPlanner:
         for stored in ordered_messages:
             if stored.run_id != state.run_id or stored.session_id != state.session_id:
                 checkpoint_issue(
-                    "message_ownership_mismatch",
-                    "消息的 run_id 或 session_id 与待恢复任务不一致",
+                    "message_ownership_mismatch", "消息的 run_id 或 session_id 与待恢复任务不一致"
                 )
             if stored.message.id in message_by_id:
                 checkpoint_issue("duplicate_message_id", "持久化消息 ID 重复")
@@ -186,8 +165,7 @@ class RecoveryPlanner:
         else:
             if ordered_messages[0].message.role != MessageRole.USER:
                 checkpoint_issue(
-                    "initial_user_message_missing",
-                    "运行的第一条持久化消息不是 user 输入",
+                    "initial_user_message_missing", "运行的第一条持久化消息不是 user 输入"
                 )
             if ordered_messages[-1].sequence != state.message_cursor:
                 checkpoint_issue(
@@ -196,9 +174,7 @@ class RecoveryPlanner:
                 )
 
         if session_items is not None:
-            ordered_session = tuple(
-                sorted(session_items, key=lambda item: item.sequence)
-            )
+            ordered_session = tuple(sorted(session_items, key=lambda item: item.sequence))
             session_by_id: dict[UUID, StoredMessage] = {}
             session_sequences: set[int] = set()
             for stored in ordered_session:
@@ -209,42 +185,33 @@ class RecoveryPlanner:
                     )
                 if stored.sequence > state.message_cursor:
                     checkpoint_issue(
-                        "session_message_after_cursor",
-                        "会话历史包含 message_cursor 之后的消息",
+                        "session_message_after_cursor", "会话历史包含 message_cursor 之后的消息"
                     )
                 if stored.message.id in session_by_id or stored.sequence in session_sequences:
                     checkpoint_issue(
-                        "duplicate_session_message",
-                        "可重建的会话历史包含重复消息 ID 或序号",
+                        "duplicate_session_message", "可重建的会话历史包含重复消息 ID 或序号"
                     )
                 session_by_id[stored.message.id] = stored
                 session_sequences.add(stored.sequence)
 
             if not ordered_session or ordered_session[-1].sequence != state.message_cursor:
                 checkpoint_issue(
-                    "session_message_cursor_mismatch",
-                    "完整会话历史未能覆盖运行 message_cursor",
+                    "session_message_cursor_mismatch", "完整会话历史未能覆盖运行 message_cursor"
                 )
             if ordered_session and ordered_session[0].sequence != 1:
                 checkpoint_issue(
-                    "session_message_history_incomplete",
-                    "会话历史缺少最早的持久化消息",
+                    "session_message_history_incomplete", "会话历史缺少最早的持久化消息"
                 )
             if any(
                 current.sequence != previous.sequence + 1
                 for previous, current in zip(ordered_session, ordered_session[1:], strict=False)
             ):
                 checkpoint_issue(
-                    "session_message_sequence_gap",
-                    "会话历史存在序号缺口，无法完整重建上下文",
+                    "session_message_sequence_gap", "会话历史存在序号缺口，无法完整重建上下文"
                 )
-            if any(
-                session_by_id.get(stored.message.id) != stored
-                for stored in ordered_messages
-            ):
+            if any(session_by_id.get(stored.message.id) != stored for stored in ordered_messages):
                 checkpoint_issue(
-                    "run_message_missing_from_session",
-                    "运行消息未全部包含在可重建的会话历史中",
+                    "run_message_missing_from_session", "运行消息未全部包含在可重建的会话历史中"
                 )
 
         assistant_calls: dict[UUID, tuple[StoredMessage, int, ToolCall]] = {}
@@ -277,8 +244,7 @@ class RecoveryPlanner:
 
         if assistant_message_count != state.step_count:
             checkpoint_issue(
-                "model_step_count_mismatch",
-                "模型轮数与当前运行持久化的 assistant 消息数量不一致",
+                "model_step_count_mismatch", "模型轮数与当前运行持久化的 assistant 消息数量不一致"
             )
 
         invocation_by_id: dict[UUID, StoredToolInvocation] = {}
@@ -346,10 +312,7 @@ class RecoveryPlanner:
                     )
 
             self._validate_result_message(
-                invocation,
-                message_by_id,
-                tool_messages,
-                checkpoint_issue,
+                invocation, message_by_id, tool_messages, checkpoint_issue
             )
 
         for call_id in assistant_calls:
@@ -375,14 +338,12 @@ class RecoveryPlanner:
                 )
 
         terminal_count = sum(
-            invocation.status
-            in {ToolInvocationStatus.SUCCEEDED, ToolInvocationStatus.FAILED}
+            invocation.status in {ToolInvocationStatus.SUCCEEDED, ToolInvocationStatus.FAILED}
             for invocation in invocation_by_id.values()
         )
         if assistant_tool_call_count != len(invocation_by_id):
             checkpoint_issue(
-                "tool_call_count_mismatch",
-                "assistant 工具调用数量与持久化调用记录数量不一致",
+                "tool_call_count_mismatch", "assistant 工具调用数量与持久化调用记录数量不一致"
             )
         if state.tool_call_count != len(invocation_items):
             checkpoint_issue(
@@ -396,8 +357,7 @@ class RecoveryPlanner:
             )
         if len(tool_messages) != terminal_count:
             checkpoint_issue(
-                "tool_result_message_count_mismatch",
-                "工具终态记录数量与 tool 结果消息数量不一致",
+                "tool_result_message_count_mismatch", "工具终态记录数量与 tool 结果消息数量不一致"
             )
 
         # 没有 finish_reason 的 assistant 文本可能是最终回答，也可能是失败响应。
@@ -421,7 +381,7 @@ class RecoveryPlanner:
                 item.call_index,
             ),
         )
-        for invocation in (ordered_invocations if checkpoint_verified else ()):
+        for invocation in ordered_invocations if checkpoint_verified else ():
             source = message_by_id.get(invocation.assistant_message_id)
             call_entry = assistant_calls.get(invocation.tool_call_id)
             if (
@@ -552,10 +512,7 @@ class RecoveryPlanner:
             return
 
         assistant_message = message_by_id.get(invocation.assistant_message_id)
-        if (
-            assistant_message is not None
-            and stored_message.sequence <= assistant_message.sequence
-        ):
+        if assistant_message is not None and stored_message.sequence <= assistant_message.sequence:
             add_issue(
                 "tool_result_order_invalid",
                 "工具结果消息必须位于对应 assistant 调用消息之后",
@@ -569,11 +526,7 @@ class RecoveryPlanner:
             )
 
     @staticmethod
-    def _check_budget(
-        state: RunState,
-        now: datetime,
-        issues: list[RecoveryIssue],
-    ) -> bool:
+    def _check_budget(state: RunState, now: datetime, issues: list[RecoveryIssue]) -> bool:
         """按 StopController 的边界规则验证恢复后至少还能发起下一轮模型请求。"""
         available = True
 
@@ -609,9 +562,6 @@ class RecoveryPlanner:
 
         # RunState 当前没有累计费用字段，不能声称已验证费用预算。
         if state.budget.max_estimated_cost_usd is not None:
-            reject(
-                "cost_budget_unverifiable",
-                "已配置费用上限，但当前运行状态没有可验证的累计费用",
-            )
+            reject("cost_budget_unverifiable", "已配置费用上限，但当前运行状态没有可验证的累计费用")
 
         return available

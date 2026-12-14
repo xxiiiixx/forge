@@ -4,11 +4,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
-from forge.events import (
-    RunStatusChangedData,
-    RuntimeEventType,
-    ToolCallReconciliationOutcome,
-)
+from forge.events import RunStatusChangedData, RuntimeEventType, ToolCallReconciliationOutcome
 from forge.models import RunState, RunStatus, ToolResult
 from forge.persistence import (
     RunConflictError,
@@ -20,11 +16,7 @@ from forge.persistence import (
     ToolInvocationConflictError,
     ToolInvocationStatus,
 )
-from forge.runtime.recovery_planner import (
-    RecoveryActionKind,
-    RecoveryPlan,
-    RecoveryPlanner,
-)
+from forge.runtime.recovery_planner import RecoveryActionKind, RecoveryPlan, RecoveryPlanner
 from forge.validation import normalize_utc_timestamp
 
 
@@ -38,14 +30,7 @@ class RecoveryBlockedError(RuntimeError):
 
 
 ToolReconciliationAuthorizer = Callable[
-    [
-        RunState,
-        StoredToolInvocation,
-        str,
-        ToolCallReconciliationOutcome,
-        str,
-        ToolResult | None,
-    ],
+    [RunState, StoredToolInvocation, str, ToolCallReconciliationOutcome, str, ToolResult | None],
     bool,
 ]
 
@@ -73,9 +58,7 @@ class RecoveryCoordinator:
             raise TypeError("planner 必须是 RecoveryPlanner 实例")
         if clock is not None and not callable(clock):
             raise TypeError("clock 必须可调用")
-        if reconciliation_authorizer is not None and not callable(
-            reconciliation_authorizer
-        ):
+        if reconciliation_authorizer is not None and not callable(reconciliation_authorizer):
             raise TypeError("reconciliation_authorizer 必须可调用")
 
         self._runtime_store = runtime_store
@@ -132,10 +115,7 @@ class RecoveryCoordinator:
         invocation = self._runtime_store.get_tool_invocation(run_id, tool_call_id)
         if invocation is None:
             raise ToolInvocationConflictError("待人工核对的工具调用记录不存在")
-        if (
-            invocation.status != ToolInvocationStatus.EXECUTING
-            or invocation.replay_safe
-        ):
+        if invocation.status != ToolInvocationStatus.EXECUTING or invocation.replay_safe:
             raise ToolInvocationConflictError(
                 "只有结果未知且未声明 replay_safe 的 executing 调用才能人工核对"
             )
@@ -157,12 +137,7 @@ class RecoveryCoordinator:
             raise PermissionError("未配置人工对账授权策略，默认拒绝")
         try:
             allowed = self._reconciliation_authorizer(
-                state,
-                invocation,
-                reviewer_id,
-                outcome,
-                evidence_summary,
-                result,
+                state, invocation, reviewer_id, outcome, evidence_summary, result
             )
         except Exception:
             raise PermissionError("人工对账授权检查失败，已拒绝操作") from None
@@ -207,9 +182,7 @@ class RecoveryCoordinator:
             ),
         )
         committed_state, _, _ = self._runtime_store.commit_run_update(
-            queued_state,
-            expected_revision=state.revision,
-            events=(event,),
+            queued_state, expected_revision=state.revision, events=(event,)
         )
         return committed_state
 
@@ -231,28 +204,17 @@ class RecoveryCoordinator:
 
     def _build_plan(self, state: RunState) -> RecoveryPlan:
         """读取同一运行的消息、完整会话历史和调用日志，生成纯恢复计划。"""
-        run_messages = self._list_messages(
-            state.session_id,
-            run_id=state.run_id,
-        )
+        run_messages = self._list_messages(state.session_id, run_id=state.run_id)
         session_messages = self._list_messages(
-            state.session_id,
-            through_sequence=state.message_cursor,
+            state.session_id, through_sequence=state.message_cursor
         )
         invocations = self._runtime_store.list_tool_invocations(state.run_id)
         return self._planner.plan(
-            state,
-            run_messages,
-            invocations,
-            session_messages=session_messages,
+            state, run_messages, invocations, session_messages=session_messages
         )
 
     def _list_messages(
-        self,
-        session_id: UUID,
-        *,
-        run_id: UUID | None = None,
-        through_sequence: int | None = None,
+        self, session_id: UUID, *, run_id: UUID | None = None, through_sequence: int | None = None
     ) -> tuple[StoredMessage, ...]:
         """分页读取消息，避免恢复时受单页数量上限影响。"""
         messages: list[StoredMessage] = []

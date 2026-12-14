@@ -1,34 +1,12 @@
 """定义不可变工具描述，并管理运行时可用的工具集合。"""
 
 from collections.abc import Iterable, Mapping
-from math import isfinite
-from types import MappingProxyType
-from typing import Any
 
 from pydantic import Field, JsonValue, field_serializer, field_validator
 
+from forge._json import freeze_json, thaw_json
 from forge.base import ImmutableModel
 from forge.validation import validate_non_blank, validate_trimmed_name
-
-
-def _freeze_json(value: Any) -> Any:
-    """递归冻结 JSON 对象，并拒绝 JSON 不支持的非有限浮点数。"""
-    if isinstance(value, Mapping):
-        return MappingProxyType({key: _freeze_json(item) for key, item in value.items()})
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item) for item in value)
-    if isinstance(value, float) and not isfinite(value):
-        raise ValueError("JSON Schema 中的浮点数必须是有限值")
-    return value
-
-
-def _thaw_json(value: Any) -> Any:
-    """将内部不可变 JSON 容器转换为可独立修改的字典和列表。"""
-    if isinstance(value, Mapping):
-        return {key: _thaw_json(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list)):
-        return [_thaw_json(item) for item in value]
-    return value
 
 
 class ToolDefinition(ImmutableModel):
@@ -40,22 +18,14 @@ class ToolDefinition(ImmutableModel):
     """
 
     name: str = Field(
-        min_length=1,
-        max_length=256,
-        description="工具注册名称，必须唯一且不能包含首尾空白",
+        min_length=1, max_length=256, description="工具注册名称，必须唯一且不能包含首尾空白"
     )
-    description: str = Field(
-        min_length=1,
-        max_length=4000,
-        description="向模型说明工具用途的文本",
-    )
+    description: str = Field(min_length=1, max_length=4000, description="向模型说明工具用途的文本")
     parameters: Mapping[str, JsonValue] = Field(
-        description="根类型为 object 的 JSON Schema 参数定义",
+        description="根类型为 object 的 JSON Schema 参数定义"
     )
     read_only: bool = Field(
-        default=False,
-        strict=True,
-        description="工具是否明确无副作用，可与其他只读工具并发执行",
+        default=False, strict=True, description="工具是否明确无副作用，可与其他只读工具并发执行"
     )
     replay_safe: bool = Field(
         default=False,
@@ -78,8 +48,7 @@ class ToolDefinition(ImmutableModel):
     @field_validator("parameters", mode="after")
     @classmethod
     def validate_and_freeze_parameters(
-        cls,
-        value: Mapping[str, JsonValue],
+        cls, value: Mapping[str, JsonValue]
     ) -> Mapping[str, JsonValue]:
         """校验函数参数 Schema 的基础结构，再递归冻结全部嵌套值。"""
         if value.get("type") != "object":
@@ -104,20 +73,16 @@ class ToolDefinition(ImmutableModel):
 
         additional_properties = value.get("additionalProperties")
         if additional_properties is not None and not isinstance(
-            additional_properties,
-            (bool, Mapping),
+            additional_properties, (bool, Mapping)
         ):
             raise ValueError("JSON Schema 的 additionalProperties 必须是布尔值或对象")
 
-        return _freeze_json(value)
+        return freeze_json(value, "JSON Schema ")
 
     @field_serializer("parameters", return_type=dict[str, JsonValue])
-    def serialize_parameters(
-        self,
-        value: Mapping[str, JsonValue],
-    ) -> dict[str, JsonValue]:
+    def serialize_parameters(self, value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
         """序列化时输出标准 JSON 容器，不暴露内部不可变对象。"""
-        return _thaw_json(value)
+        return thaw_json(value)
 
 
 class ToolRegistryError(Exception):
@@ -183,7 +148,7 @@ class ToolRegistry:
             {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": _thaw_json(tool.parameters),
+                "parameters": thaw_json(tool.parameters),
             }
             for tool in self._tools.values()
         )

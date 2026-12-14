@@ -51,10 +51,7 @@ class WorkerLeaseReaper:
     def reap_once(self) -> tuple[RunState, ...]:
         """执行一轮失联任务扫描；状态和中断事件由仓储原子提交。"""
         timestamp = normalize_utc_timestamp(self._clock(), "clock")
-        return self._runtime_store.reap_expired_runs(
-            now=timestamp,
-            limit=self._batch_size,
-        )
+        return self._runtime_store.reap_expired_runs(now=timestamp, limit=self._batch_size)
 
     async def run(self, stop_event: asyncio.Event) -> None:
         """持续扫描，直到 stop_event 被设置；取消 Task 也会立即退出。"""
@@ -63,9 +60,6 @@ class WorkerLeaseReaper:
         while not stop_event.is_set():
             self.reap_once()
             try:
-                await asyncio.wait_for(
-                    stop_event.wait(),
-                    timeout=self._interval_seconds,
-                )
+                await asyncio.wait_for(stop_event.wait(), timeout=self._interval_seconds)
             except TimeoutError:
                 continue
