@@ -34,7 +34,8 @@
 - [x] 将 WorkspaceFileReader 接入 ToolDispatcher，提供 `workspace.read_file` UTF-8 只读工具；工作区 ID 与相对路径均经 JSON Schema 和读取器双重校验，授权仍由 ToolDispatcher 策略回调决定。
 - [x] 增加基于目录文件描述符的只读字面文本搜索工具；限制目录深度、目录项数量、文件数量、单文件/总扫描字节数和结果数，并排除常见凭据与生成目录。
 - [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
-- [ ] 文件写入、补丁应用与变更审查。
+- [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
+- [ ] 补丁应用、变更审查与工作区持久化登记。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
 - [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
@@ -75,7 +76,7 @@
 - [x] 增加 Worker 心跳、租约冲突、fencing、过期回收和 SQLite 重启后完整恢复集成测试。
 - [x] 建立 FastAPI 应用工厂与 lifespan，启动时打开 SQLite 仓储并运行 WorkerLeaseReaper，关闭时先停止回收循环再关闭数据库。
 - [x] 实现默认拒绝、可注入授权策略的工具结果人工对账服务，支持确认未执行/成功/失败，并原子持久化 ToolResult、tool 消息、RunState、审计事件和 Outbox。
-- [x] 将审批账本接入 AgentRuntime，实现自动创建审批请求、暂停运行、用户批准/拒绝及原始调用批次安全恢复；宿主仍需提供审批 API/UI 和身份认证。
+- [x] 将审批账本接入 AgentRuntime，实现自动创建审批请求、暂停运行、用户批准/拒绝及原始调用批次安全恢复；审批查询/决策 API 已提供宿主认证/授权注入点。
 - [x] 将最终回答消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交，并增加事务中断回滚、进程提交后崩溃及 SQLite 重启恢复集成测试。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
@@ -84,7 +85,7 @@
 - [ ] 会话与运行任务 API 接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制；当前审批 API 仅提供宿主注入认证/授权接口。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复、旧 Worker 写入阻断，以及最终回答事务提交前回滚和提交后进程崩溃恢复。最终 assistant 消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交。FastAPI lifespan 已负责启动和关闭 WorkerLeaseReaper；审批流程已接入 AgentRuntime，审批查询与决策 API 已提供宿主认证/授权注入点；宿主仍需接入真实身份认证、Host/Origin 防护和审批 UI。人工对账服务也仍需接入宿主身份认证、UI/API，会话/运行任务 API 和 SSE 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复、旧 Worker 写入阻断，以及最终回答事务提交前回滚和提交后进程崩溃恢复。最终 assistant 消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交。FastAPI lifespan 已负责启动和关闭 WorkerLeaseReaper；审批流程和宿主注入认证/授权的审批查询/决策 API 已接通；宿主仍需接入真实身份认证、Host/Origin 防护和审批 UI。人工对账服务也仍需接入宿主身份认证、UI/API，会话/运行任务 API 和 SSE 尚未实现。
 
 ## 阶段 4：Web 应用
 
