@@ -1964,6 +1964,8 @@ class SQLiteRuntimeStore:
         events: Iterable[RuntimeEventDraft] = (),
         tool_invocations: Iterable[ToolInvocationDraft] = (),
         tool_invocation_results: Iterable[ToolInvocationResultDraft] = (),
+        tool_approvals: Iterable[ToolApprovalDraft] = (),
+        tool_approval_resolutions: Iterable[ToolApprovalResolutionDraft] = (),
         expected_session_sequence: int | None = None,
         lease_token: UUID | None = None,
         lease_at: datetime | None = None,
@@ -1978,6 +1980,8 @@ class SQLiteRuntimeStore:
         event_items = tuple(events)
         invocation_items = tuple(tool_invocations)
         invocation_result_items = tuple(tool_invocation_results)
+        approval_items = tuple(tool_approvals)
+        approval_resolution_items = tuple(tool_approval_resolutions)
         if any(not isinstance(message, Message) for message in message_items):
             raise TypeError("messages 中的每一项都必须是 Message")
         self._validate_unique_message_ids(message_items)
@@ -1999,6 +2003,23 @@ class SQLiteRuntimeStore:
             raise TypeError(
                 "tool_invocation_results 中的每一项都必须是 ToolInvocationResultDraft"
             )
+        if any(not isinstance(item, ToolApprovalDraft) for item in approval_items):
+            raise TypeError("tool_approvals 中的每一项都必须是 ToolApprovalDraft")
+        if any(
+            not isinstance(item, ToolApprovalResolutionDraft)
+            for item in approval_resolution_items
+        ):
+            raise TypeError(
+                "tool_approval_resolutions 中的每一项都必须是 ToolApprovalResolutionDraft"
+            )
+        approval_ids = [item.approval_id for item in approval_items]
+        resolution_ids = [item.approval_id for item in approval_resolution_items]
+        if len(approval_ids) != len(set(approval_ids)):
+            raise ValueError("同一事务不能创建重复的审批请求")
+        if len(resolution_ids) != len(set(resolution_ids)):
+            raise ValueError("同一事务不能重复处理同一个审批请求")
+        if set(approval_ids) & set(resolution_ids):
+            raise ValueError("同一事务不能同时创建和处理同一个审批请求")
         draft_ids = [item.tool_call_id for item in invocation_items]
         draft_positions = [
             (item.assistant_message_id, item.call_index)
@@ -2054,6 +2075,17 @@ class SQLiteRuntimeStore:
                 connection,
                 state.run_id,
                 invocation_items,
+            )
+            self._insert_tool_approvals_in_transaction(
+                connection,
+                state,
+                approval_items,
+            )
+            self._resolve_tool_approvals_in_transaction(
+                connection,
+                previous_state,
+                state,
+                approval_resolution_items,
             )
             self._complete_tool_invocations_in_transaction(
                 connection,
