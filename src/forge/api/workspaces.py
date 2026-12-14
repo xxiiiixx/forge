@@ -60,6 +60,8 @@ class WorkspaceRegistrationRequest(ImmutableModel):
             ord(character) < 32 or ord(character) == 127 for character in value
         ):
             raise ValueError("root_path 不能为空或包含控制字符")
+        if not Path(value).expanduser().is_absolute():
+            raise ValueError("root_path 必须是绝对路径")
         return value
 
 
