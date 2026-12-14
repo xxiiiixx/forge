@@ -108,9 +108,9 @@
 
 ## 最近一次验证
 
-- 对应提交：`04cb7bfd`（Worker 租约、心跳、fencing 与失联恢复）
-- GitHub Actions：Push #49268695017
-- pytest：`438 passed`
+- 对应合并提交：`808d4ce`（PR #22：Worker 租约、心跳、fencing 与失联恢复）
+- GitHub Actions：main Push #49269978099
+- pytest：`439 passed`
 - Ruff：通过
 - Python compileall：通过
 - 本次验证覆盖 Worker schema version 3 迁移、心跳续租、重复认领冲突、过期 token 拒绝、运行 fencing、失联回收、后台回收循环，以及 SQLite 重启后的 AgentRuntime 恢复。
