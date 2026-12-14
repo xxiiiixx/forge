@@ -576,9 +576,9 @@ class SQLiteRuntimeStore:
                              AND finished_at IS NULL AND result_message_id IS NULL
                              AND result_json IS NULL)
                             OR
-                            (status = 'not_executed' AND started_at IS NOT NULL
-                             AND finished_at IS NOT NULL AND result_message_id IS NULL
-                             AND result_json IS NULL)
+                            (status = 'not_executed' AND replay_safe = 0
+                             AND started_at IS NOT NULL AND finished_at IS NOT NULL
+                             AND result_message_id IS NULL AND result_json IS NULL)
                             OR
                             (status = 'succeeded' AND started_at IS NOT NULL
                              AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
