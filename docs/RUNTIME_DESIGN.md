@@ -25,6 +25,7 @@
 | WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
 | WorkspaceRegistry / WorkspacePathResolver | 已实现第一版 | `src/forge/workspaces/registry.py`；进程内登记目录、规范化根路径并校验跨平台相对路径 |
 | WorkspaceFileReader | 已实现第一版 | `src/forge/workspaces/file_access.py`；通过 dirfd/O_NOFOLLOW 读取普通文件，拒绝符号链接/特殊文件并限制读取字节数 |
+| Workspace read tool | 已实现第一版 | `src/forge/workspaces/tools.py`；注册 `workspace.read_file`，通过 ToolDispatcher 授权、参数校验、超时与输出限制执行 |
 | FastAPI 应用入口 | 已实现第一版 | `src/forge/api/app.py`；应用 lifespan 打开/关闭 SQLite 仓储，并管理 WorkerLeaseReaper 后台 Task |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 

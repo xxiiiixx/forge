@@ -19,8 +19,15 @@ from forge.workspaces.registry import (
     WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
 )
+from forge.workspaces.tools import (
+    WORKSPACE_READ_FILE,
+    WORKSPACE_READ_FILE_DEFINITION,
+    create_workspace_read_handlers,
+)
 
 __all__ = [
+    "WORKSPACE_READ_FILE",
+    "WORKSPACE_READ_FILE_DEFINITION",
     "Workspace",
     "WorkspaceConflictError",
     "WorkspaceError",
@@ -36,4 +43,5 @@ __all__ = [
     "WorkspaceRootUnavailableError",
     "WorkspaceSecureOpenUnavailableError",
     "WorkspaceSpecialFileError",
+    "create_workspace_read_handlers",
 ]
