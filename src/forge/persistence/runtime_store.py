@@ -1876,7 +1876,7 @@ class SQLiteRuntimeStore:
                     draft.arguments_sha256,
                     int(draft.replay_safe),
                     ToolInvocationStatus.PREPARED.value,
-                    draft.created_at.isoformat(),
+                    draft.created_at.isoformat(timespec="microseconds"),
                 ),
             )
 
@@ -2003,7 +2003,7 @@ class SQLiteRuntimeStore:
                 """,
                 (
                     ToolApprovalStatus(draft.outcome.value).value,
-                    draft.resolved_at.isoformat(),
+                    draft.resolved_at.isoformat(timespec="microseconds"),
                     draft.reviewer_id,
                     str(draft.approval_id),
                     ToolApprovalStatus.PENDING.value,
@@ -2399,6 +2399,18 @@ class SQLiteRuntimeStore:
                 approval_resolution_items,
                 approval_resolved_events,
             )
+            pending_approval_rows = connection.execute(
+                """
+                SELECT tool_call_id FROM tool_approvals
+                WHERE run_id = ? AND status = ?
+                """,
+                (str(state.run_id), ToolApprovalStatus.PENDING.value),
+            ).fetchall()
+            stored_pending_call_ids = {UUID(row["tool_call_id"]) for row in pending_approval_rows}
+            if stored_pending_call_ids != set(state.pending_approvals):
+                raise ToolApprovalConflictError(
+                    "RunState.pending_approvals 必须与 SQLite 中的 pending 审批记录完全一致"
+                )
             self._complete_tool_invocations_in_transaction(
                 connection,
                 state.run_id,
