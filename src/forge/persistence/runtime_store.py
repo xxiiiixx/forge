@@ -580,11 +580,19 @@ class SQLiteRuntimeStore:
         *,
         lease_seconds: float = 30.0,
         now: datetime | None = None,
+        run_id: UUID | None = None,
+        run_lease_token: UUID | None = None,
     ) -> WorkerLease:
-        """续租 Worker，并同步延长其全部运行租约；过期 token 不可复活。"""
+        """续租 Worker 和其运行租约；可选验证当前任务仍由该租约持有。"""
         worker_id = self._validate_worker_id(worker_id)
         if not isinstance(lease_token, UUID):
             raise TypeError("lease_token 必须是 UUID")
+        if (run_id is None) != (run_lease_token is None):
+            raise ValueError("run_id 和 run_lease_token 必须同时提供")
+        if run_id is not None and (
+            not isinstance(run_id, UUID) or not isinstance(run_lease_token, UUID)
+        ):
+            raise TypeError("run_id 和 run_lease_token 必须是 UUID")
         duration = self._validate_lease_seconds(lease_seconds)
         timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
         expires_at = timestamp + timedelta(seconds=duration)
@@ -614,6 +622,16 @@ class SQLiteRuntimeStore:
                 """,
                 (timestamp_text, expires_text, worker_id, str(lease_token)),
             )
+            if run_id is not None:
+                run_row = self._get_run_row(connection, run_id)
+                if run_row is None or run_row["status"] != RunStatus.RUNNING.value:
+                    raise RunLeaseLostError(f"run_id={run_id} 已不处于 running 状态")
+                self._check_run_lease_in_transaction(
+                    connection,
+                    run_id,
+                    run_lease_token,
+                    at=timestamp,
+                )
             row = connection.execute(
                 "SELECT registered_at FROM runtime_workers WHERE worker_id = ?",
                 (worker_id,),
