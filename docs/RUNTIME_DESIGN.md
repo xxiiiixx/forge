@@ -11,20 +11,21 @@
 | 消息、工具调用、模型响应、运行状态与预算模型 | 已实现 | `src/forge/models/` |
 | RuntimeEvent 与事件载荷协议 | 已实现 | `src/forge/events/runtime_event.py` |
 | ModelAdapter 协议 | 已实现 | `src/forge/runtime/model_adapter.py`；没有真实供应商适配器 |
-| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；可选注入 RuntimeStore 原子持久化执行过程，并通过 resume() 消费恢复计划 |
+| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；持久化运行自动认领运行租约、维持 Worker 心跳，并在状态与工具执行边界验证 fencing token |
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
 | ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
-| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用执行日志和安全重放开始记录 |
+| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、Worker/Run 双层租约、心跳续租、fencing 与失联任务回收 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
 | RecoveryCoordinator | 已实现 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并支持接管此前已恢复的 queued 任务 |
 | AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
+| WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
-当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。恢复集成测试已覆盖 SQLite 重启后的 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断及重新入队后的幂等接管；端到端测试目录仍只有占位文件。
+当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。恢复集成测试已覆盖 SQLite 重启后的工具恢复；Worker 租约测试覆盖心跳续租、fencing、过期回收、后台扫描，以及失联任务重新进入 AgentRuntime.resume() 的完整链路；端到端测试目录仍只有占位文件。
 
 ## 1. 设计目标
 
@@ -408,8 +409,9 @@ result = await runtime.run(state, messages)
 - interrupted -> queued 和 queued -> running 均通过 revision CAS 提交状态与生命周期事件；已重新入队任务可在运行时接管前再次启动时幂等接管。
 - 只把新运行的最新 user 消息作为新输入写入会话仓储；更早上下文只参与首次模型请求，不会重复归属到本次运行。
 
-AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次执行，replay_safe executing 调用在重新验证当前注册策略后安全重放，succeeded / failed 调用复用已持久化结果。重放开始会再次写入 TOOL_CALL_STARTED 事件；结果、tool 消息、计数和完成事件仍原子提交。manual_review 会阻止自动恢复，运行保持 interrupted。已覆盖 SQLite 文件关闭后重新打开的恢复集成测试。
-当前尚未实现硬崩溃 Worker 租约/心跳检测：如果 SIGKILL 或断电发生在运行状态仍为 running 时，系统还没有机制自动将其转换为 interrupted。也未实现人工对账工作流、SSE 事件发布和 API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次执行，replay_safe executing 调用在重新验证当前注册策略后安全重放，succeeded / failed 调用复用已持久化结果。重放开始会再次写入 TOOL_CALL_STARTED 事件；结果、tool 消息、计数和完成事件仍原子提交。manual_review 会阻止自动恢复，运行保持 interrupted。
+AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
+WorkerLeaseReaper 可由宿主应用作为后台 asyncio Task 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前没有 API/Worker 应用入口，因此后台循环仍需未来宿主负责启动和停止。也未实现人工对账工作流、SSE 事件发布和 API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -575,12 +577,28 @@ Outbox Publisher 的工作流程：
 - `runtime_runs` 以 `run_id` 为主键保存 RunState JSON、revision、session_id 和状态索引字段。
 - `session_messages` 使用 `(session_id, sequence)` 作为会话内主键，并对全局 `message_id` 建唯一约束；每条消息同时记录所属 run_id。
 - `tool_invocations` 以 `(run_id, tool_call_id)` 为主键，并以 assistant 消息序号和 `call_index` 保留原始调用顺序；外键关联 assistant 请求消息和最终 tool 结果消息，保存参数摘要、重放策略、阶段时间及结构化 ToolResult。
+- `runtime_workers` 以 `worker_id` 为主键保存 Worker fencing token、注册时间、最近心跳和租约过期时间。
+- `runtime_run_leases` 以 `run_id` 为主键保存当前 Worker、Worker token、Run token、generation、认领时间、心跳时间和租约过期时间。
 - `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
 - `append_messages` 在 `BEGIN IMMEDIATE` 事务中分配连续会话序号；可传入 `expected_session_sequence` 拒绝过期写入。相同 message_id 和相同内容的重试返回原记录，不重复插入；内容或归属不同则冲突。
 - `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。任何一步失败都会整体回滚。
 - `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
 
 单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
+
+#### Worker 租约、心跳与 fencing
+
+RuntimeStore schema version 3 增加 Worker 与运行租约表。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
+
+- `register_worker` 创建 Worker 租约。相同 worker_id 在租约有效时不能被第二个进程注册；过期后重新注册会轮换 Worker token。
+- `claim_run` 只允许有效 Worker 认领 queued 任务，并为每次认领生成独立 Run token 和递增 generation。已有有效租约时拒绝第二个 Worker。
+- `heartbeat_worker` 只有在当前 Worker token 匹配且租约尚未过期时才续租，并同步续租该 Worker 当前所有 running 任务。过期租约不能通过迟到心跳复活。
+- AgentRuntime 在每个持久化运行期间启动心跳协程。心跳丢失时取消当前执行；所有状态提交和工具执行开始标记都会在 SQLite 写事务内验证 Worker token、Run token 与租约有效期，形成 fencing 边界。
+- `release_run_lease` 只允许非 running 状态释放租约，并保留 generation 历史；下一次认领会递增 generation。终态和 interrupted 状态不会被心跳重新续租。
+- `reap_expired_runs` 在一个事务中扫描租约过期、Worker token 已轮换或缺少租约的 running 任务，将其迁移为 interrupted，并追加 RUN_INTERRUPTED 事件和 Outbox。扫描不会修改 queued、waiting_for_approval 或 waiting_for_input 任务。
+- `WorkerLeaseReaper.run(stop_event)` 提供周期扫描后台循环。当前没有 API/Worker 应用入口，宿主进程需要负责创建该后台 Task，并在关闭时设置 stop_event。
+
+租约提供的是数据库写入 fencing 和失联检测，不代表外部工具副作用 exactly-once。若旧 Worker 已经向外部系统发送请求，租约过期无法撤销该请求；未知结果仍按既有 replay_safe / manual_review 规则处理。
 
 ### 8.5 SSE 断线续传
 
@@ -642,7 +660,7 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
 - 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
-- 对 SIGKILL、断电等硬崩溃，未来由 Worker 租约/心跳检测将过期的 `running` 标记为 `interrupted`；该检测尚未实现。当前只有已持久化为 `interrupted` 的运行才能进入自动恢复流程。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
+- WorkerLeaseReaper 根据 Worker 心跳、Run 租约过期或 fencing token 失效，将失联的 `running` 标记为 `interrupted`；宿主应用必须启动回收后台循环。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
 - `RecoveryPlanner` 已提供纯恢复决策：校验消息与工具记录关联、参数摘要、结果消息、运行计数和可验证预算，并区分 `execute`、`replay`、`reuse_result` 与 `manual_review`；Planner 不执行任何副作用。
 - RecoveryCoordinator 已读取完整快照、调用 Planner，并仅在 ResumeValidation 全部通过后调用 RunState.resume()，再以 revision CAS 将任务和 RUN_STATUS_CHANGED 事件原子提交。它只负责安全重新入队；AgentRuntime.resume() 负责接管任务并消费恢复动作。
@@ -652,6 +670,6 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 ## 12. 测试策略
 
-当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore 和 RuntimeStore。`tests/integration/` 已增加 SQLite 重启恢复用例；`tests/e2e/` 仍只有目录占位文件。
+当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策，以及 EventStore / RuntimeStore 的事务和并发行为。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断和重新入队后的幂等接管。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务和 Worker 租约 fencing。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
