@@ -76,15 +76,15 @@ class AgentRunResult(ImmutableModel):
 
 
 class AgentRuntime:
-    """执行模型与工具交替的最小 Agent 循环。
+    """执行模型与工具交替的最小 Agent 循环，并消费经过校验的恢复计划。
 
     未配置 runtime_store 时，运行状态和消息仅保存在内存中。配置
     SQLiteRuntimeStore 后，运行开始、模型响应、工具结果和终态都会与事件
-    在同一个 SQLite 事务中提交。当前持久化入口只接受 queued 状态；从
-    running/interrupted 状态恢复需要后续专用恢复协调器。
+    在同一个 SQLite 事务中提交。新任务通过 run() 启动；已持久化中断任务
+    必须通过 resume()，由 RecoveryCoordinator 校验后再恢复执行。
 
-    持久化模式只把本次运行最新的 user 消息作为新输入写入会话仓储。
-    调用方提供的更早消息仍作为模型上下文使用，不会被重复归属到本次运行。
+    持久化模式只把新运行最新的 user 消息作为新输入写入会话仓储。
+    恢复模式则按 message_cursor 重建完整会话历史，不重复写入旧消息。
     """
 
     def __init__(
@@ -122,11 +122,11 @@ class AgentRuntime:
         *,
         _recovery_plan: RecoveryPlan | None = None,
     ) -> AgentRunResult:
-        """从用户消息开始执行，直到最终回答或明确的失败状态。
+        """执行新任务，或由内部恢复入口传入已验证的恢复计划。
 
-        输入消息必须以 user 消息结束。queued 任务会迁移为 running；
-        内存模式也允许调用方传入已经 running 的状态。持久化模式当前只接受
-        queued 状态，避免把尚未实现的进程恢复误当作普通续跑。
+        新任务输入必须以 user 消息结束。持久化新任务只接受 queued；
+        恢复任务由 resume() 重建历史并提供匹配当前状态 revision 的计划。
+        内存模式仍允许调用方传入已经 running 的状态。
         """
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
