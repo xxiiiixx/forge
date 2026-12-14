@@ -1,10 +1,11 @@
 """基于目录文件描述符的只读工作区文件访问。"""
 
+import hashlib
 import os
 import re
 import stat
 from os import PathLike
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field
 
@@ -298,6 +299,285 @@ class WorkspaceFileReader:
             raise WorkspaceRootUnavailableError(
                 "工作区根目录组件不可访问或已被符号链接替换"
             ) from error
+
+
+class WorkspaceFileExistsError(WorkspacePathError):
+    """目标文件已存在，而调用方未显式允许覆盖。"""
+
+
+class WorkspaceWriteTooLargeError(WorkspaceFileTooLargeError):
+    """写入内容超过写入器配置的最大字节数。"""
+
+
+class WorkspaceWriteResult(ImmutableModel):
+    """一次原子工作区文件写入的审计摘要。"""
+
+    path: str = Field(min_length=1, description="工作区内相对文件路径")
+    bytes_written: int = Field(ge=0, strict=True, description="写入的 UTF-8 字节数")
+    sha256: str = Field(pattern="^[0-9a-f]{64}$", description="写入内容的 SHA-256")
+    created: bool = Field(description="是否创建了新文件")
+
+
+class WorkspaceFileWriter:
+    """通过目录文件描述符在授权工作区内原子创建或替换普通文件。
+
+    父目录逐级使用 O_NOFOLLOW 打开；内容先写入同目录下的独占临时文件，
+    fsync 后再原子链接/替换目标。不会创建父目录，也不会跟随目标符号链接。
+    与读取器相同，可移植 dirfd 方案仍要求工作区目录不被不可信进程并发重命名。
+    """
+
+    _DEFAULT_MAX_WRITE_BYTES = 1_048_576
+    _MAX_CONFIGURED_WRITE_BYTES = 16 * 1_048_576
+
+    def __init__(
+        self,
+        registry: WorkspaceRegistry,
+        *,
+        max_write_bytes: int = _DEFAULT_MAX_WRITE_BYTES,
+    ) -> None:
+        if not isinstance(registry, WorkspaceRegistry):
+            raise TypeError("registry 必须是 WorkspaceRegistry 实例")
+        if (
+            isinstance(max_write_bytes, bool)
+            or not isinstance(max_write_bytes, int)
+            or not 1 <= max_write_bytes <= self._MAX_CONFIGURED_WRITE_BYTES
+        ):
+            raise ValueError(
+                f"max_write_bytes 必须在 1 到 {self._MAX_CONFIGURED_WRITE_BYTES} 之间"
+            )
+        self._registry = registry
+        self._max_write_bytes = max_write_bytes
+
+    @property
+    def max_write_bytes(self) -> int:
+        """返回单次写入允许的最大字节数。"""
+        return self._max_write_bytes
+
+    def write_text(
+        self,
+        workspace_id: UUID,
+        relative_path: str | PathLike[str],
+        content: str,
+        *,
+        overwrite: bool = False,
+    ) -> WorkspaceWriteResult:
+        """以 UTF-8 编码原子写入文本文件；覆盖必须由调用方显式确认。"""
+        if not isinstance(content, str):
+            raise TypeError("content 必须是文本")
+        try:
+            encoded = content.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise WorkspaceFileDecodeError("写入内容不能编码为 UTF-8") from error
+        return self.write_bytes(
+            workspace_id,
+            relative_path,
+            encoded,
+            overwrite=overwrite,
+        )
+
+    def write_bytes(
+        self,
+        workspace_id: UUID,
+        relative_path: str | PathLike[str],
+        content: bytes,
+        *,
+        overwrite: bool = False,
+    ) -> WorkspaceWriteResult:
+        """原子写入普通文件；拒绝越界路径、敏感路径、符号链接和特殊文件。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        if not isinstance(content, bytes):
+            raise TypeError("content 必须是 bytes")
+        if not isinstance(overwrite, bool):
+            raise TypeError("overwrite 必须是布尔值")
+        if len(content) > self._max_write_bytes:
+            raise WorkspaceWriteTooLargeError("写入内容超过允许的最大字节数")
+
+        parts = WorkspacePathResolver.relative_parts(relative_path)
+        if not parts:
+            raise WorkspacePathError("必须指定工作区内的普通文件路径")
+        if any(WorkspaceCodeSearcher._is_ignored_directory(part) for part in parts[:-1]):
+            raise WorkspacePathError("拒绝写入依赖、构建、版本控制或凭据目录")
+        if WorkspaceCodeSearcher._is_ignored_file(parts[-1]):
+            raise WorkspacePathError("拒绝写入常见凭据或私钥文件")
+
+        with self._registry.access(workspace_id) as workspace:
+            return self._write_registered_file(workspace, parts, content, overwrite)
+
+    def _write_registered_file(
+        self,
+        workspace: Workspace,
+        parts: tuple[str, ...],
+        content: bytes,
+        overwrite: bool,
+    ) -> WorkspaceWriteResult:
+        """使用目录 fd 安全遍历父目录，并在同一目录内原子发布文件。"""
+        WorkspaceFileReader._require_secure_open_support()
+        supports_dir_fd = getattr(os, "supports_dir_fd", set())
+        if (
+            os.unlink not in supports_dir_fd
+            or os.link not in supports_dir_fd
+            or os.replace not in supports_dir_fd
+        ):
+            raise WorkspaceSecureOpenUnavailableError(
+                "当前平台不支持安全的原子工作区写入，已拒绝文件修改"
+            )
+
+        directory_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        temp_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        directory_fds: list[int] = []
+        temp_fd: int | None = None
+        temp_name: str | None = None
+        target_name = parts[-1]
+        created = False
+        try:
+            directory_fds.append(
+                WorkspaceFileReader._open_root_directory(workspace, directory_flags)
+            )
+            for component in parts[:-1]:
+                try:
+                    entry = os.stat(
+                        component,
+                        dir_fd=directory_fds[-1],
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError as error:
+                    raise WorkspaceFileNotFoundError("目标父目录不存在") from error
+                except OSError as error:
+                    raise WorkspacePathError("无法检查目标父目录") from error
+                if not stat.S_ISDIR(entry.st_mode):
+                    raise WorkspacePathError("目标父目录必须是普通目录，不能是符号链接")
+                try:
+                    next_fd = os.open(
+                        component,
+                        directory_flags,
+                        dir_fd=directory_fds[-1],
+                    )
+                except OSError as error:
+                    raise WorkspacePathError("目标父目录无法通过 no-follow 方式打开") from error
+                opened = os.fstat(next_fd)
+                if opened.st_dev != entry.st_dev or opened.st_ino != entry.st_ino:
+                    os.close(next_fd)
+                    raise WorkspacePathError("目标父目录在打开期间发生替换")
+                directory_fds.append(next_fd)
+
+            parent_fd = directory_fds[-1]
+            try:
+                original_entry = os.stat(
+                    target_name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                original_entry = None
+                created = True
+            except OSError as error:
+                raise WorkspacePathError("无法检查目标文件") from error
+
+            if original_entry is not None:
+                if not stat.S_ISREG(original_entry.st_mode):
+                    raise WorkspaceSpecialFileError("只允许替换普通文件")
+                if not overwrite:
+                    raise WorkspaceFileExistsError("目标文件已存在；必须显式允许覆盖")
+
+            temp_name = f".forge-write-{uuid4().hex}.tmp"
+            try:
+                temp_fd = os.open(
+                    temp_name,
+                    temp_flags,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+            except OSError as error:
+                raise WorkspacePathError("无法在目标目录创建独占临时文件") from error
+
+            view = memoryview(content)
+            while view:
+                written = os.write(temp_fd, view)
+                if written <= 0:
+                    raise WorkspaceError("临时文件写入未能取得进展")
+                view = view[written:]
+            os.fsync(temp_fd)
+            temp_metadata = os.fstat(temp_fd)
+            if not stat.S_ISREG(temp_metadata.st_mode) or temp_metadata.st_size != len(content):
+                raise WorkspacePathError("临时文件写入后的文件身份或大小不一致")
+            os.close(temp_fd)
+            temp_fd = None
+
+            # 二次检查目标身份，避免覆盖在检查期间被替换的路径项。
+            try:
+                current_entry = os.stat(
+                    target_name,
+                    dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError:
+                current_entry = None
+            if original_entry is None:
+                if current_entry is not None:
+                    raise WorkspaceFileExistsError("目标文件在写入期间被其他进程创建")
+            elif (
+                current_entry is None
+                or current_entry.st_dev != original_entry.st_dev
+                or current_entry.st_ino != original_entry.st_ino
+                or not stat.S_ISREG(current_entry.st_mode)
+            ):
+                raise WorkspacePathError("目标文件在写入期间发生替换")
+
+            if overwrite:
+                os.replace(
+                    temp_name,
+                    target_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+            else:
+                # 同目录硬链接是原子的 no-replace 发布；若目标刚被创建则失败。
+                try:
+                    os.link(
+                        temp_name,
+                        target_name,
+                        src_dir_fd=parent_fd,
+                        dst_dir_fd=parent_fd,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError as error:
+                    raise WorkspaceFileExistsError("目标文件在写入期间被其他进程创建") from error
+                os.unlink(temp_name, dir_fd=parent_fd)
+            temp_name = None
+            os.fsync(parent_fd)
+
+            return WorkspaceWriteResult(
+                path="/".join(parts),
+                bytes_written=len(content),
+                sha256=hashlib.sha256(content).hexdigest(),
+                created=created,
+            )
+        except (WorkspaceError, OSError):
+            raise
+        finally:
+            try:
+                if temp_fd is not None:
+                    os.close(temp_fd)
+                if temp_name is not None and directory_fds:
+                    try:
+                        os.unlink(temp_name, dir_fd=directory_fds[-1])
+                    except FileNotFoundError:
+                        pass
+            finally:
+                for directory_fd in reversed(directory_fds):
+                    os.close(directory_fd)
 
 class WorkspaceCodeSearcher:
     """通过目录文件描述符递归搜索已登记工作区中的 UTF-8 文本文件。
