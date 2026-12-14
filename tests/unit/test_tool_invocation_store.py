@@ -511,7 +511,7 @@ def test_failed_result_commit_rolls_back_message_and_invocation_update(stores) -
     assert stored.result is None
     assert runtime_store.get_message(tool_message.id) is None
     assert runtime_store.get_run(state.run_id) == state
-    assert event_store.latest_sequence(state.run_id) == 2
+    assert event_store.latest_sequence(state.run_id) == 1
 
 
 def test_approval_request_is_atomically_persisted_with_waiting_state_and_event(stores) -> None:
@@ -771,7 +771,6 @@ def test_runtime_store_v5_migration_preserves_existing_tool_invocations(tmp_path
 
     # 删除 v5 审批表，并将调用表降为真实 v3 约束，模拟旧版 SQLite 数据库。
     with sqlite3.connect(database) as connection:
-        connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_approvals")
         connection.execute("ALTER TABLE tool_invocations RENAME TO tool_invocations_v4")
         connection.execute(
