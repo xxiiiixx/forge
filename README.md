@@ -4,7 +4,7 @@
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
 > RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
-> 当前已提供 FastAPI 应用工厂与 `/health` 健康检查，并在应用 lifespan 中启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和第一版安全只读文件读取器：使用目录文件描述符及 O_NOFOLLOW 拒绝符号链接和特殊文件，并限制读取字节数；尚未接入 ToolDispatcher，也没有持久化登记或文件写入。会话和运行任务 API、真实模型供应商、内置编程工具、完整审批与人工对账 UI/API、执行沙箱及 Web 前端仍未实现。RecoveryCoordinator 已提供默认拒绝且可注入授权策略的人工工具结果核对服务；宿主仍需接入真实身份认证与操作界面。
+> 当前已提供 FastAPI 应用工厂与 `/health` 健康检查，并在应用 lifespan 中启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和安全只读文件读取器；`workspace.read_file` 已通过 ToolDispatcher 暴露给模型，仍使用目录文件描述符及 O_NOFOLLOW 拒绝符号链接和特殊文件，并限制读取字节数。代码搜索工具、持久化登记和文件写入尚未实现。会话和运行任务 API、真实模型供应商、内置编程工具、完整审批与人工对账 UI/API、执行沙箱及 Web 前端仍未实现。RecoveryCoordinator 已提供默认拒绝且可注入授权策略的人工工具结果核对服务；宿主仍需接入真实身份认证与操作界面。
 
 ## 项目方向
 
@@ -22,7 +22,7 @@
 | AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；最终回答与 completed 状态及完成事件原子提交 | 没有完整人工审批流程 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
-| WorkspaceRegistry / WorkspaceFileReader | 进程内登记授权目录；跨平台校验路径，并通过 dirfd + O_NOFOLLOW 只读普通文件、限制字节数 | 尚无持久化和 ToolDispatcher 工具接入；不支持符号链接，仍需防护并发目录重命名 |
+| WorkspaceRegistry / WorkspaceFileReader | 进程内登记授权目录；通过 dirfd + O_NOFOLLOW 安全读取普通文件；`workspace.read_file` 已接入 ToolDispatcher，遵循授权回调和输出限制 | 尚无持久化、代码搜索和文件写入；不支持符号链接，仍需防护并发目录重命名 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：提供应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储与 WorkerLeaseReaper | 尚无会话/运行任务 API、身份认证或 SSE endpoint |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 由 FastAPI lifespan 启动和停止；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
@@ -36,7 +36,7 @@
 
 - 真实模型供应商适配器和流式生成。
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
-- WorkspaceFileReader 到 ToolDispatcher 的只读文件工具/代码搜索集成、工作区持久化登记、文件写入与补丁应用，以及完整 PermissionEngine / 用户审批流程。
+- 工作区代码搜索工具、持久化登记、文件写入与补丁应用，以及完整 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
 - 对执行结果未知的非 replay_safe 工具进行人工对账与审批交互。
 - WorkerLeaseReaper 后台循环尚未接入未来 FastAPI/Worker 应用的启动与关闭生命周期。
