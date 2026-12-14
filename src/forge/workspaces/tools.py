@@ -1,6 +1,6 @@
 """将已授权工作区的安全只读文件读取能力注册为模型工具。"""
 
-from collections.abc import Mapping
+from collections.abc import Mapping  # noqa: I001
 from typing import Any
 from uuid import UUID
 
