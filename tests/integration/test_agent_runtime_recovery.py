@@ -659,7 +659,7 @@ async def test_confirmed_not_executed_tool_runs_once_after_recovery(tmp_path) ->
     coordinator = RecoveryCoordinator(
         store,
         clock=lambda: recovery_clock,
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
     )
     reconciled = coordinator.reconcile_tool_call(
         interrupted.run_id,
@@ -729,7 +729,7 @@ async def test_confirmed_success_result_is_reused_without_reexecuting_tool(tmp_p
     coordinator = RecoveryCoordinator(
         store,
         clock=lambda: recovery_clock,
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
     )
     coordinator.reconcile_tool_call(
         interrupted.run_id,
