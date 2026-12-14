@@ -33,7 +33,6 @@ from forge.workspaces import (
     WorkspaceToolset,
 )
 
-NOW = datetime.now(UTC)
 GIT = shutil.which("git")
 
 
@@ -46,6 +45,7 @@ class StubModelAdapter:
 
 def make_running_state() -> RunState:
     """创建可调度工作区工具的运行状态。"""
+    created_at = datetime.now(UTC)
     created_at = datetime.now(UTC)
     queued = RunState(
         session_id=uuid4(),
@@ -77,11 +77,11 @@ def make_executing_call(
             max_concurrent_tools=2,
             max_tool_output_bytes=16_384,
         ),
-        created_at=NOW,
-        updated_at=NOW,
+        created_at=created_at,
+        updated_at=created_at,
     )
     runtime_store.create_run(queued)
-    running = queued.transition(RunStatus.RUNNING, at=NOW + timedelta(seconds=1))
+    running = queued.transition(RunStatus.RUNNING, at=created_at + timedelta(seconds=1))
     running, _, _ = runtime_store.commit_run_update(
         running,
         expected_revision=queued.revision,
@@ -91,16 +91,16 @@ def make_executing_call(
         role=MessageRole.ASSISTANT,
         content=None,
         tool_calls=(call,),
-        created_at=NOW + timedelta(seconds=2),
+        created_at=created_at + timedelta(seconds=2),
     )
     invocation = ToolInvocationDraft.from_call(
         call,
         assistant_message_id=assistant_message.id,
         call_index=0,
         replay_safe=True,
-        created_at=NOW + timedelta(seconds=2),
+        created_at=created_at + timedelta(seconds=2),
     )
-    prepared_state = running.record_tool_calls(1, at=NOW + timedelta(seconds=2))
+    prepared_state = running.record_tool_calls(1, at=created_at + timedelta(seconds=2))
     committed, _, _ = runtime_store.commit_run_update(
         prepared_state,
         expected_revision=running.revision,
@@ -108,7 +108,7 @@ def make_executing_call(
         tool_invocations=(invocation,),
         expected_session_sequence=0,
     )
-    started_at = NOW + timedelta(seconds=3)
+    started_at = created_at + timedelta(seconds=3)
     started_event = RuntimeEventDraft(
         run_id=committed.run_id,
         session_id=committed.session_id,
