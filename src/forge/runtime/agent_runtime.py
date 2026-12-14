@@ -1049,23 +1049,15 @@ class AgentRuntime:
         plan: RecoveryPlan,
         transcript: Sequence[Message],
     ) -> None:
-        """在重新入队前验证动作关联，并确保当前工具策略允许安全重放。"""
+        """在重新入队前验证动作关联，并确保审批凭据不会被自动重放。"""
+        if self._runtime_store is None:
+            raise ValueError("恢复校验必须配置 SQLiteRuntimeStore")
         calls = {
             call.id: call
             for message in transcript
             if message.role == MessageRole.ASSISTANT
             for call in message.tool_calls
         }
-        executable_calls = tuple(
-            calls[action.tool_call_id]
-            for action in plan.actions
-            if action.kind in {RecoveryActionKind.EXECUTE, RecoveryActionKind.REPLAY}
-            and action.tool_call_id in calls
-        )
-        waiting = self._create_tool_approval_requests(state, executable_calls)
-        if waiting is not None:
-            return waiting, transcript, True
-
         for action in plan.actions:
             if action.kind == RecoveryActionKind.REUSE_RESULT:
                 continue
@@ -1085,75 +1077,73 @@ class AgentRuntime:
                     }
                 )
                 raise RecoveryBlockedError(blocked_plan)
+
             approval = self._runtime_store.get_tool_approval_for_call(
                 plan.run_id,
                 action.tool_call_id,
             )
-            if (
-                approval is not None
-                and approval.status == ToolApprovalStatus.APPROVED
-                and approval.consumed_at is not None
-                and action.kind == RecoveryActionKind.REPLAY
-            ):
-                issue = RecoveryIssue(
-                    code="approval_already_consumed",
-                    message="该工具调用的审批凭据已消费，不能在崩溃恢复时自动重放",
-                    tool_call_id=action.tool_call_id,
-                )
-                blocked_plan = plan.model_copy(
-                    update={
-                        "issues": (*plan.issues, issue),
-                        "validation": plan.validation.model_copy(
-                            update={"tool_calls_reconciled": False}
-                        ),
-                    }
-                )
-                raise RecoveryBlockedError(blocked_plan)
-            approval = self._runtime_store.get_tool_approval_for_call(
-                plan.run_id,
-                action.tool_call_id,
+            decision = self._dispatcher.evaluate_permission(
+                self._runtime_store.get_run(plan.run_id),
+                call,
             )
-            if (
-                approval is not None
-                and approval.status == ToolApprovalStatus.APPROVED
-                and approval.consumed_at is not None
-                and action.kind == RecoveryActionKind.REPLAY
-            ):
-                issue = RecoveryIssue(
-                    code="approval_already_consumed",
-                    message="该工具调用的审批凭据已消费，不能在崩溃恢复时自动重放",
-                    tool_call_id=action.tool_call_id,
-                )
-                blocked_plan = plan.model_copy(
-                    update={
-                        "issues": (*plan.issues, issue),
-                        "validation": plan.validation.model_copy(
-                            update={"tool_calls_reconciled": False}
-                        ),
-                    }
-                )
-                raise RecoveryBlockedError(blocked_plan)
-            if action.kind != RecoveryActionKind.REPLAY:
-                continue
-            try:
-                definition = self._dispatcher.registry.get(call.name)
-            except LookupError:
-                continue  # 缺失工具不会执行，Dispatcher 会返回 tool_not_found。
-            if not definition.replay_safe:
-                issue = RecoveryIssue(
-                    code="replay_policy_changed",
-                    message="当前工具注册策略不再允许重放该未完成调用",
-                    tool_call_id=action.tool_call_id,
-                )
-                blocked_plan = plan.model_copy(
-                    update={
-                        "issues": (*plan.issues, issue),
-                        "validation": plan.validation.model_copy(
-                            update={"tool_calls_reconciled": False}
-                        ),
-                    }
-                )
-                raise RecoveryBlockedError(blocked_plan)
+            if action.kind == RecoveryActionKind.REPLAY:
+                if (
+                    decision is not None
+                    and decision.action == PermissionAction.REQUIRE_APPROVAL
+                    and approval is None
+                ):
+                    issue = RecoveryIssue(
+                        code="approval_record_missing",
+                        message="需要审批的执行记录缺少原始审批账本，不能自动重放",
+                        tool_call_id=action.tool_call_id,
+                    )
+                    blocked_plan = plan.model_copy(
+                        update={
+                            "issues": (*plan.issues, issue),
+                            "validation": plan.validation.model_copy(
+                                update={"tool_calls_reconciled": False}
+                            ),
+                        }
+                    )
+                    raise RecoveryBlockedError(blocked_plan)
+                if (
+                    approval is not None
+                    and approval.status == ToolApprovalStatus.APPROVED
+                    and approval.consumed_at is not None
+                ):
+                    issue = RecoveryIssue(
+                        code="approval_already_consumed",
+                        message="该工具调用的审批凭据已消费，不能在崩溃恢复时自动重放",
+                        tool_call_id=action.tool_call_id,
+                    )
+                    blocked_plan = plan.model_copy(
+                        update={
+                            "issues": (*plan.issues, issue),
+                            "validation": plan.validation.model_copy(
+                                update={"tool_calls_reconciled": False}
+                            ),
+                        }
+                    )
+                    raise RecoveryBlockedError(blocked_plan)
+                try:
+                    definition = self._dispatcher.registry.get(call.name)
+                except LookupError:
+                    continue  # 缺失工具不会执行，Dispatcher 会返回 tool_not_found。
+                if not definition.replay_safe:
+                    issue = RecoveryIssue(
+                        code="replay_policy_changed",
+                        message="当前工具注册策略不再允许重放该未完成调用",
+                        tool_call_id=action.tool_call_id,
+                    )
+                    blocked_plan = plan.model_copy(
+                        update={
+                            "issues": (*plan.issues, issue),
+                            "validation": plan.validation.model_copy(
+                                update={"tool_calls_reconciled": False}
+                            ),
+                        }
+                    )
+                    raise RecoveryBlockedError(blocked_plan)
 
     async def _execute_recovery_actions(
         self,
