@@ -74,7 +74,7 @@
 - [ ] FastAPI 项目、会话和运行任务接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复、旧 Worker 写入阻断，以及最终回答事务提交前回滚和提交后进程崩溃恢复。最终 assistant 消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交。尚需将回收器接入未来应用生命周期；人工对账、审批协调、SSE 与 API 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复、旧 Worker 写入阻断，以及最终回答事务提交前回滚和提交后进程崩溃恢复。最终 assistant 消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交。尚需将回收器接入未来应用生命周期；人工对账服务仍需接入宿主身份认证、UI/API 与完整审批流程，SSE 和 API 也尚未实现。
 
 ## 阶段 4：Web 应用
 
@@ -110,12 +110,12 @@
 
 ## 最近一次验证
 
-- 对应合并提交：`ab27793`（PR #24：最终回答原子提交与进程崩溃恢复）
-- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳集成测试时序稳定性）
-- GitHub Actions：main Push #49273498108
-- pytest：`441 passed`
+- 对应合并提交：`0bbd532`（PR #25：工具结果人工对账与审计）
+- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳集成测试时序稳定性）、PR #24（最终回答原子提交与崩溃恢复）
+- GitHub Actions：main Push #49279844499
+- pytest：`451 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次验证覆盖最终回答事务提交前回滚、提交后进程崩溃、SQLite 重启恢复，以及既有 Worker schema version 3 迁移、心跳续租、fencing、失联回收和恢复执行链路。
+- 本次验证覆盖默认拒绝与人工授权、确认未执行/成功/失败后的恢复、有效 Worker 租约阻止人工核对、对账事务回滚、RuntimeStore schema version 3 -> 4 数据迁移，以及最终回答崩溃恢复和 Worker fencing 链路。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
