@@ -392,12 +392,36 @@ class WorkspaceGitInspector:
             WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES
         ):
             raise WorkspaceGitMetadataError("Git 配置文件类型或大小不受支持")
+        config_fd: int | None = None
         try:
-            content = config_path.read_bytes()
+            flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+            config_fd = os.open(config_path, flags)
+            opened = os.fstat(config_fd)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_dev != metadata.st_dev
+                or opened.st_ino != metadata.st_ino
+            ):
+                raise WorkspaceGitMetadataError("Git 配置文件在打开期间发生替换")
+            content_buffer = bytearray()
+            while len(content_buffer) <= WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES:
+                remaining = WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES + 1 - len(
+                    content_buffer
+                )
+                chunk = os.read(config_fd, min(64 * 1_024, remaining))
+                if not chunk:
+                    break
+                content_buffer.extend(chunk)
+            if len(content_buffer) > WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES:
+                raise WorkspaceGitMetadataError("Git 配置文件超过允许的大小")
+            content = bytes(content_buffer)
+        except WorkspaceGitMetadataError:
+            raise
         except OSError as error:
             raise WorkspaceGitMetadataError("无法读取 Git 配置文件") from error
-        if len(content) > WorkspaceGitInspector._MAX_METADATA_CONFIG_BYTES:
-            raise WorkspaceGitMetadataError("Git 配置文件超过允许的大小")
+        finally:
+            if config_fd is not None:
+                os.close(config_fd)
         for line in content.decode("utf-8", errors="replace").splitlines():
             stripped = line.strip()
             if stripped.startswith(("#", ";")):
@@ -424,24 +448,35 @@ class WorkspaceGitInspector:
         while pending:
             directory = pending.pop()
             try:
-                with os.scandir(directory) as iterator:
-                    entries = list(iterator)
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        entries_seen += 1
+                        if entries_seen > self._max_metadata_entries:
+                            raise WorkspaceGitMetadataError(
+                                "Git 元数据目录项超过安全检查上限"
+                            )
+                        try:
+                            metadata = entry.stat(follow_symlinks=False)
+                        except OSError as error:
+                            raise WorkspaceGitMetadataError(
+                                "Git 元数据在检查期间发生变化"
+                            ) from error
+                        if stat.S_ISLNK(metadata.st_mode):
+                            raise WorkspaceGitMetadataError(
+                                "Git 元数据包含符号链接，拒绝访问"
+                            )
+                        if stat.S_ISDIR(metadata.st_mode):
+                            pending.append(Path(entry.path))
+                        elif not stat.S_ISREG(metadata.st_mode):
+                            raise WorkspaceGitMetadataError(
+                                "Git 元数据包含特殊文件，拒绝访问"
+                            )
+            except WorkspaceGitMetadataError:
+                raise
             except OSError as error:
-                raise WorkspaceGitMetadataError("无法安全检查 Git 元数据目录") from error
-            for entry in entries:
-                entries_seen += 1
-                if entries_seen > self._max_metadata_entries:
-                    raise WorkspaceGitMetadataError("Git 元数据目录项超过安全检查上限")
-                try:
-                    metadata = entry.stat(follow_symlinks=False)
-                except OSError as error:
-                    raise WorkspaceGitMetadataError("Git 元数据在检查期间发生变化") from error
-                if stat.S_ISLNK(metadata.st_mode):
-                    raise WorkspaceGitMetadataError("Git 元数据包含符号链接，拒绝访问")
-                if stat.S_ISDIR(metadata.st_mode):
-                    pending.append(Path(entry.path))
-                elif not stat.S_ISREG(metadata.st_mode):
-                    raise WorkspaceGitMetadataError("Git 元数据包含特殊文件，拒绝访问")
+                raise WorkspaceGitMetadataError(
+                    "无法安全检查 Git 元数据目录"
+                ) from error
 
     @contextmanager
     def _registered_repository(self, workspace_id: UUID) -> Iterator[Path]:
