@@ -36,7 +36,8 @@
 - [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
 - [ ] 文件写入、补丁应用与变更审查。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
-- [ ] 将 PermissionEngine 接入 ToolDispatcher / AgentRuntime，持久化审批请求与决策，并实现 waiting_for_approval 的暂停、拒绝反馈和恢复流程。
+- [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
+- [ ] 在 AgentRuntime / SQLiteRuntimeStore 中持久化审批请求与决策，实现 waiting_for_approval 暂停、用户拒绝反馈和恢复执行。
 - [ ] Docker 或其他隔离执行后端。
 - [ ] Git 状态、差异、提交和工作树集成。
 - [x] ToolDispatcher 单次工具执行超时、输出字节数限制和 asyncio 取消传播。

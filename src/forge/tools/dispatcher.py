@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from math import isfinite
 from typing import cast
+from uuid import UUID
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
@@ -11,11 +12,17 @@ from pydantic import JsonValue
 
 from forge.models import RunState, RunStatus, ToolCall, ToolError, ToolResult
 from forge.runtime.stop_controller import StopController
+from forge.security.permissions import (
+    PermissionAction,
+    PermissionDecision,
+    PermissionEngine,
+    PermissionRequestBinding,
+)
 from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
 
 # 工具必须显式提供异步处理函数；同步阻塞工作应由工具后端自行移入线程或子进程。
 ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[str]]
-# 授权回调只回答是否允许；需要用户审批的流程由后续 AgentRuntime 协调。
+# 旧式授权回调只回答是否允许；新项目应优先使用 PermissionEngine。
 ToolAuthorizer = Callable[[RunState, ToolDefinition, ToolCall], bool]
 # 在处理函数即将启动前同步持久化执行边界；回调失败时绝不调用处理函数。
 ToolExecutionStarted = Callable[[ToolCall], None]
@@ -49,6 +56,7 @@ class ToolDispatcher:
         handlers: Mapping[str, ToolHandler],
         *,
         authorizer: ToolAuthorizer | None = None,
+        permission_engine: PermissionEngine | None = None,
         stop_controller: StopController | None = None,
         tool_timeout_seconds: float = 30.0,
     ) -> None:
@@ -72,10 +80,13 @@ class ToolDispatcher:
 
         if authorizer is not None and not callable(authorizer):
             raise TypeError("authorizer 必须可调用")
+        if permission_engine is not None and not isinstance(permission_engine, PermissionEngine):
+            raise TypeError("permission_engine 必须是 PermissionEngine 实例")
 
         self._registry = registry
         self._handlers = copied_handlers
         self._authorizer = authorizer
+        self._permission_engine = permission_engine
         self._stop_controller = stop_controller or StopController()
         self._tool_timeout_seconds = float(tool_timeout_seconds)
 
@@ -83,6 +94,25 @@ class ToolDispatcher:
     def registry(self) -> ToolRegistry:
         """返回本调度器使用的注册表，供 AgentRuntime 导出同一份工具契约。"""
         return self._registry
+
+    @property
+    def permission_engine(self) -> PermissionEngine | None:
+        """返回可选的确定性权限引擎，供 AgentRuntime 协调审批流程。"""
+        return self._permission_engine
+
+    def evaluate_permission(
+        self,
+        state: RunState,
+        call: ToolCall,
+    ) -> PermissionDecision | None:
+        """评估已注册工具的权限；未配置引擎或工具不存在时返回 None。"""
+        if self._permission_engine is None:
+            return None
+        try:
+            tool = self._registry.get(call.name)
+        except ToolNotFoundError:
+            return None
+        return self._permission_engine.evaluate(state, tool, call)
 
     @property
     def stop_controller(self) -> StopController:
@@ -96,6 +126,7 @@ class ToolDispatcher:
         *,
         on_execution_started: ToolExecutionStarted | None = None,
         budget_prechecked: bool = False,
+        approved_permissions: Mapping[UUID, PermissionRequestBinding] | None = None,
     ) -> tuple[ToolResult, ...]:
         """执行一批工具调用，并按原始调用顺序返回规范化结果。
 
@@ -117,12 +148,22 @@ class ToolDispatcher:
             raise TypeError("on_execution_started 必须可调用")
         if not isinstance(budget_prechecked, bool):
             raise TypeError("budget_prechecked 必须是布尔值")
+        if approved_permissions is not None and not isinstance(approved_permissions, Mapping):
+            raise TypeError("approved_permissions 必须是 ToolCall ID 到审批绑定的映射")
+        approval_bindings = dict(approved_permissions or {})
+        if any(
+            not isinstance(call_id, UUID) or not isinstance(binding, PermissionRequestBinding)
+            for call_id, binding in approval_bindings.items()
+        ):
+            raise TypeError("approved_permissions 中的键和值类型无效")
         if not calls:
             return ()
 
         call_ids = [call.id for call in calls]
         if len(call_ids) != len(set(call_ids)):
             raise ValueError("同一批工具调用不能包含重复的 ToolCall ID")
+        if not set(approval_bindings).issubset(call_ids):
+            raise ValueError("审批绑定只能对应本次调度批次中的 ToolCall ID")
 
         # 在启动任何工具前一次性预检整批次数，超限时不会产生部分副作用。
         if not budget_prechecked:
@@ -140,6 +181,7 @@ class ToolDispatcher:
                         state,
                         call,
                         on_execution_started=on_execution_started,
+                        approved_binding=approval_bindings.get(call.id),
                     )
                 )
             return tuple(results)
@@ -152,6 +194,7 @@ class ToolDispatcher:
                     state,
                     call,
                     on_execution_started=on_execution_started,
+                    approved_binding=approval_bindings.get(call.id),
                 )
 
         # gather 按输入顺序返回结果，即使只读工具完成顺序不同也不会打乱对话关联。
@@ -171,6 +214,7 @@ class ToolDispatcher:
         call: ToolCall,
         *,
         on_execution_started: ToolExecutionStarted | None = None,
+        approved_binding: PermissionRequestBinding | None = None,
     ) -> ToolResult:
         """执行单次调用；预期的工具错误转换为稳定机器码，不泄露内部异常。"""
         try:
@@ -182,15 +226,46 @@ class ToolDispatcher:
         if handler is None:
             return self._error(call, "tool_unavailable", "工具已注册，但没有可用的执行处理函数")
 
-        if self._authorizer is None:
+        if self._permission_engine is not None:
+            try:
+                decision = self._permission_engine.evaluate(state, tool, call)
+            except Exception:
+                return self._error(call, "authorization_failed", "工具权限策略评估失败，已拒绝执行")
+
+            if decision.action == PermissionAction.DENY:
+                return self._error(call, "permission_denied", decision.reason)
+            if decision.action == PermissionAction.REQUIRE_APPROVAL:
+                if approved_binding is None:
+                    return self._error(call, "approval_required", decision.reason)
+                if approved_binding != decision.approval_binding:
+                    return self._error(
+                        call,
+                        "approval_binding_mismatch",
+                        "审批绑定与当前工具调用或权限策略不一致",
+                    )
+            elif approved_binding is not None:
+                return self._error(
+                    call,
+                    "approval_binding_unexpected",
+                    "当前工具调用不需要审批，拒绝使用额外审批凭据",
+                )
+        elif approved_binding is not None:
+            return self._error(
+                call,
+                "approval_unavailable",
+                "未配置 PermissionEngine，不能验证审批凭据",
+            )
+        elif self._authorizer is None:
             return self._error(call, "permission_denied", "未配置授权策略，默认拒绝执行")
 
-        try:
-            allowed = self._authorizer(state, tool, call)
-        except Exception:
-            return self._error(call, "authorization_failed", "工具授权检查失败，已拒绝执行")
-        if allowed is not True:
-            return self._error(call, "permission_denied", "工具调用未获得执行授权")
+        # 旧式 authorizer 在 PermissionEngine 之外只能进一步收紧权限，不能覆盖其拒绝。
+        if self._authorizer is not None:
+            try:
+                allowed = self._authorizer(state, tool, call)
+            except Exception:
+                return self._error(call, "authorization_failed", "工具授权检查失败，已拒绝执行")
+            if allowed is not True:
+                return self._error(call, "permission_denied", "工具调用未获得执行授权")
 
         schema = cast(dict[str, JsonValue], tool.model_dump(mode="python")["parameters"])
         arguments = cast(dict[str, JsonValue], call.model_dump(mode="python")["arguments"])

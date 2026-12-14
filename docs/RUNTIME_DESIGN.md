@@ -17,7 +17,7 @@
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
 | SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、Worker/Run 双层租约、心跳续租、fencing 与失联任务回收 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
-| PermissionEngine / 审批协调 | 已实现第一版纯策略评估器 | `src/forge/security/permissions.py`；精确工具规则、默认拒绝、三种决策及参数摘要绑定；尚未接入 ToolDispatcher/AgentRuntime，也没有审批持久化和恢复流程 |
+| PermissionEngine / ToolDispatcher | 已实现第一版 | `src/forge/security/permissions.py` 与 `src/forge/tools/dispatcher.py`；allow/deny 决策直接控制执行，require_approval 必须提供完全匹配的审批绑定 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
@@ -128,7 +128,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 - 调用方必须注入 `reconciliation_authorizer`；未配置授权策略时默认拒绝。宿主应用必须把 reviewer_id 绑定到已认证操作者，不能信任用户自行填写的身份。
 - `confirmed_not_executed` 将调用标记为 `not_executed`，保留开始/核对时间与审计事件；恢复计划随后允许首次执行。
 - `confirmed_succeeded` / `confirmed_failed` 必须提供与原始 ToolCall 匹配的 ToolResult；工具结果消息、调用终态、RunState 计数、审计事件和 Outbox 在同一事务中提交，恢复时复用结果而不再次执行工具。
-- `TOOL_CALL_RECONCILED` 事件记录 reviewer_id、evidence_summary、核对结论及结果消息引用。当前只提供 Runtime 服务与持久化原语，尚无人工对账 UI 或 API 身份认证；独立 PermissionEngine 已有第一版策略评估器，但尚未接入审批执行链。
+- `TOOL_CALL_RECONCILED` 事件记录 reviewer_id、evidence_summary、核对结论及结果消息引用。当前只提供 Runtime 服务与持久化原语，尚无人工对账 UI 或 API 身份认证；PermissionEngine 已接入 ToolDispatcher，但尚未接入持久化审批执行链。
 
 第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
 
@@ -426,7 +426,7 @@ AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次�
 AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
 WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
-ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval 决策、审批持久化以及暂停/恢复仍需将独立 PermissionEngine 接入运行时和会话协调器。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
+ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；但 require_approval 请求的持久化、用户身份认证、一次性审批消费和 AgentRuntime 暂停/恢复仍未实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
 ## 5. 工具调度生命周期（目标生命周期；审批协调尚未实现）

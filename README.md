@@ -36,7 +36,7 @@
 
 - 真实模型供应商适配器和流式生成。
 - 工作区持久化登记、文件写入与补丁应用；安全只读文件读取和受限代码搜索已通过 `workspace.read_file`、`workspace.search` 接入 ToolDispatcher。
-- PermissionEngine 与 ToolDispatcher/AgentRuntime 的集成、持久化审批凭据和暂停/恢复审批流程；已实现独立的纯策略评估器，支持 allow/deny/require_approval 和请求参数绑定，但尚未接入执行链。
+- AgentRuntime 的审批请求持久化、用户身份校验和暂停/恢复审批流程；PermissionEngine 已接入 ToolDispatcher，allow/deny 决策直接控制执行，require_approval 必须提供与当前调用及策略版本完全匹配的审批绑定。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
 - Docker 或其他隔离执行后端，以及安全的命令执行工具。
 - SSE 事件流、断线续传、本地 API 身份认证与会话/运行任务 API。
