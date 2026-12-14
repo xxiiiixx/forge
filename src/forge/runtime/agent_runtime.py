@@ -500,16 +500,20 @@ class AgentRuntime:
                     )
                 else:
                     completed = state.transition(RunStatus.COMPLETED, at=self._now())
-                    completed_event = self._event_draft(
-                        completed,
-                        RuntimeEventType.RUN_COMPLETED,
-                        RunCompletedData(final_message_id=response.message.id),
-                    )
+                    completed_events: tuple[RuntimeEventDraft, ...] = ()
+                    if self._runtime_store is not None:
+                        completed_events = (
+                            self._event_draft(
+                                completed,
+                                RuntimeEventType.RUN_COMPLETED,
+                                RunCompletedData(final_message_id=response.message.id),
+                            ),
+                        )
                     state = self._commit_update(
                         previous_state,
                         completed,
                         messages=(response.message,),
-                        events=(completed_event,),
+                        events=completed_events,
                     )
                     final_message = response.message
                 break
