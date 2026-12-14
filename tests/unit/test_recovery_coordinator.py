@@ -10,15 +10,27 @@ from forge.events import (
     RunStartedData,
     RuntimeEventType,
     ToolCallStartedData,
+    ToolCallReconciliationOutcome,
 )
-from forge.models import Message, MessageRole, RunBudget, RunState, RunStatus, ToolCall
+from forge.models import (
+    Message,
+    MessageRole,
+    RunBudget,
+    RunState,
+    RunStatus,
+    ToolCall,
+    ToolError,
+    ToolResult,
+)
 from forge.persistence import (
     RunConflictError,
     RunNotFoundError,
     RuntimeEventDraft,
     SQLiteEventStore,
     SQLiteRuntimeStore,
+    ToolInvocationConflictError,
     ToolInvocationDraft,
+    ToolInvocationStatus,
 )
 from forge.runtime import RecoveryBlockedError, RecoveryCoordinator
 
@@ -320,3 +332,193 @@ def test_resume_uses_full_session_history_bounded_by_message_cursor(stores) -> N
 
     assert bounded[-1].sequence == interrupted.message_cursor
     assert len(all_messages) == len(bounded) + 1
+
+def test_reconciliation_defaults_to_deny_without_authorizer(stores) -> None:
+    runtime_store, event_store = stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=call,
+        replay_safe=False,
+        executing=True,
+    )
+    events_before = event_store.list_events(interrupted.run_id)
+    invocation_before = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+    )
+    with pytest.raises(PermissionError, match="默认拒绝"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+            reviewer_id="operator-1",
+            evidence_summary="外部系统审计记录确认请求未被接收",
+        )
+
+    assert runtime_store.get_run(interrupted.run_id) == interrupted
+    assert runtime_store.get_tool_invocation(interrupted.run_id, call.id) == invocation_before
+    assert event_store.list_events(interrupted.run_id) == events_before
+
+
+def test_reconcile_confirmed_not_executed_allows_first_execution(stores) -> None:
+    runtime_store, event_store = stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=call,
+        replay_safe=False,
+        executing=True,
+    )
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+    )
+
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+        reviewer_id="operator-1",
+        evidence_summary="执行后端审计确认没有创建文件",
+    )
+
+    invocation = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+    events = event_store.list_events(interrupted.run_id)
+    plan = coordinator.inspect(interrupted.run_id)
+    assert reconciled.status == RunStatus.INTERRUPTED
+    assert reconciled.revision == interrupted.revision + 1
+    assert reconciled.tool_result_count == 0
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.NOT_EXECUTED
+    assert invocation.finished_at == NOW + timedelta(seconds=1)
+    assert invocation.result is None
+    assert plan.can_resume is True
+    assert plan.actions[0].kind.value == "execute"
+    assert events[-1].type == RuntimeEventType.TOOL_CALL_RECONCILED
+    assert events[-1].data.outcome == ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED
+    assert events[-1].data.reviewer_id == "operator-1"
+    assert events[-1].data.result_message_id is None
+
+
+def test_reconcile_confirmed_success_persists_result_and_reuses_it(stores) -> None:
+    runtime_store, event_store = stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=call,
+        replay_safe=False,
+        executing=True,
+    )
+    result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        content="文件已存在，内容为 hello",
+    )
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+    )
+
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        outcome=ToolCallReconciliationOutcome.CONFIRMED_SUCCEEDED,
+        reviewer_id="operator-2",
+        evidence_summary="工作区校验确认文件内容与预期一致",
+        result=result,
+    )
+
+    invocation = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+    messages = runtime_store.list_messages(SESSION_ID, run_id=interrupted.run_id)
+    events = event_store.list_events(interrupted.run_id)
+    plan = coordinator.inspect(interrupted.run_id)
+    assert reconciled.status == RunStatus.INTERRUPTED
+    assert reconciled.tool_result_count == 1
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert invocation.result == result
+    assert messages[-1].message.role == MessageRole.TOOL
+    assert messages[-1].message.content == result.content
+    assert plan.can_resume is True
+    assert plan.actions[0].kind.value == "reuse_result"
+    assert [event.type for event in events[-2:]] == [
+        RuntimeEventType.TOOL_CALL_RECONCILED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+    ]
+    assert events[-2].data.result_message_id == messages[-1].message.id
+
+
+def test_reconcile_confirmed_failure_persists_structured_error(stores) -> None:
+    runtime_store, event_store = stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=call,
+        replay_safe=False,
+        executing=True,
+    )
+    result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        error=ToolError(code="permission_denied", message="文件系统拒绝写入"),
+    )
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+    )
+
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        outcome=ToolCallReconciliationOutcome.CONFIRMED_FAILED,
+        reviewer_id="operator-3",
+        evidence_summary="执行日志记录了权限拒绝且未产生写入",
+        result=result,
+    )
+
+    invocation = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+    events = event_store.list_events(interrupted.run_id)
+    plan = coordinator.inspect(interrupted.run_id)
+    assert reconciled.tool_result_count == 1
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.FAILED
+    assert invocation.result == result
+    assert plan.can_resume is True
+    assert plan.actions[0].kind.value == "reuse_result"
+    assert [event.type for event in events[-2:]] == [
+        RuntimeEventType.TOOL_CALL_RECONCILED,
+        RuntimeEventType.TOOL_CALL_FAILED,
+    ]
+    assert events[-1].data.error_code == "permission_denied"
+
+
+def test_reconciliation_rejects_replay_safe_or_non_executing_calls(stores) -> None:
+    runtime_store, _ = stores
+    replayable = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=replayable,
+        replay_safe=True,
+        executing=True,
+    )
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=lambda state, invocation, reviewer, outcome: True,
+    )
+
+    with pytest.raises(ToolInvocationConflictError, match="replay_safe"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            replayable.id,
+            outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+            reviewer_id="operator-1",
+            evidence_summary="不应进入人工对账",
+        )
+
