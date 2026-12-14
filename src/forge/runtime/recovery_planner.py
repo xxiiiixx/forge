@@ -104,8 +104,13 @@ class RecoveryPlanner:
         """
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
-        if state.status != RunStatus.INTERRUPTED:
-            raise ValueError("RecoveryPlanner 只接受 interrupted 状态的任务")
+        resumable_queue = (
+            state.status == RunStatus.QUEUED
+            and state.resume_count > 0
+            and state.last_interrupted_at is not None
+        )
+        if state.status != RunStatus.INTERRUPTED and not resumable_queue:
+            raise ValueError("RecoveryPlanner 只接受 interrupted 或已恢复重新入队的任务")
 
         message_items = tuple(messages)
         invocation_items = tuple(tool_invocations)
