@@ -697,6 +697,16 @@ def create_workspace_review_ledger_handlers(
         if original is None:
             raise ValueError("review_id 不存在或不属于持久化审查账本")
 
+        workspace_id = parse_workspace_id(arguments)
+        snapshot_sha256 = arguments.get("snapshot_sha256")
+        verification_ready = arguments.get("verification_ready")
+        if (
+            workspace_id != original.workspace_id
+            or snapshot_sha256 != original.snapshot_sha256
+            or verification_ready is not original.verification_ready
+        ):
+            raise ValueError("验证参数必须与持久化原始审查记录完全一致")
+
         verification_id = uuid5(
             context.run_id,
             f"workspace-review-verification:{context.tool_call_id}",
