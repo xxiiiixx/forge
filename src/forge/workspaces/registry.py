@@ -77,7 +77,7 @@ class Workspace(ImmutableModel):
     @field_validator("root_path")
     @classmethod
     def normalize_root_path(cls, value: Path) -> Path:
-        """将模型中的根路径规范化为绝对路径。"""
+        """检查绝对路径并保留注册表已规范化的路径文本。"""
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("工作区根路径必须是绝对路径")
