@@ -34,7 +34,8 @@
 - [x] 将 WorkspaceFileReader 接入 ToolDispatcher，提供 `workspace.read_file` UTF-8 只读工具；工作区 ID 与相对路径均经 JSON Schema 和读取器双重校验，授权仍由 ToolDispatcher 策略回调决定。
 - [x] 增加基于目录文件描述符的只读字面文本搜索工具；限制目录深度、目录项数量、文件数量、单文件/总扫描字节数和结果数，并排除常见凭据与生成目录。
 - [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
-- [ ] 文件写入、补丁应用与变更审查。
+- [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
+- [ ] 补丁应用、变更审查与工作区持久化登记。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
 - [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
