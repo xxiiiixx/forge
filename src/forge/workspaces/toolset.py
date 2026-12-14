@@ -1,6 +1,7 @@
 """将工作区服务、工具处理函数与持久化审查账本组合为一个运行时工具集。"""
 
-from collections.abc import Mapping
+from __future__ import annotations
+
 from typing import TYPE_CHECKING, Any
 
 from forge.persistence import SQLiteRuntimeStore
