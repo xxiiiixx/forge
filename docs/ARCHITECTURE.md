@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 内存执行循环、工具注册与调度，以及 SQLite EventStore / RuntimeStore。真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱、API 和 Web 前端尚未实现；持久化仓储也尚未接入 AgentRuntime 的自动运行与恢复流程。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度，以及 SQLite EventStore / RuntimeStore；AgentRuntime 已可选接入 RuntimeStore 原子持久化 queued 任务的执行过程。running / interrupted 任务恢复、真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱、API 和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
@@ -102,7 +102,7 @@ Python 核心模块负责：
 |---|---|---|
 | 模块 | 当前实现与目标职责 | 当前未覆盖的边界 |
 |---|---|---|
-| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的单次执行循环 | 消息仍在内存；未接入仓储、事件发布、审批和恢复 |
+| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；可选接入 RuntimeStore 原子持久化消息、状态和事件 | 持久化模式只接受 queued；未接入恢复协调、审批和 SSE 发布 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
 | ToolDispatcher | 已实现参数 Schema 校验、allow/deny 授权回调、超时、输出限制和只读工具并发 | 无内置工具、审批暂停流程或隔离执行后端 |

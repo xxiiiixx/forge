@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from forge.events import RuntimeEventType
 from forge.models import (
     FinishReason,
     Message,
@@ -18,6 +19,7 @@ from forge.models import (
     TokenUsage,
     ToolCall,
 )
+from forge.persistence import RunConflictError, SQLiteEventStore, SQLiteRuntimeStore
 from forge.runtime import AgentRuntime, ModelAdapterError, StopController
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
@@ -124,6 +126,7 @@ def build_runtime(
     handlers: dict[str, Any] | None = None,
     authorizer=allow_all,
     controller: StopController | None = None,
+    runtime_store: SQLiteRuntimeStore | None = None,
 ):
     """创建共享注册表与停止控制器的 AgentRuntime 测试装置。"""
     stop_controller = controller or StopController(clock=lambda: NOW)
@@ -139,6 +142,7 @@ def build_runtime(
         adapter,
         dispatcher,
         stop_controller=stop_controller,
+        runtime_store=runtime_store,
         clock=lambda: NOW,
     )
     return runtime, adapter, dispatcher
@@ -607,3 +611,215 @@ def test_run_state_rejects_invalid_tool_call_count() -> None:
 
     with pytest.raises(ValueError, match="正整数"):
         state.record_tool_calls(0, at=NOW)
+
+
+@pytest.fixture
+def persistent_stores(tmp_path):
+    """创建共享 SQLite EventStore 与 RuntimeStore，并在测试后关闭连接。"""
+    event_store = SQLiteEventStore(tmp_path / "agent-runtime.db")
+    runtime_store = SQLiteRuntimeStore(event_store)
+    yield runtime_store, event_store
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_persistent_run_saves_input_response_and_terminal_state(persistent_stores) -> None:
+    runtime_store, event_store = persistent_stores
+    runtime, adapter, _ = build_runtime(
+        [assistant_response("持久化完成")],
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+    incoming = user_message()
+
+    result = await runtime.run(state, [incoming])
+
+    stored_state = runtime_store.get_run(state.run_id)
+    stored_messages = runtime_store.list_messages(state.session_id, run_id=state.run_id)
+    events = event_store.list_events(state.run_id)
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert stored_state == result.state
+    assert [item.message for item in stored_messages] == [incoming, result.final_message]
+    assert result.state.message_cursor == 2
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.RUN_COMPLETED,
+    ]
+    assert events[0].state_revision == 1
+    assert events[-1].state_revision == result.state.revision
+    assert len(adapter.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_persistent_tool_cycle_saves_call_result_and_events(persistent_stores) -> None:
+    runtime_store, event_store = persistent_stores
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+
+    async def read_file(arguments):
+        return "已读取文件"
+
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
+            assistant_response("任务完成"),
+        ],
+        tools=(make_tool(),),
+        handlers={"filesystem.read_file": read_file},
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+    incoming = user_message()
+
+    result = await runtime.run(state, [incoming])
+
+    stored = runtime_store.list_messages(state.session_id, run_id=state.run_id)
+    events = event_store.list_events(state.run_id)
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.state.tool_call_count == 1
+    assert [item.message.role for item in stored] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+        MessageRole.ASSISTANT,
+    ]
+    assert stored[2].message.content == "已读取文件"
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+        RuntimeEventType.RUN_COMPLETED,
+    ]
+    assert events[2].data.result_message_id == stored[2].message.id
+    assert runtime_store.get_run(state.run_id) == result.state
+
+
+@pytest.mark.asyncio
+async def test_persistent_model_failure_saves_failed_state_and_event(persistent_stores) -> None:
+    runtime_store, event_store = persistent_stores
+    runtime, _, _ = build_runtime(
+        [ModelAdapterError("provider secret must not be persisted")],
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+
+    result = await runtime.run(state, [user_message()])
+
+    stored = runtime_store.get_run(state.run_id)
+    events = event_store.list_events(state.run_id)
+
+    assert result.state.status == RunStatus.FAILED
+    assert stored == result.state
+    assert stored.failure.code == "model_error"
+    assert "secret" not in stored.failure.message
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.RUN_FAILED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_persistent_external_cancellation_marks_run_interrupted(persistent_stores) -> None:
+    runtime_store, event_store = persistent_stores
+    started = asyncio.Event()
+
+    class BlockingAdapter:
+        async def generate(self, *, messages, tools=()):
+            started.set()
+            await asyncio.Event().wait()
+
+    controller = StopController(clock=lambda: NOW)
+    dispatcher = ToolDispatcher(
+        ToolRegistry(),
+        {},
+        authorizer=allow_all,
+        stop_controller=controller,
+    )
+    runtime = AgentRuntime(
+        BlockingAdapter(),
+        dispatcher,
+        stop_controller=controller,
+        runtime_store=runtime_store,
+        clock=lambda: NOW,
+    )
+    state = make_state()
+    task = asyncio.create_task(runtime.run(state, [user_message()]))
+
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stored = runtime_store.get_run(state.run_id)
+    events = event_store.list_events(state.run_id)
+
+    assert stored.status == RunStatus.INTERRUPTED
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.RUN_INTERRUPTED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_persistent_runtime_rejects_replaying_completed_queued_run(persistent_stores) -> None:
+    runtime_store, _ = persistent_stores
+    runtime, adapter, _ = build_runtime(
+        [assistant_response("第一次执行")],
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+    incoming = user_message()
+
+    await runtime.run(state, [incoming])
+
+    with pytest.raises(RunConflictError):
+        await runtime.run(state, [incoming])
+
+    assert len(adapter.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_persistent_runtime_rejects_running_state_until_recovery_exists(
+    persistent_stores,
+) -> None:
+    runtime_store, _ = persistent_stores
+    runtime, adapter, _ = build_runtime(
+        [assistant_response("不应执行")],
+        runtime_store=runtime_store,
+    )
+    running = make_state().transition(RunStatus.RUNNING, at=NOW)
+
+    with pytest.raises(ValueError, match="只接受 queued"):
+        await runtime.run(running, [user_message()])
+
+    assert adapter.requests == []
+
+
+@pytest.mark.asyncio
+async def test_persistent_tool_error_saves_failed_tool_event(persistent_stores) -> None:
+    runtime_store, event_store = persistent_stores
+    call = ToolCall(name="missing.tool", arguments={})
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
+            assistant_response("我已处理工具错误"),
+        ],
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+
+    result = await runtime.run(state, [user_message()])
+    stored = runtime_store.list_messages(state.session_id, run_id=state.run_id)
+    events = event_store.list_events(state.run_id)
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert stored[2].message.is_error is True
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_FAILED,
+        RuntimeEventType.RUN_COMPLETED,
+    ]
+    assert events[2].data.error_code == "tool_not_found"

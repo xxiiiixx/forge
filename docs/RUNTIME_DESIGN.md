@@ -11,14 +11,14 @@
 | 消息、工具调用、模型响应、运行状态与预算模型 | 已实现 | `src/forge/models/` |
 | RuntimeEvent 与事件载荷协议 | 已实现 | `src/forge/events/runtime_event.py` |
 | ModelAdapter 协议 | 已实现 | `src/forge/runtime/model_adapter.py`；没有真实供应商适配器 |
-| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；目前使用内存消息序列 |
+| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；可选注入 RuntimeStore 原子持久化输入、模型响应、工具结果和终态 |
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
 | ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
-| SQLiteRuntimeStore | 已实现 | `src/forge/persistence/runtime_store.py`；尚未接入 AgentRuntime |
+| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；running 任务恢复尚未实现 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
-| 检查点协调与进程重启恢复 | 未实现 | 只有状态模型和仓储原语，尚无恢复协调器 |
+| 检查点协调与进程重启恢复 | 未实现 | 已持久化运行阶段与中断状态，但没有恢复协调器和工具调用对账 |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
@@ -352,13 +352,13 @@ class ModelAdapter(Protocol):
 
 ## 4. 智能体执行循环
 
-第一阶段由 `AgentRuntime` 实现单次运行的核心模型—工具闭环。入口为：
+第一阶段由 `AgentRuntime` 实现单次运行的核心模型—工具闭环；可选注入 `SQLiteRuntimeStore` 启用持久化模式。入口为：
 
 ```python
 result = await runtime.run(state, messages)
 ```
 
-其中 `state` 是 `RunState`，`messages` 是以最新 user 消息结束的标准消息序列。返回的 `AgentRunResult` 包含更新后的状态、完整内存消息序列，以及任务成功时的最终 assistant 消息。
+其中 `state` 是 `RunState`，`messages` 是以最新 user 消息结束的标准消息序列。返回的 `AgentRunResult` 包含更新后的状态、完整内存消息序列，以及任务成功时的最终 assistant 消息。持久化模式要求传入 queued 状态；调用方传入的较早上下文仅用于本次模型请求，不会被重新归属或重复写入当前运行。
 
 执行顺序：
 
@@ -373,17 +373,21 @@ result = await runtime.run(state, messages)
 
 `AgentRuntime` 与 `ToolDispatcher` 必须共享同一个 StopController，确保模型请求和工具调用使用同一套运行预算时钟。模型请求和工具执行异常只写入经过脱敏的稳定错误摘要，不把异常原文暴露给模型或用户。
 
-### 4.1 当前实现边界
+### 4.1 持久化执行模式与当前边界
 
-当前实现是内存执行协调器，不声称已经提供持久化运行时：
+向 `AgentRuntime` 注入 `SQLiteRuntimeStore` 后，执行循环会复用仓储的 `commit_run_update`，在单个 SQLite 事务中提交运行状态、会话消息、RuntimeEvent 和 Outbox：
 
-- `SQLiteRuntimeStore` 已提供消息、RunState revision compare-and-swap，以及状态、消息、RuntimeEvent 和 Outbox 的原子提交接口；当前 `AgentRuntime.run` 尚未自动调用该仓储，仍由调用方传入和接收内存消息序列。
-- SSE 事件发布尚未实现。
-- ToolDispatcher 的授权策略只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。
-- 上下文压缩、流式生成、断点恢复和运行中外部取消 API 暂不实现。
-- 外部取消会中断当前异步任务并传播给调用方；要将取消变成可恢复的持久化状态，需要后续任务管理层配合。
+- 启动时先创建 queued 运行，再原子提交 running 状态、本次最新 user 输入和 `RUN_STARTED` 事件。
+- 每次模型响应后，原子保存更新后的模型轮数 / Token 用量状态及 assistant 消息。
+- 模型返回工具调用时，在提交 assistant 工具调用消息的同时记录 `TOOL_CALL_STARTED`；工具执行完成后，将工具调用计数、tool 消息和成功 / 失败事件原子提交。
+- 正常完成、模型错误、无效响应和预算停止会保存对应终态及生命周期事件。
+- 外部 asyncio 任务取消会尝试将运行迁移为 interrupted、写入 `RUN_INTERRUPTED` 事件，然后继续向调用方传播取消异常。
+- 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
+- 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
 
-本阶段的目标是以确定性测试证明模型响应、工具调用、消息关联和预算停止能够形成正确闭环，而不是提前引入尚无实现基础的会话与事件基础设施。
+当前尚未实现 running / interrupted 任务的恢复协调器、未完成工具调用对账、检查点恢复策略、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，但不会自动重启或重放工具。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+
+ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
 ## 5. 工具调度生命周期（目标生命周期；审批协调尚未实现）
@@ -580,7 +584,7 @@ SSE endpoint、事件保留周期、会话级聚合流和压缩后的快照格�
 
 #### 9.1 StopController 第一阶段实现边界
 
-StopController 在模型请求和工具调度的边界执行同步预检，不负责持久化状态或发布事件；检查失败时抛出带有结构化停止原因、预算名称、上限和观测值的 StopRequested；当前 AgentRuntime 负责完成内存状态迁移，事件记录将在后续持久化协调层接入。
+StopController 在模型请求和工具调度的边界执行同步预检，不负责持久化状态或发布事件；检查失败时抛出带有结构化停止原因、预算名称、上限和观测值的 StopRequested。AgentRuntime 在持久化模式下负责将对应状态迁移和生命周期事件通过 RuntimeStore 原子提交。
 
 - 模型请求前检查取消请求、运行时长、已消耗模型轮数，以及已配置的输入和输出 Token 上限。
 - 工具调度前检查取消请求、运行时长，并将本批 requested_count 与已消耗工具次数合并预检；整批超限时全部拒绝，不部分放行。
