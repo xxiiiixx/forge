@@ -35,8 +35,9 @@ def create_app(
 ) -> FastAPI:
     """创建 Forge API；数据库连接和后台任务只在 lifespan 中启动。
 
-    WorkerLeaseReaper 由应用宿主统一启动和停止。关闭时先通知回收循环退出，
-    等待后台 Task 完成后再关闭 EventStore，避免后台任务访问已关闭的数据库。
+    WorkerLeaseReaper 由应用宿主统一启动和停止。审批路由只有在宿主注入身份解析器、
+    运行访问授权器后才允许使用；提交决策还需要注入 AgentRuntime 提供器。未配置时 fail closed。
+    关闭时先通知回收循环退出，等待后台 Task 完成后再关闭 EventStore。
     """
     for name, callback in (
         ("principal_resolver", principal_resolver),
