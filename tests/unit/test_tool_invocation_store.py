@@ -425,6 +425,7 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             "UPDATE runtime_runs SET payload_json = ? WHERE run_id = ?",
             (json.dumps(legacy_payload), str(state.run_id)),
         )
+        connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_invocations")
         connection.execute("DROP TABLE runtime_run_leases")
         connection.execute("DROP TABLE runtime_workers")
@@ -521,8 +522,9 @@ def test_runtime_store_v4_migration_preserves_existing_tool_invocations(tmp_path
     assert original is not None
     event_store.close()
 
-    # 将当前表结构降为真实 v3 约束，模拟用户已有的旧版 SQLite 数据库。
+    # 删除 v5 审批表，并将调用表降为真实 v3 约束，模拟旧版 SQLite 数据库。
     with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE tool_approvals")
         connection.execute("ALTER TABLE tool_invocations RENAME TO tool_invocations_v4")
         connection.execute(
             """
@@ -594,7 +596,7 @@ def test_runtime_store_v4_migration_preserves_existing_tool_invocations(tmp_path
             """
         )
         connection.execute(
-            "DELETE FROM runtime_store_schema_migrations WHERE version = 4"
+            "DELETE FROM runtime_store_schema_migrations WHERE version >= 4"
         )
 
     reopened_event_store = SQLiteEventStore(database)
