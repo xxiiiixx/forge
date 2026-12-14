@@ -35,7 +35,9 @@
 - [x] 增加基于目录文件描述符的只读字面文本搜索工具；限制目录深度、目录项数量、文件数量、单文件/总扫描字节数和结果数，并排除常见凭据与生成目录。
 - [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
 - [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
-- [ ] 补丁应用、变更审查与工作区持久化登记。
+- [x] 实现严格单文件 Unified Diff 补丁应用：要求目标路径、原文件 SHA-256 和逐行上下文完全匹配；拒绝模糊应用、新增/删除/重命名/二进制/模式变更；通过 WorkspaceFileWriter 原子发布，并经 ToolDispatcher 权限策略控制。
+- [x] 为 `workspace.read_file` 增加可选元数据输出，提供补丁应用所需的原文件 SHA-256，同时保持默认纯文本返回兼容。
+- [ ] 多文件补丁事务、变更审查与工作区持久化登记。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
 - [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
