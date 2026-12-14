@@ -110,6 +110,15 @@ def create_workspace_router(
     access_authorizer: WorkspaceAccessAuthorizer | None,
 ) -> APIRouter:
     """创建默认 fail closed 的工作区管理路由。"""
+    for name, callback in (
+        ("principal_resolver", principal_resolver),
+        ("registry_provider", registry_provider),
+        ("registration_authorizer", registration_authorizer),
+        ("access_authorizer", access_authorizer),
+    ):
+        if callback is not None and not callable(callback):
+            raise TypeError(f"{name} 必须可调用或 None")
+
     router = APIRouter(tags=["workspaces"])
 
     async def resolve_registry(request: Request) -> tuple[str, SQLiteRuntimeStore, WorkspaceRegistry]:
