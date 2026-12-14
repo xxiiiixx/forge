@@ -919,8 +919,11 @@ class AgentRuntime:
             if invocation is None:
                 raise RunConflictError("恢复动作对应的工具调用记录不存在")
             if action.kind == RecoveryActionKind.EXECUTE:
-                if invocation.status != ToolInvocationStatus.PREPARED:
-                    raise RunConflictError("首次执行动作对应的工具调用不再处于 prepared")
+                if invocation.status not in {
+                    ToolInvocationStatus.PREPARED,
+                    ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
+                }:
+                    raise RunConflictError("首次执行动作对应的工具调用不再处于可执行状态")
             elif action.kind == RecoveryActionKind.REPLAY:
                 if (
                     invocation.status != ToolInvocationStatus.EXECUTING
