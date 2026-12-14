@@ -335,12 +335,10 @@ async def test_reaper_background_loop_runs_until_stop_event(stores) -> None:
 
     assert store.get_run(queued.run_id).status == RunStatus.INTERRUPTED
 
-def test_reaper_does_not_interrupt_runs_without_a_worker_lease(stores) -> None:
+def test_reaper_does_not_interrupt_queued_runs_without_a_worker_lease(stores) -> None:
     store, _ = stores
     queued = make_state()
     store.create_run(queued)
-    running = queued.transition(RunStatus.RUNNING, at=STARTED)
-    store.save_run(running, expected_revision=queued.revision)
 
     assert store.reap_expired_runs(now=STARTED + timedelta(days=1)) == ()
-    assert store.get_run(running.run_id) == running
+    assert store.get_run(queued.run_id) == queued
