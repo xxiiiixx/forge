@@ -19,7 +19,7 @@
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
-| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主审批 API/UI 与身份认证尚未实现 |
+| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主身份认证与审批 UI 尚未实现；审批 API 已提供宿主注入点 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
 | WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter | 进程内登记授权目录；`workspace.read_file`、`workspace.search` 和安全原子 `workspace.write_file` 已接入 ToolDispatcher | 尚无持久化和补丁应用；读写与搜索均不跟随符号链接，仍需防护并发目录重命名 |
