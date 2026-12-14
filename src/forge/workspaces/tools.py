@@ -1,9 +1,8 @@
 """将已授权工作区的安全文件操作能力注册为模型工具。"""
 
-import asyncio
+from collections.abc import Mapping  # noqa: I001
 import hashlib
 import json
-from collections.abc import Mapping  # noqa: I001
 from typing import Any
 from uuid import UUID
 
@@ -437,6 +436,8 @@ def create_workspace_git_handlers(
     此工厂不提供任意 Git 参数或 Shell 入口；每个操作仍受 ToolDispatcher
     的 authorizer、超时和工具输出大小策略约束。
     """
+    import asyncio
+
     if not isinstance(inspector, WorkspaceGitInspector):
         raise TypeError("inspector 必须是 WorkspaceGitInspector 实例")
 
