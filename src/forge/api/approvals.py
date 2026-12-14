@@ -1,6 +1,7 @@
 """受宿主身份认证与运行访问策略保护的审批 API。"""
 
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from inspect import isawaitable
 from typing import TypeVar
 from uuid import UUID
@@ -45,9 +46,9 @@ class ApprovalSummary(ImmutableModel):
     policy_id: UUID = Field(description="创建审批请求时的策略快照")
     policy_version: int = Field(description="创建审批请求时的策略版本")
     status: ToolApprovalStatus = Field(description="审批状态")
-    created_at: object = Field(description="审批请求创建时间")
-    resolved_at: object | None = Field(default=None, description="审批决策时间")
-    consumed_at: object | None = Field(default=None, description="批准凭据消费时间")
+    created_at: datetime = Field(description="审批请求创建时间")
+    resolved_at: datetime | None = Field(default=None, description="审批决策时间")
+    consumed_at: datetime | None = Field(default=None, description="批准凭据消费时间")
 
 
 class ApprovalListResponse(ImmutableModel):
