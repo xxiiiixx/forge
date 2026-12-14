@@ -593,26 +593,32 @@ class AgentRuntime:
             raise RunNotFoundError(f"run_id={run_id} 不存在")
 
         coordinator = RecoveryCoordinator(self._runtime_store, clock=self._clock)
-        if state.status == RunStatus.INTERRUPTED:
-            coordinator.resume(run_id)
-            state = self._runtime_store.get_run(run_id)
-            if state is None:
-                raise RunNotFoundError(f"run_id={run_id} 不存在")
-        elif not (
+        if state.status != RunStatus.INTERRUPTED and not (
             state.status == RunStatus.QUEUED
             and state.resume_count > 0
             and state.last_interrupted_at is not None
         ):
             raise RunConflictError("只有 interrupted 或已恢复重新入队的任务才能继续执行")
 
+        # 在状态变更前先完成当前工具注册策略预检；策略不再允许重放时，
+        # 任务必须保持 interrupted，不能先重新入队再发现无法安全执行。
         plan = coordinator.inspect(run_id)
+        if not plan.can_resume:
+            raise RecoveryBlockedError(plan)
+        transcript = self._load_session_history(state)
+        self._validate_replay_tools(plan, transcript)
+
+        if state.status == RunStatus.INTERRUPTED:
+            coordinator.resume(run_id)
+            state = self._runtime_store.get_run(run_id)
+            if state is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            plan = coordinator.inspect(run_id)
+
         if not plan.can_resume:
             raise RecoveryBlockedError(plan)
         if plan.state_revision != state.revision or plan.message_cursor != state.message_cursor:
             raise RunConflictError("恢复计划与当前运行快照不一致")
-
-        transcript = self._load_session_history(state)
-        self._validate_replay_tools(plan, transcript)
         return await self.run(state, transcript, _recovery_plan=plan)
 
     def _load_session_history(self, state: RunState) -> list[Message]:
