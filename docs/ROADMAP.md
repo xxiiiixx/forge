@@ -28,7 +28,9 @@
 
 ## 阶段 2：编程工具与权限策略
 
-- [ ] 工作区登记和路径边界控制。
+- [x] 实现进程内 WorkspaceRegistry：用户显式登记已存在目录，保存规范化根路径并拒绝重复根目录/名称。
+- [x] 实现 WorkspacePathResolver：拒绝 POSIX/Windows 绝对路径、路径遍历、Windows ADS 冒号和符号链接越界。
+- [ ] 实现安全文件打开：目录文件描述符、openat / O_NOFOLLOW、特殊文件拒绝及 TOCTOU 防护。
 - [ ] 只读文件系统工具和代码搜索工具。
 - [ ] 文件写入、补丁应用与变更审查。
 - [ ] 完整 PermissionEngine、审批绑定和暂停/恢复审批流程（当前只有 allow/deny 授权回调，默认拒绝）。
