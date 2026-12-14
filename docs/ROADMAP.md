@@ -59,7 +59,12 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [ ] 增加 Worker 租约/心跳与硬崩溃检测；当前恢复入口要求运行状态已持久化为 interrupted 或恢复后的 queued。
+- [x] 为 RuntimeStore 增加 Worker 与 Run 双层租约表及 schema version 3 迁移。
+- [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
+- [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
+- [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
+- [x] 增加 Worker 心跳、租约冲突、fencing、过期回收和 SQLite 重启后完整恢复集成测试。
+- [ ] 将 WorkerLeaseReaper 接入未来 FastAPI/Worker 应用的启动与关闭生命周期。
 - [ ] 为未知且不可重放的工具实现人工对账与审批工作流，并补充最终回答提交边界的进程崩溃测试。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
@@ -67,7 +72,7 @@
 - [ ] FastAPI 项目、会话和运行任务接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化 queued 任务的执行过程、工具调用阶段和终态，并通过 resume() 消费恢复计划；已覆盖 SQLite 重启后的安全接管、首次执行、安全重放、结果复用和非安全重放阻断。Worker 硬崩溃检测、人工对账、审批协调、SSE 与 API 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复和旧 Worker 写入阻断。尚需将回收器接入未来应用生命周期；人工对账、审批协调、SSE 与 API 尚未实现。
 
 ## 阶段 4：Web 应用
 
