@@ -453,13 +453,15 @@ def test_commit_run_update_advances_cursor_to_persisted_message(runtime_stores) 
     assert store.latest_message_sequence(queued.session_id) == 1
 
 
-def test_runtime_store_migrates_schema_version_five_to_seven(tmp_path) -> None:
+def test_runtime_store_migrates_schema_version_five_to_eight(tmp_path) -> None:
     database = tmp_path / "review-ledger-migration.db"
     event_store = SQLiteEventStore(database)
     SQLiteRuntimeStore(event_store)
 
-    # 模拟已有 schema v5 的数据库：移除 v6/v7 对象和对应版本标记。
+    # 模拟已有 schema v5 的数据库：移除 v6/v7/v8 对象和对应版本标记。
     with event_store.transaction() as connection:
+        connection.execute("DROP TABLE workspace_patch_transaction_items")
+        connection.execute("DROP TABLE workspace_patch_transactions")
         connection.execute("DROP TABLE workspace_registrations")
         connection.execute("DROP TABLE workspace_change_review_verifications")
         connection.execute("DROP TABLE workspace_change_reviews")
@@ -482,10 +484,12 @@ def test_runtime_store_migrates_schema_version_five_to_seven(tmp_path) -> None:
                 "SELECT MAX(version) AS version FROM runtime_store_schema_migrations"
             ).fetchone()["version"]
 
-        assert version == 7
+        assert version == 8
         assert "workspace_change_reviews" in tables
         assert "workspace_change_review_verifications" in tables
         assert "workspace_registrations" in tables
+        assert "workspace_patch_transactions" in tables
+        assert "workspace_patch_transaction_items" in tables
         assert reopened_store.list_workspace_change_reviews(
             workspace_id=uuid4()
         ) == ()
