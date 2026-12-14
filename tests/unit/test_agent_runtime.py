@@ -1340,6 +1340,7 @@ async def test_workspace_write_tool_is_not_executed_until_runtime_approval(
 ) -> None:
     runtime_store, _ = persistent_stores
     root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
     registry = WorkspaceRegistry()
     workspace = registry.register(root, name="approval-write")
     writer = WorkspaceFileWriter(registry)
