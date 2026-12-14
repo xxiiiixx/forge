@@ -21,6 +21,7 @@
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
+| WorkspaceRegistry | 已实现第一版 | `src/forge/workspaces/registry.py`；进程内登记授权目录，并通过 WorkspacePathResolver 校验相对路径和符号链接边界 |
 | AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
 | WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
