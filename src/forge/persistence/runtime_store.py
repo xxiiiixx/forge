@@ -137,6 +137,7 @@ class ToolInvocationStatus(StrEnum):
 
     PREPARED = "prepared"  # 已记录调用请求，但尚未进入处理函数。
     EXECUTING = "executing"  # 已越过执行边界，崩溃后结果可能未知。
+    RECONCILED_NOT_EXECUTED = "reconciled_not_executed"  # 人工确认未产生副作用，可重新执行。
     SUCCEEDED = "succeeded"  # 成功结果和 tool 消息已原子持久化。
     FAILED = "failed"  # 失败结果和 tool 消息已原子持久化。
 
@@ -222,6 +223,21 @@ class ToolInvocationResultDraft(ImmutableModel):
         return normalize_utc_timestamp(value, "finished_at")
 
 
+class ToolInvocationReconciliationDraft(ImmutableModel):
+    """人工确认工具未执行时，用于原子更新调用阶段的草稿。"""
+
+    tool_call_id: UUID = Field(description="需要解除未知执行状态的 Forge 工具调用 ID")
+    reconciled_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="人工核对完成时间",
+    )
+
+    @field_validator("reconciled_at")
+    @classmethod
+    def normalize_reconciled_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "reconciled_at")
+
+
 class StoredToolInvocation(ImmutableModel):
     """带有执行阶段和最终结果的持久化工具调用记录。"""
 
@@ -279,14 +295,17 @@ class StoredToolInvocation(ImmutableModel):
                 )
             ):
                 raise ValueError("prepared 调用不能包含执行时间或结果")
-        elif self.status == ToolInvocationStatus.EXECUTING:
+        elif self.status in {
+            ToolInvocationStatus.EXECUTING,
+            ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
+        }:
             if self.started_at is None:
-                raise ValueError("executing 调用必须包含 started_at")
+                raise ValueError(f"{self.status.value} 调用必须包含 started_at")
             if any(
                 value is not None
                 for value in (self.finished_at, self.result_message_id, self.result)
             ):
-                raise ValueError("executing 调用不能包含完成时间或结果")
+                raise ValueError(f"{self.status.value} 调用不能包含完成时间或结果")
         elif self.status == ToolInvocationStatus.SUCCEEDED:
             if (
                 self.started_at is None
@@ -1181,6 +1200,8 @@ class SQLiteRuntimeStore:
                 raise ToolInvocationConflictError("started 事件中的工具名称与调用记录不一致")
             if invocation.status == ToolInvocationStatus.PREPARED:
                 expected_status = ToolInvocationStatus.PREPARED
+            elif invocation.status == ToolInvocationStatus.RECONCILED_NOT_EXECUTED:
+                expected_status = ToolInvocationStatus.RECONCILED_NOT_EXECUTED
             elif (
                 allow_replay
                 and invocation.status == ToolInvocationStatus.EXECUTING
@@ -1380,6 +1401,58 @@ class SQLiteRuntimeStore:
             )
 
     @staticmethod
+    def _reconcile_tool_invocations_in_transaction(
+        connection: sqlite3.Connection,
+        run_id: UUID,
+        drafts: tuple[ToolInvocationReconciliationDraft, ...],
+    ) -> None:
+        """将人工确认未执行的调用标记为可重新执行，并保留原开始时间。"""
+        if not drafts:
+            return
+        run_row = SQLiteRuntimeStore._get_run_row(connection, run_id)
+        if run_row is None:
+            raise RunNotFoundError(f"run_id={run_id} 不存在")
+        if run_row["status"] != RunStatus.INTERRUPTED.value:
+            raise RunConflictError("只有 interrupted 状态的任务才能人工核对工具调用")
+
+        for draft in drafts:
+            row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(draft.tool_call_id)),
+            ).fetchone()
+            if row is None:
+                raise ToolInvocationConflictError(
+                    f"工具调用 {draft.tool_call_id} 不存在"
+                )
+            invocation = SQLiteRuntimeStore._stored_tool_invocation(row)
+            if (
+                invocation.status != ToolInvocationStatus.EXECUTING
+                or invocation.replay_safe
+            ):
+                raise ToolInvocationConflictError(
+                    "只有结果未知且不允许自动重放的 executing 调用才能确认未执行"
+                )
+            if invocation.started_at is None or draft.reconciled_at < invocation.started_at:
+                raise ValueError("人工核对时间不能早于工具开始时间")
+
+            connection.execute(
+                """
+                UPDATE tool_invocations
+                SET status = ?
+                WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                """,
+                (
+                    ToolInvocationStatus.RECONCILED_NOT_EXECUTED.value,
+                    str(run_id),
+                    str(draft.tool_call_id),
+                    ToolInvocationStatus.EXECUTING.value,
+                ),
+            )
+
+    @staticmethod
     def _stored_tool_invocation(row: sqlite3.Row) -> StoredToolInvocation:
         """将 SQLite 行转换为经过校验的不可变工具调用记录。"""
         result_json = row["result_json"]
@@ -1488,6 +1561,7 @@ class SQLiteRuntimeStore:
         events: Iterable[RuntimeEventDraft] = (),
         tool_invocations: Iterable[ToolInvocationDraft] = (),
         tool_invocation_results: Iterable[ToolInvocationResultDraft] = (),
+        tool_invocation_reconciliations: Iterable[ToolInvocationReconciliationDraft] = (),
         expected_session_sequence: int | None = None,
         lease_token: UUID | None = None,
         lease_at: datetime | None = None,
@@ -1502,6 +1576,7 @@ class SQLiteRuntimeStore:
         event_items = tuple(events)
         invocation_items = tuple(tool_invocations)
         invocation_result_items = tuple(tool_invocation_results)
+        reconciliation_items = tuple(tool_invocation_reconciliations)
         if any(not isinstance(message, Message) for message in message_items):
             raise TypeError("messages 中的每一项都必须是 Message")
         self._validate_unique_message_ids(message_items)
@@ -1523,18 +1598,33 @@ class SQLiteRuntimeStore:
             raise TypeError(
                 "tool_invocation_results 中的每一项都必须是 ToolInvocationResultDraft"
             )
+        if any(
+            not isinstance(item, ToolInvocationReconciliationDraft)
+            for item in reconciliation_items
+        ):
+            raise TypeError(
+                "tool_invocation_reconciliations 中的每一项都必须是 "
+                "ToolInvocationReconciliationDraft"
+            )
         draft_ids = [item.tool_call_id for item in invocation_items]
         draft_positions = [
             (item.assistant_message_id, item.call_index)
             for item in invocation_items
         ]
         result_ids = [item.tool_call_id for item in invocation_result_items]
+        reconciliation_ids = [item.tool_call_id for item in reconciliation_items]
         if len(draft_positions) != len(set(draft_positions)):
             raise ValueError("同一 assistant 消息中的工具调用顺序不能重复")
-        if len(draft_ids) != len(set(draft_ids)) or len(result_ids) != len(set(result_ids)):
+        if (
+            len(draft_ids) != len(set(draft_ids))
+            or len(result_ids) != len(set(result_ids))
+            or len(reconciliation_ids) != len(set(reconciliation_ids))
+        ):
             raise ValueError("同一批工具调用记录不能包含重复 ToolCall ID")
         if set(draft_ids) & set(result_ids):
             raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
+        if set(reconciliation_ids) & (set(draft_ids) | set(result_ids)):
+            raise ValueError("同一事务不能重复处理同一条工具调用记录")
 
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
@@ -1548,7 +1638,13 @@ class SQLiteRuntimeStore:
                 at=lease_at,
                 allow_expired=(
                     previous_state.status == RunStatus.INTERRUPTED
-                    and state.status == RunStatus.QUEUED
+                    and (
+                        state.status == RunStatus.QUEUED
+                        or (
+                            state.status == RunStatus.INTERRUPTED
+                            and bool(reconciliation_items or invocation_result_items)
+                        )
+                    )
                 ),
             )
             self._check_run_revision(row, state, expected_revision)
@@ -1584,6 +1680,11 @@ class SQLiteRuntimeStore:
                 state.run_id,
                 invocation_result_items,
                 message_items,
+            )
+            self._reconcile_tool_invocations_in_transaction(
+                connection,
+                state.run_id,
+                reconciliation_items,
             )
 
             run_cursor_row = connection.execute(
