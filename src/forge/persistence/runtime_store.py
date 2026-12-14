@@ -19,6 +19,8 @@ from forge.events import (
     ToolCallCompletedData,
     ToolCallFailedData,
     ToolApprovalOutcome,
+    ToolApprovalRequiredData,
+    ToolApprovalResolvedData,
     ToolCallReconciledData,
     ToolCallReconciliationOutcome,
     ToolCallStartedData,
@@ -1363,6 +1365,53 @@ class SQLiteRuntimeStore:
             ).fetchall()
         return tuple(self._stored_tool_invocation(row) for row in rows)
 
+
+    def get_tool_approval(self, approval_id: UUID) -> StoredToolApproval | None:
+        """按审批请求 ID 读取审批状态和不可变绑定。"""
+        if not isinstance(approval_id, UUID):
+            raise TypeError("approval_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM tool_approvals WHERE approval_id = ?",
+                (str(approval_id),),
+            ).fetchone()
+        return self._stored_tool_approval(row) if row is not None else None
+
+    def get_tool_approval_for_call(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+    ) -> StoredToolApproval | None:
+        """按运行和工具调用读取唯一审批请求。"""
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM tool_approvals
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return self._stored_tool_approval(row) if row is not None else None
+
+    def list_tool_approvals(self, run_id: UUID) -> tuple[StoredToolApproval, ...]:
+        """按创建时间列出某次运行的审批请求和最终决策。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            if self._get_run_row(connection, run_id) is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            rows = connection.execute(
+                """
+                SELECT * FROM tool_approvals
+                WHERE run_id = ?
+                ORDER BY created_at ASC, approval_id ASC
+                """,
+                (str(run_id),),
+            ).fetchall()
+        return tuple(self._stored_tool_approval(row) for row in rows)
+
     def _reconcile_tool_invocation(
         self,
         run_id: UUID,
@@ -1769,6 +1818,134 @@ class SQLiteRuntimeStore:
                     draft.created_at.isoformat(),
                 ),
             )
+
+
+    def _insert_tool_approvals_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        previous_state: RunState,
+        state: RunState,
+        drafts: tuple[ToolApprovalDraft, ...],
+    ) -> None:
+        """验证待审批调用的原始参数，并将请求绑定写入审批账本。"""
+        if not drafts:
+            return
+        if state.status != RunStatus.WAITING_FOR_APPROVAL:
+            raise ToolApprovalConflictError("创建审批请求时运行必须处于 waiting_for_approval")
+        previous_pending = set(previous_state.pending_approvals)
+        current_pending = set(state.pending_approvals)
+        for draft in drafts:
+            binding = draft.binding
+            if binding.run_id != state.run_id:
+                raise ToolApprovalConflictError("审批绑定必须属于当前运行")
+            if binding.tool_call_id not in current_pending:
+                raise ToolApprovalConflictError("审批绑定的工具调用必须保留在 pending_approvals 中")
+            if binding.tool_call_id in previous_pending:
+                raise ToolApprovalConflictError("同一工具调用不能重复创建审批请求")
+
+            invocation_row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(state.run_id), str(binding.tool_call_id)),
+            ).fetchone()
+            if invocation_row is None:
+                raise ToolApprovalConflictError("审批请求必须引用已持久化的工具调用")
+            invocation = self._stored_tool_invocation(invocation_row)
+            if invocation.status != ToolInvocationStatus.PREPARED:
+                raise ToolApprovalConflictError("只有尚未执行的 prepared 工具调用才能等待审批")
+            if (
+                invocation.name != binding.tool_name
+                or invocation.arguments_sha256 != binding.arguments_sha256
+            ):
+                raise ToolApprovalConflictError("审批绑定与原始工具调用名称或参数摘要不一致")
+
+            existing = connection.execute(
+                """
+                SELECT 1 FROM tool_approvals
+                WHERE approval_id = ? OR (run_id = ? AND tool_call_id = ?)
+                """,
+                (str(draft.approval_id), str(state.run_id), str(binding.tool_call_id)),
+            ).fetchone()
+            if existing is not None:
+                raise ToolApprovalConflictError("该审批请求或工具调用已经存在审批记录")
+
+            connection.execute(
+                """
+                INSERT INTO tool_approvals (
+                    approval_id, run_id, tool_call_id, binding_json,
+                    status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(draft.approval_id),
+                    str(state.run_id),
+                    str(binding.tool_call_id),
+                    binding.model_dump_json(),
+                    ToolApprovalStatus.PENDING.value,
+                    draft.created_at.isoformat(),
+                ),
+            )
+
+    def _resolve_tool_approvals_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        previous_state: RunState,
+        state: RunState,
+        drafts: tuple[ToolApprovalResolutionDraft, ...],
+    ) -> None:
+        """将审批请求改为一次性 approved/rejected 决策，并核对状态迁移。"""
+        removed_call_ids = set(previous_state.pending_approvals) - set(state.pending_approvals)
+        resolution_call_ids: set[UUID] = set()
+        for draft in drafts:
+            row = connection.execute(
+                """
+                SELECT * FROM tool_approvals
+                WHERE approval_id = ? AND run_id = ?
+                """,
+                (str(draft.approval_id), str(state.run_id)),
+            ).fetchone()
+            if row is None:
+                raise ToolApprovalConflictError("审批请求不存在或不属于当前运行")
+            approval = self._stored_tool_approval(row)
+            if approval.status != ToolApprovalStatus.PENDING:
+                raise ToolApprovalConflictError("审批请求已经处理，不能重复决策")
+            tool_call_id = approval.binding.tool_call_id
+            if tool_call_id not in previous_state.pending_approvals:
+                raise ToolApprovalConflictError("审批请求不属于运行当前待审批列表")
+            if tool_call_id in state.pending_approvals:
+                raise ToolApprovalConflictError("处理后的审批调用必须从 pending_approvals 移除")
+            if draft.resolved_at < approval.created_at:
+                raise ToolApprovalConflictError("审批决策时间不能早于请求创建时间")
+            resolution_call_ids.add(tool_call_id)
+
+            connection.execute(
+                """
+                UPDATE tool_approvals
+                SET status = ?, resolved_at = ?, reviewer_id = ?
+                WHERE approval_id = ? AND status = ?
+                """,
+                (
+                    ToolApprovalStatus(draft.outcome.value).value,
+                    draft.resolved_at.isoformat(),
+                    draft.reviewer_id,
+                    str(draft.approval_id),
+                    ToolApprovalStatus.PENDING.value,
+                ),
+            )
+
+        if removed_call_ids != resolution_call_ids:
+            raise ToolApprovalConflictError(
+                "RunState 移除的待审批调用必须与本次持久化决策一一对应"
+            )
+        if drafts and state.status not in {
+            RunStatus.WAITING_FOR_APPROVAL,
+            RunStatus.RUNNING,
+        }:
+            raise ToolApprovalConflictError("处理审批后运行必须继续等待其他审批或恢复 running")
+        if not drafts and removed_call_ids:
+            raise ToolApprovalConflictError("移除待审批调用必须同时持久化审批决策")
 
     def _complete_tool_invocations_in_transaction(
         self,
