@@ -534,8 +534,9 @@ class SQLiteRuntimeStore:
         *,
         event: RuntimeEventDraft,
         at: datetime | None = None,
+        allow_replay: bool = False,
     ) -> StoredToolInvocation:
-        """在工具处理函数启动前，原子记录 executing 阶段和 started 事件。"""
+        """原子记录首次执行或明确允许的安全重放开始事件。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
         if not isinstance(event, RuntimeEventDraft):
@@ -547,6 +548,8 @@ class SQLiteRuntimeStore:
         if event.run_id != run_id or event.data.tool_call_id != tool_call_id:
             raise ValueError("started 事件必须关联指定的 run_id 和 tool_call_id")
 
+        if not isinstance(allow_replay, bool):
+            raise TypeError("allow_replay 必须是布尔值")
         timestamp = normalize_utc_timestamp(at or event.created_at, "at")
         if timestamp != event.created_at:
             raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
@@ -575,14 +578,24 @@ class SQLiteRuntimeStore:
                     f"run_id={run_id} 的工具调用 {tool_call_id} 尚未准备"
                 )
             invocation = self._stored_tool_invocation(row)
-            if invocation.status != ToolInvocationStatus.PREPARED:
+            if invocation.name != event.data.name:
+                raise ToolInvocationConflictError("started 事件中的工具名称与调用记录不一致")
+            if invocation.status == ToolInvocationStatus.PREPARED:
+                expected_status = ToolInvocationStatus.PREPARED
+            elif (
+                allow_replay
+                and invocation.status == ToolInvocationStatus.EXECUTING
+                and invocation.replay_safe
+            ):
+                expected_status = ToolInvocationStatus.EXECUTING
+            else:
                 raise ToolInvocationConflictError(
                     f"工具调用 {tool_call_id} 不能从 {invocation.status.value} 启动"
                 )
-            if invocation.name != event.data.name:
-                raise ToolInvocationConflictError("started 事件中的工具名称与调用记录不一致")
             if timestamp < invocation.created_at:
                 raise ValueError("工具开始时间不能早于调用记录创建时间")
+            if invocation.started_at is not None and timestamp < invocation.started_at:
+                raise ValueError("重放开始时间不能早于上一次工具开始时间")
 
             connection.execute(
                 """
@@ -595,7 +608,7 @@ class SQLiteRuntimeStore:
                     timestamp.isoformat(),
                     str(run_id),
                     str(tool_call_id),
-                    ToolInvocationStatus.PREPARED.value,
+                    expected_status.value,
                 ),
             )
             self._event_store.append_many_in_transaction(connection, (event,))
