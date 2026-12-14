@@ -525,7 +525,7 @@ class RunState(ImmutableModel):
         *,
         at: datetime | None = None,
     ) -> "RunState":
-        """记录一个审批已处理；最后一个审批处理完毕后恢复运行。"""
+        """记录一个审批已处理；最后一个审批处理完毕后重新排队。"""
         if self.status != RunStatus.WAITING_FOR_APPROVAL:
             raise ValueError("只有 waiting_for_approval 状态才能处理审批")
         if tool_call_id not in self.pending_approvals:
@@ -536,7 +536,8 @@ class RunState(ImmutableModel):
         )
         updates: dict[str, object] = {"pending_approvals": remaining}
         if not remaining:
-            updates["status"] = RunStatus.RUNNING
+            # 审批决策本身不持有 Worker 租约；恢复执行前必须重新排队并认领。
+            updates["status"] = RunStatus.QUEUED
         return self._replace(at=at, **updates)
 
     def provide_input(
