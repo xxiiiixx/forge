@@ -1,5 +1,6 @@
 """将已授权工作区的安全文件操作能力注册为模型工具。"""
 
+import asyncio
 from collections.abc import Mapping  # noqa: I001
 import hashlib
 import json
@@ -451,7 +452,7 @@ def create_workspace_git_handlers(
 
     async def git_status(arguments: Mapping[str, Any]) -> str:
         """返回分支和文件状态摘要。"""
-        result = inspector.status(parse_workspace_id(arguments))
+        result = await asyncio.to_thread(inspector.status, parse_workspace_id(arguments))
         return result.model_dump_json()
 
     async def git_diff(arguments: Mapping[str, Any]) -> str:
@@ -459,7 +460,11 @@ def create_workspace_git_handlers(
         staged = arguments.get("staged", False)
         if not isinstance(staged, bool):
             raise ValueError("staged 必须是布尔值")
-        result = inspector.diff(parse_workspace_id(arguments), staged=staged)
+        result = await asyncio.to_thread(
+            inspector.diff,
+            parse_workspace_id(arguments),
+            staged=staged,
+        )
         return result.model_dump_json()
 
     async def git_log(arguments: Mapping[str, Any]) -> str:
@@ -467,7 +472,11 @@ def create_workspace_git_handlers(
         limit = arguments.get("limit", 10)
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit 必须是整数")
-        result = inspector.log(parse_workspace_id(arguments), limit=limit)
+        result = await asyncio.to_thread(
+            inspector.log,
+            parse_workspace_id(arguments),
+            limit=limit,
+        )
         return result.model_dump_json()
 
     return {
