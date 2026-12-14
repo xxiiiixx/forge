@@ -1,6 +1,7 @@
 """用户显式登记的工作区及其路径边界校验。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from os import PathLike, fspath
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -219,6 +220,17 @@ class WorkspaceRegistry:
         if workspace is None:
             raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
         return workspace
+
+    @contextmanager
+    def access(self, workspace_id: UUID) -> Iterator[Workspace]:
+        """在短时访问期间固定工作区登记，避免并发注销打断文件操作。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._lock:
+            workspace = self._by_id.get(workspace_id)
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            yield workspace
 
     def list(self) -> tuple[Workspace, ...]:
         """返回稳定排序的工作区快照。"""
