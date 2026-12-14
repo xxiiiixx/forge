@@ -18,6 +18,7 @@ from forge.persistence import (
     StoredMessage,
     StoredToolInvocation,
     ToolInvocationConflictError,
+    ToolInvocationStatus,
 )
 from forge.runtime.recovery_planner import (
     RecoveryActionKind,
@@ -115,7 +116,7 @@ class RecoveryCoordinator:
         if invocation is None:
             raise ToolInvocationConflictError("待人工核对的工具调用记录不存在")
         if (
-            invocation.status.value != "executing"
+            invocation.status != ToolInvocationStatus.EXECUTING
             or invocation.replay_safe
         ):
             raise ToolInvocationConflictError(
