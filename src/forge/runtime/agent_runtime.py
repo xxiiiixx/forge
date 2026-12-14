@@ -660,7 +660,20 @@ class AgentRuntime:
                 continue
             call = calls.get(action.tool_call_id)
             if call is None:
-                continue  # Planner 已校验关联；缺失时由后续快照一致性检查阻止。
+                issue = RecoveryIssue(
+                    code="recovery_call_missing",
+                    message="恢复动作引用的 assistant 工具调用不存在",
+                    tool_call_id=action.tool_call_id,
+                )
+                blocked_plan = plan.model_copy(
+                    update={
+                        "issues": (*plan.issues, issue),
+                        "validation": plan.validation.model_copy(
+                            update={"tool_calls_reconciled": False}
+                        ),
+                    }
+                )
+                raise RecoveryBlockedError(blocked_plan)
             try:
                 definition = self._dispatcher.registry.get(call.name)
             except LookupError:
