@@ -52,6 +52,8 @@ class Workspace(ImmutableModel):
     workspace_id: UUID = Field(default_factory=uuid4, description="工作区唯一标识")
     name: str = Field(min_length=1, max_length=128, description="工作区显示名称")
     root_path: Path = Field(description="规范化后的绝对工作区根路径")
+    root_device: int = Field(ge=0, strict=True, description="登记时根目录所在设备标识")
+    root_inode: int = Field(ge=0, strict=True, description="登记时根目录 inode 标识")
     registered_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
         description="工作区登记时间",
@@ -156,6 +158,12 @@ class WorkspacePathResolver:
             raise WorkspaceRootUnavailableError("工作区根目录已不可访问") from error
         if root != workspace.root_path or not root.is_dir():
             raise WorkspaceRootUnavailableError("工作区根目录已改变或不再是目录")
+        metadata = root.stat()
+        if (
+            metadata.st_dev != workspace.root_device
+            or metadata.st_ino != workspace.root_inode
+        ):
+            raise WorkspaceRootUnavailableError("工作区根目录已被替换")
         return root
 
 
@@ -202,9 +210,15 @@ class WorkspaceRegistry:
             raise WorkspaceRegistrationError("工作区根路径必须指向目录")
 
         workspace_name = name if name is not None else (canonical_root.name or "workspace")
+        try:
+            root_metadata = canonical_root.stat()
+        except OSError as error:
+            raise WorkspaceRegistrationError("无法读取工作区根目录元数据") from error
         workspace = Workspace(
             name=workspace_name,
             root_path=canonical_root,
+            root_device=root_metadata.st_dev,
+            root_inode=root_metadata.st_ino,
             registered_at=self._clock(),
         )
         name_key = workspace.name.casefold()
