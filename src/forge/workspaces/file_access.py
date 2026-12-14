@@ -144,6 +144,8 @@ class WorkspaceFileReader:
                         directory_flags,
                         dir_fd=directory_fds[-1],
                     )
+                except FileNotFoundError as error:
+                    raise WorkspaceFileNotFoundError("工作区路径组件不存在") from error
                 except OSError as error:
                     raise WorkspacePathError(
                         "工作区路径组件无法通过 no-follow 方式打开"
@@ -176,6 +178,8 @@ class WorkspaceFileReader:
                     file_flags,
                     dir_fd=directory_fds[-1],
                 )
+            except FileNotFoundError as error:
+                raise WorkspaceFileNotFoundError("工作区文件不存在") from error
             except OSError as error:
                 raise WorkspacePathError("文件无法通过安全路径边界打开") from error
 
@@ -200,10 +204,12 @@ class WorkspaceFileReader:
                 raise WorkspaceFileTooLargeError("文件读取期间增长并超过字节数限制")
             return bytes(content)
         finally:
-            if file_fd is not None:
-                os.close(file_fd)
-            for directory_fd in reversed(directory_fds):
-                os.close(directory_fd)
+            try:
+                if file_fd is not None:
+                    os.close(file_fd)
+            finally:
+                for directory_fd in reversed(directory_fds):
+                    os.close(directory_fd)
 
     @staticmethod
     def _require_secure_open_support() -> None:
