@@ -18,7 +18,7 @@
 |---|---|---|
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
-| 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
+| 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 提供 OpenAI 兼容 Chat Completions 适配器，暂不支持流式输出 |
 | AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主身份认证与审批 UI 尚未实现；审批 API 已提供宿主注入点 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
@@ -32,9 +32,33 @@
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
+## 终端快速开始
+
+使用 Python 3.12+ 和 uv。在 Forge 仓库执行 `uv tool install .`，再进入允许模型读取的项目目录。开发时也可以在仓库根目录使用 `uv sync --dev` 和 `uv run forge --help`。
+
+```bash
+# Bash。也可复用已配置的 OPENAI_API_KEY
+export FORGE_MODEL="gpt-4o-mini"
+read -rs -p "API key: " FORGE_API_KEY
+export FORGE_API_KEY
+forge init
+forge run "读取 README.md，概括项目用途"
+forge chat
+forge sessions
+forge resume <session-id>
+```
+
+- 使用支持工具调用的 Chat Completions 模型。默认地址为 `https://api.openai.com/v1`。可用 `FORGE_BASE_URL` 指定可信 HTTPS 服务或本机 HTTP 服务，路径应包含供应商所需的版本前缀。配置自定义地址时请同时设置专用密钥。客户端不使用环境代理。
+- `FORGE_TIMEOUT` 默认 60 秒，按 HTTP 操作计时。`FORGE_RETRIES` 默认 2，允许 0–5，适用于网络错误、超时、408、429 及部分 5xx。重试可能产生额外费用。每轮显示供应商返回的输入和输出 Token 用量。
+- 启动任务即授权读取当前目录。工具结果、对话和相关代码会发送给模型服务。仅在可信项目中运行。写文件和单文件补丁需要终端确认，默认拒绝，管道模式拒绝写入。没有 Shell 执行或 Docker 沙盒。
+- 输入 `/exit` 退出。用 `forge resume` 继续已完成的对话或处理待审批任务。异常退出后等待租约到期，再由运行时判断能否安全恢复。失败或取消的任务请新建会话。每个目录同一时间只运行一个 CLI。
+- 会话和工具日志以明文 SQLite 文件保存在工作区外的 `~/.forge`，可通过 `FORGE_HOME` 修改。请保护该目录。恢复时会重新发送历史，切换模型服务前请确认数据授权。
+
+运行 `uv run pytest tests/integration/test_cli.py` 验证模拟 HTTP 与真实本地文件、审批、会话恢复流程。配置模型密钥后可运行 `FORGE_LIVE_TEST=1 uv run pytest tests/integration/test_cli.py -k live`，会向模型发送临时测试目录中的样例数据并产生 API 费用。
+
 ## 尚未实现的主要能力
 
-- 真实模型供应商适配器和流式生成。
+- 流式生成。
 - 多文件补丁事务；Git 提交/推送和隔离工作树。工作区登记与基础管理 API 已支持按可信 owner_id 持久化和授权。单文件严格 Unified Diff、只读 Git 状态/差异/日志及不可变变更审查均已提供工具处理函数；WorkspaceToolset 已提供完整装配，但宿主仍需按主体隔离登记表并注入权限策略。
 - 宿主 API 身份认证、Host/Origin 校验、审批 UI 和 reviewer_id 的可信身份注入；审批 API 路由已实现，AgentRuntime 已负责审批请求创建、持久化决策、暂停和恢复。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
