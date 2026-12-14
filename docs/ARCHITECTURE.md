@@ -100,17 +100,17 @@ Python 核心模块负责：
 
 | 模块 | 当前实现与目标职责 | 当前未覆盖的边界 |
 |---|---|---|
-| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；最终回答原子提交 | 未实现完整审批和 SSE 发布 |
+| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；最终回答原子提交 | 未实现审批暂停/恢复和 SSE 发布 |
 | RecoveryCoordinator | 安全恢复校验与原子重新入队；提供默认拒绝、可注入授权策略的工具结果人工对账 | 人工对账 UI/API、宿主身份认证和完整审批流程尚未实现 |
 | WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher | 进程内登记授权目录；通过 dirfd/O_NOFOLLOW 读取文件并进行受限只读搜索；`workspace.read_file`、`workspace.search` 已通过 ToolDispatcher 暴露 | 尚无持久化和文件写入；并发目录重命名仍需更强防护 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE 和身份认证 |
 | WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 由 FastAPI lifespan 启动与停止；只回收 running 任务 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
-| ToolDispatcher | 已实现参数 Schema 校验、allow/deny 授权回调、超时、输出限制、只读工具并发及执行开始钩子；已接入 `workspace.read_file` 和 `workspace.search` | 尚无写入工具、审批暂停流程或隔离执行后端；重放安全由工具实现者显式声明 |
+| ToolDispatcher | 已实现参数 Schema 校验、PermissionEngine allow/deny/require_approval 决策、审批绑定校验、超时、输出限制和执行开始钩子；已接入 `workspace.read_file` 和 `workspace.search` | 尚无写入工具、AgentRuntime 审批暂停流程或隔离执行后端 |
 | ContextEngine | 目标职责是选择上下文、控制 Token 预算和压缩历史 | 尚未实现，当前仅有预留包目录 |
 | PermissionEngine / ToolDispatcher | 已实现第一版集成：精确工具规则、默认拒绝及 allow/deny/require_approval 决策；审批绑定由 Dispatcher 严格校验 | AgentRuntime 审批请求持久化、身份验证和暂停/恢复流程尚未实现 |
-| SessionManager | 目标职责是协调会话、运行记录、消息和检查点 | 尚未实现；SQLiteRuntimeStore 只提供底层存储原语 |
+| SessionManager | 目标职责是协调会话、运行记录、消息和检查点 | 尚未实现；SQLiteRuntimeStore 已提供运行、消息、工具调用和审批记录的底层存储原语 |
 | WorkspaceManager | 目标职责是登记工作区并校验路径边界 | 尚未实现 |
 | ExecutionBackend | 目标职责是在隔离环境中执行受限命令 | 尚未实现 |
 | EventBus | 已实现 RuntimeEvent 协议、SQLite EventStore 和事务性 Outbox / Publisher 原语 | 尚无统一事件总线或 SSE 推送集成 |
