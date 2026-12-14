@@ -19,7 +19,8 @@
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
-| 检查点协调与进程重启恢复 | 未实现 | 已持久化工具调用阶段，但没有恢复协调器、未知副作用人工对账和预算重算 |
+| RecoveryPlanner | 已实现第一版 | `src/forge/runtime/recovery_planner.py`；纯校验消息、工具调用关联、结果消息和预算，生成恢复动作，不执行恢复 |
+| 检查点协调与进程重启恢复 | 部分实现 | Planner 已提供决策；尚无 interrupted 扫描、状态迁移、执行恢复和人工对账工作流 |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
@@ -111,6 +112,17 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 3. **预算仍有效：** 重新计算已消耗步骤、Token、工具调用及运行时长，确认剩余预算足够继续执行。
 
 三项检查全部通过后，`resume()` 才能将任务转为 `queued`，由正常调度器重新启动；任一检查失败时保持中断状态，或由恢复协调器记录失败原因后转为 `failed`。恢复过程不直接将状态改成 `running`。
+
+第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
+
+工具动作按原始 assistant 消息顺序生成：
+
+- `prepared` → `execute`：记录已创建，但执行处理函数尚未开始。
+- `executing + replay_safe` → `replay`：工具实现明确承诺结果未知时可安全重放。
+- `executing + !replay_safe` → `manual_review`：副作用结果未知，阻止自动恢复。
+- `succeeded / failed` → `reuse_result`：复用已经与 tool 消息原子提交的结果。
+
+若最后一条 assistant 消息没有工具调用，Planner 会因当前持久化协议没有保存模型 `finish_reason` 而拒绝自动恢复，避免把可能的最终回答或失败响应误当成可继续的对话。已配置费用上限但缺少累计费用账本时，也会判定预算无法验证。Planner 只返回 `RecoveryPlan` 和 `ResumeValidation`，不会修改数据库、重放工具或调用 `RunState.resume()`；这些动作留给后续 RecoveryCoordinator。
 
 #### 3.1.4 消息、检查点与并发写入
 
@@ -391,7 +403,7 @@ result = await runtime.run(state, messages)
 - 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
 - 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
 
-当前尚未实现 running / interrupted 任务的恢复协调器、未完成工具调用对账、检查点恢复策略、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。恢复协调器后续只能自动重放 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+当前已实现 RecoveryPlanner 的快照校验与动作建议，但尚未实现 running / interrupted 任务扫描、恢复协调器、状态迁移、实际工具重放、人工对账工作流、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。后续协调器只能执行 Planner 验证通过的 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -619,14 +631,15 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 不得盲目重试提交代码或产生外部副作用等非幂等操作。
 
-## 11. 取消与恢复（目标设计；恢复协调器尚未实现）
+## 11. 取消与恢复（RecoveryPlanner 已实现；恢复协调器尚未实现）
 
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
 - 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
 - 进程异常退出且持久化状态为 `running` 时，将任务标记为 `interrupted`；不要把它误记为 `failed`。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
-- 恢复协调器必须验证检查点、对账所有未完成工具调用，并重新检查剩余预算；全部通过后将任务重新放入 `queued`，由正常调度器执行。
+- `RecoveryPlanner` 已提供纯恢复决策：校验消息与工具记录关联、参数摘要、结果消息、运行计数和可验证预算，并区分 `execute`、`replay`、`reuse_result` 与 `manual_review`；Planner 不执行任何副作用。
+- 后续 RecoveryCoordinator 必须读取完整快照、调用 Planner，并仅在 `ResumeValidation` 全部通过后调用 `RunState.resume()`，将任务重新放入 `queued`。
 - 如果某个修改类工具的执行结果未知，不得自动重放该操作；无法安全消除不确定性时，保持中断并要求人工处理，或记录明确的恢复失败。
 - 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
 - 对状态和进度的并发写入必须使用 revision compare-and-swap；冲突时重新加载状态，不得最后写入者覆盖。
@@ -635,4 +648,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、EventStore 和 RuntimeStore。`tests/integration/` 与 `tests/e2e/` 目前只有目录占位文件，尚无实际集成或端到端用例。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环，以及 EventStore / RuntimeStore 的事务和并发行为。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策，以及 EventStore / RuntimeStore 的事务和并发行为。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
