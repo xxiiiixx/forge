@@ -424,9 +424,11 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             "UPDATE runtime_runs SET payload_json = ? WHERE run_id = ?",
             (json.dumps(legacy_payload), str(state.run_id)),
         )
+        connection.execute("DROP TABLE runtime_run_leases")
+        connection.execute("DROP TABLE runtime_workers")
         connection.execute("DROP TABLE tool_invocations")
         connection.execute(
-            "DELETE FROM runtime_store_schema_migrations WHERE version = 2"
+            "DELETE FROM runtime_store_schema_migrations WHERE version > 1"
         )
     first_event_store.close()
 
@@ -442,7 +444,108 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             FROM runtime_store_schema_migrations
             """
         ).fetchone()
-    assert row["version"] == 3
+    assert row["version"] == 4
+    reopened_event_store.close()
+
+
+def test_runtime_store_migrates_schema_version_three_without_losing_invocations(
+    tmp_path,
+) -> None:
+    database = tmp_path / "runtime-v3.db"
+    event_store = SQLiteEventStore(database)
+    runtime_store = SQLiteRuntimeStore(event_store)
+    state, call, _ = prepare_invocation(runtime_store)
+
+    # 将当前表降回 version 3 的约束，模拟已经存在的旧数据库。
+    with event_store.transaction() as connection:
+        connection.execute(
+            """
+            CREATE TABLE tool_invocations_v3 (
+                run_id TEXT NOT NULL,
+                tool_call_id TEXT NOT NULL,
+                assistant_message_id TEXT NOT NULL,
+                call_index INTEGER NOT NULL CHECK (call_index >= 0),
+                name TEXT NOT NULL,
+                arguments_sha256 TEXT NOT NULL CHECK (length(arguments_sha256) = 64),
+                replay_safe INTEGER NOT NULL CHECK (replay_safe IN (0, 1)),
+                status TEXT NOT NULL CHECK (
+                    status IN ('prepared', 'executing', 'succeeded', 'failed')
+                ),
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                result_message_id TEXT,
+                result_json TEXT,
+                PRIMARY KEY (run_id, tool_call_id),
+                UNIQUE (run_id, assistant_message_id, call_index),
+                FOREIGN KEY (run_id)
+                    REFERENCES runtime_runs (run_id)
+                    ON DELETE RESTRICT,
+                FOREIGN KEY (assistant_message_id)
+                    REFERENCES session_messages (message_id)
+                    ON DELETE RESTRICT,
+                FOREIGN KEY (result_message_id)
+                    REFERENCES session_messages (message_id)
+                    ON DELETE RESTRICT,
+                CHECK (
+                    (status = 'prepared' AND started_at IS NULL
+                     AND finished_at IS NULL AND result_message_id IS NULL
+                     AND result_json IS NULL)
+                    OR
+                    (status = 'executing' AND started_at IS NOT NULL
+                     AND finished_at IS NULL AND result_message_id IS NULL
+                     AND result_json IS NULL)
+                    OR
+                    (status = 'succeeded' AND started_at IS NOT NULL
+                     AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
+                     AND result_json IS NOT NULL)
+                    OR
+                    (status = 'failed' AND finished_at IS NOT NULL
+                     AND result_message_id IS NOT NULL AND result_json IS NOT NULL)
+                )
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO tool_invocations_v3
+            SELECT * FROM tool_invocations
+            """
+        )
+        connection.execute("DROP TABLE tool_invocations")
+        connection.execute(
+            "ALTER TABLE tool_invocations_v3 RENAME TO tool_invocations"
+        )
+        connection.execute(
+            """
+            CREATE INDEX idx_tool_invocations_run_status
+            ON tool_invocations (run_id, status, created_at)
+            """
+        )
+        connection.execute(
+            "DELETE FROM runtime_store_schema_migrations WHERE version = 4"
+        )
+    event_store.close()
+
+    reopened_event_store = SQLiteEventStore(database)
+    migrated_store = SQLiteRuntimeStore(reopened_event_store)
+    migrated = migrated_store.get_tool_invocation(state.run_id, call.id)
+
+    assert migrated is not None
+    assert migrated.status == ToolInvocationStatus.PREPARED
+    assert migrated.name == call.name
+    with reopened_event_store.transaction() as connection:
+        row = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'table' AND name = 'tool_invocations'
+            """
+        ).fetchone()
+        version = connection.execute(
+            "SELECT MAX(version) AS version FROM runtime_store_schema_migrations"
+        ).fetchone()
+    assert "reconciled_not_executed" in row["sql"]
+    assert version["version"] == 4
     reopened_event_store.close()
 
 
