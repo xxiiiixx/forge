@@ -506,6 +506,8 @@ class WorkspaceChangeReviewer:
             return True
         try:
             self._reader.read_bytes(workspace_id, ".gitmodules")
+        except WorkspaceFileTooLargeError:
+            return True
         except WorkspaceError:
             return False
         return True
