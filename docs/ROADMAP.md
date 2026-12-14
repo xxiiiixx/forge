@@ -130,12 +130,12 @@
 
 ## 最近一次验证
 
-- 对应 PR：#44（将全部工作区工具与持久化审查账本组合为 AgentRuntime 工具集）
-- 相关前置合并：PR #22–#43（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API 和持久化工作区审查账本）
-- GitHub Actions：PR #44 Push #875
-- pytest：`602 passed`
+- 对应 PR：#45（按可信 owner_id 持久化并恢复工作区登记）
+- 相关前置合并：PR #22–#44（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API、持久化工作区审查账本及 WorkspaceToolset）
+- GitHub Actions：PR #45 Push #910
+- pytest：`611 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次新增覆盖：九个工作区工具统一注册、默认拒绝和显式只读授权、写入工具未授权时保持拒绝、审查账本使用可信 executing 调用上下文持久化，以及 AgentRuntime 与审查账本共享同一 SQLiteRuntimeStore。
+- 本次新增覆盖：SQLite schema v7 迁移、重启恢复、owner_id 隔离、跨 Registry 实例同步、软注销与历史保留、数据库身份不可变触发器、注销后重新登记、时间校验及根目录符号链接替换检测。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
