@@ -23,6 +23,7 @@
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
 | AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
 | WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
+| FastAPI 应用入口 | 已实现第一版 | `src/forge/api/app.py`；应用 lifespan 打开/关闭 SQLite 仓储，并管理 WorkerLeaseReaper 后台 Task |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。恢复集成测试已覆盖 SQLite 重启后的工具恢复；Worker 租约测试覆盖心跳续租、fencing、过期回收、后台扫描，以及失联任务重新进入 AgentRuntime.resume() 的完整链路；端到端测试目录仍只有占位文件。
