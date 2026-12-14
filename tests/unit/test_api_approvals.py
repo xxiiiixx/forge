@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -173,6 +174,11 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
     run_id = uuid4()
     approval_id = uuid4()
     runtime = FakeRuntime(run_id)
+    with pytest.raises(ValidationError):
+        ApprovalDecisionRequest.model_validate(
+            {"approved": True, "reviewer_id": "spoofed:reviewer"}
+        )
+
     def principal_resolver(request):
         return "authenticated:reviewer-7"
 
