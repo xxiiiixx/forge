@@ -18,11 +18,11 @@
 - `workspace.read_file` 已通过工作区工具工厂接入 ToolDispatcher；工作区 ID 与相对路径经过 JSON Schema 和读取器双重校验，实际执行仍由 ToolDispatcher 的授权回调、超时和输出上限控制。
 - `workspace.search` 已通过 ToolDispatcher 暴露；使用目录文件描述符和 no-follow 打开逐层遍历，不跟随符号链接，并限制目录深度/目录项数、文件数、单文件与总扫描字节数及返回匹配数；默认排除常见凭据文件和依赖/构建目录。
 - `workspace.write_file` 使用目录文件描述符逐层打开父目录，拒绝符号链接、特殊文件、敏感路径和缺失父目录；内容写入独占临时文件并 fsync，再通过同目录原子 rename 或 no-replace hardlink 发布。默认不覆盖既有文件，覆盖必须显式设置 overwrite=true；写入工具声明为非只读、非 replay-safe，必须由 PermissionEngine 明确授权。
-- `PermissionEngine` 已接入 ToolDispatcher：按工具名称精确匹配规则并默认拒绝；allow/deny 决策直接控制执行，require_approval 必须提供与运行 ID、工具调用 ID、参数摘要和策略快照完全匹配的绑定。SQLiteRuntimeStore schema version 5 已持久化审批绑定与一次性批准/拒绝决策，并将其与 RunState、RuntimeEvent、Outbox 原子提交；批准凭据会在 `mark_tool_invocation_started` 中与工具开始事件原子消费。AgentRuntime 已接入审批请求创建、waiting_for_approval 暂停、批准/拒绝决策和恢复；`reviewer_id` 必须由宿主从已认证主体注入，Forge 尚未提供认证机制或审批 UI/API。
+- `PermissionEngine` 已接入 ToolDispatcher：按工具名称精确匹配规则并默认拒绝；allow/deny 决策直接控制执行，require_approval 必须提供与运行 ID、工具调用 ID、参数摘要和策略快照完全匹配的绑定。SQLiteRuntimeStore schema version 5 已持久化审批绑定与一次性批准/拒绝决策，并将其与 RunState、RuntimeEvent、Outbox 原子提交；批准凭据会在 `mark_tool_invocation_started` 中与工具开始事件原子消费。AgentRuntime 已接入审批请求创建、waiting_for_approval 暂停、批准/拒绝决策和恢复。FastAPI 已提供审批查询与决策路由，但必须由宿主注入身份解析器、运行访问授权器和 AgentRuntime 提供器；`reviewer_id` 只能来自已认证主体。Forge 尚未提供内置认证机制、Host/Origin 防护或审批 UI。
 - ToolDefinition 提供默认关闭的 `replay_safe` 标记；它与只读并发标记相互独立，只有工具实现明确保证重复调用安全时才能启用。
 - 持久化模式逐个执行工具调用，并在启动下一项前保存当前结果；这是缩小崩溃不确定窗口的保守策略，暂不在持久化批次中启用只读并发。
 
-以下关键能力尚未实现：工作区持久化登记、补丁应用与变更审查、对并发目录重命名的更强防护、用户审批 UI、审批人身份认证与 reviewer_id 的可信注入、Docker 沙箱、API 身份认证与来源校验、密钥安全存储和完整审计协调。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
+以下关键能力尚未实现：工作区持久化登记、补丁应用与变更审查、对并发目录重命名的更强防护、审批 UI、宿主身份认证实现、Host/Origin 防护、Docker 沙箱、密钥安全存储和完整审计协调。审批 API 已有宿主注入点，但在配置真实认证和运行访问授权前不得对外暴露。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
 
 ## 1. 安全原则
 
@@ -125,6 +125,8 @@ Docker 是有用的隔离层，但不能保证完全抵御所有内核或容器�
 审批记录必须绑定用户、运行任务、工具调用 ID、规范化参数、工作区和策略版本。任何绑定信息发生变化，原审批立即失效。默认情况下，每次审批只能使用一次。
 
 ## 7. 本地 API 安全
+
+当前审批查询/决策路由默认 fail closed：只有宿主同时注入身份解析器和运行访问授权器后才能使用；决策接口还需要 AgentRuntime 提供器。`reviewer_id` 从认证主体取得，不能由请求体指定。Forge 尚未提供内置令牌签发、Host/Origin 校验或来源限制，因此宿主完成这些控制前不得对外暴露 API。
 
 - 默认只绑定 `127.0.0.1` 或 `::1`，不能绑定 `0.0.0.0`。
 - 对修改状态和敏感接口，要求使用每次安装生成的随机访问令牌。
