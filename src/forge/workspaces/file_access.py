@@ -402,7 +402,12 @@ class WorkspaceFileWriter:
             raise WorkspacePathError("拒绝写入常见凭据或私钥文件")
 
         with self._registry.access(workspace_id) as workspace:
-            return self._write_registered_file(workspace, parts, content, overwrite)
+            runtime_store = self._registry.runtime_store
+            if runtime_store is None:
+                return self._write_registered_file(workspace, parts, content, overwrite)
+            # 与多文件补丁共享 SQLite 写锁，避免普通写入插入事务中间。
+            with runtime_store.workspace_patch_write_lock():
+                return self._write_registered_file(workspace, parts, content, overwrite)
 
     def _write_registered_file(
         self,
