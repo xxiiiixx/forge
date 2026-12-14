@@ -339,6 +339,7 @@ class AgentRuntime:
         messages: Sequence[Message],
         *,
         _recovery_plan: RecoveryPlan | None = None,
+        _approval_resume: bool = False,
     ) -> AgentRunResult:
         """执行新任务，或由内部恢复入口传入已验证的恢复计划。
 
@@ -354,7 +355,16 @@ class AgentRuntime:
             raise ValueError("运行至少需要一条输入消息")
         if any(not isinstance(message, Message) for message in transcript):
             raise TypeError("messages 中的每一项都必须是 Message")
-        if _recovery_plan is None:
+        if _approval_resume:
+            if (
+                self._runtime_store is None
+                or state.status != RunStatus.QUEUED
+                or state.pending_approvals
+                or transcript[-1].role != MessageRole.ASSISTANT
+                or not transcript[-1].tool_calls
+            ):
+                raise RunConflictError("审批恢复必须包含原始 assistant 工具调用")
+        elif _recovery_plan is None:
             if transcript[-1].role != MessageRole.USER:
                 raise ValueError("新运行的输入必须以 user 消息结束")
         else:
@@ -371,7 +381,30 @@ class AgentRuntime:
                 raise RunConflictError("恢复计划与当前 queued 运行快照不一致")
 
         if self._runtime_store is not None:
-            if _recovery_plan is None:
+            if _approval_resume:
+                previous_state = state
+                state = state.transition(RunStatus.RUNNING, at=self._now())
+                resumed_event = self._event_draft(
+                    state,
+                    RuntimeEventType.RUN_STATUS_CHANGED,
+                    RunStatusChangedData(
+                        from_status=RunStatus.QUEUED,
+                        to_status=RunStatus.RUNNING,
+                        reason="全部审批已处理，恢复原始工具调用批次",
+                    ),
+                )
+                state = self._commit_update(
+                    previous_state,
+                    state,
+                    events=(resumed_event,),
+                )
+                state, transcript, approval_stopped = await self._execute_approved_tool_batch(
+                    state,
+                    transcript,
+                )
+                if approval_stopped:
+                    return AgentRunResult(state=state, messages=tuple(transcript))
+            elif _recovery_plan is None:
                 if state.status != RunStatus.QUEUED:
                     raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
                 self._runtime_store.create_run(state)
