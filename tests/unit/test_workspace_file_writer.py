@@ -1,5 +1,6 @@
 """安全工作区文件写入器测试。"""
 
+import hashlib
 import os
 
 import pytest
@@ -10,7 +11,6 @@ from forge.workspaces import (
     WorkspaceFileWriter,
     WorkspacePathError,
     WorkspaceRegistry,
-    WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
     WorkspaceSpecialFileError,
     WorkspaceWriteTooLargeError,
@@ -38,7 +38,7 @@ def test_writer_creates_utf8_file_and_returns_content_digest(tmp_path) -> None:
     assert written.read_text(encoding="utf-8") == "print('你好')\n"
     assert result.path == "src/新文件.py"
     assert result.bytes_written == len("print('你好')\n".encode("utf-8"))
-    assert result.sha256 == __import__("hashlib").sha256(
+    assert result.sha256 == hashlib.sha256(
         "print('你好')\n".encode("utf-8")
     ).hexdigest()
     assert result.created is True
