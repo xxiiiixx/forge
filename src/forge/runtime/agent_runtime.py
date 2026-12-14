@@ -197,7 +197,7 @@ class AgentRuntime:
             self._run_leases.pop(state.run_id, None)
             raise RuntimeError("AgentRuntime 必须在 asyncio Task 中运行")
         heartbeat_task = asyncio.create_task(
-            self._heartbeat_worker(run_task, worker_lease)
+            self._heartbeat_worker(run_task, worker_lease, run_lease)
         )
         try:
             result = await self._run_owned(
@@ -250,8 +250,9 @@ class AgentRuntime:
         self,
         run_task: asyncio.Task[object],
         worker_lease: WorkerLease,
+        run_lease: RunLease,
     ) -> None:
-        """持续续租；租约丢失时取消当前执行，避免失去所有权后继续写入。"""
+        """持续续租；当前运行租约丢失时取消执行，避免失去所有权后继续写入。"""
         if self._runtime_store is None:
             return
         while True:
@@ -262,6 +263,8 @@ class AgentRuntime:
                     worker_lease.lease_token,
                     lease_seconds=self._worker_lease_seconds,
                     now=self._now(),
+                    run_id=run_lease.run_id,
+                    run_lease_token=run_lease.lease_token,
                 )
                 if (
                     self._worker_lease is not None
