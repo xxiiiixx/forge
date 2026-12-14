@@ -72,11 +72,13 @@ class ForgeApiSettings(ImmutableModel):
         normalized: list[str] = []
         for raw_host in value:
             host = validate_trimmed_name(raw_host, "allowed_host").casefold().rstrip(".")
-            if not host or "*" in host or any(char in host for char in "/\\@:#"):
+            if not host or "*" in host:
                 raise ValueError("allowed_hosts 必须是明确的主机名或 IP 地址")
             try:
                 ip_address(host)
             except ValueError:
+                if any(char in host for char in "/\\@:#"):
+                    raise ValueError("allowed_hosts 必须是明确的主机名或 IP 地址")
                 labels = host.split(".")
                 if any(
                     not re.fullmatch(
