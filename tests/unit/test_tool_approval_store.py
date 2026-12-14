@@ -253,72 +253,107 @@ def test_approval_decision_and_run_state_commit_atomically(
 
 def test_multiple_approval_requests_are_listed_in_creation_order(stores) -> None:
     runtime_store, _ = stores
-    state, call, _, first_draft, _ = create_pending_approval(runtime_store)
-
-    second_call = ToolCall(
-        name="workspace.write_file",
-        arguments={"workspace_id": str(uuid4()), "path": "src/other.py", "content": "next"},
+    queued = make_state()
+    runtime_store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    user_message = Message(
+        role=MessageRole.USER,
+        content="执行两个受保护操作",
+        created_at=STARTED,
+    )
+    started_event = RuntimeEventDraft(
+        run_id=queued.run_id,
+        session_id=queued.session_id,
+        type=RuntimeEventType.RUN_STARTED,
+        data=RunStartedData(started_at=running.started_at),
+        created_at=STARTED,
+        state_revision=running.revision,
+    )
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=0,
+        messages=(user_message,),
+        events=(started_event,),
+        expected_session_sequence=0,
+    )
+    calls = (
+        ToolCall(
+            name="workspace.write_file",
+            arguments={"workspace_id": str(uuid4()), "path": "src/one.py", "content": "one"},
+        ),
+        ToolCall(
+            name="workspace.write_file",
+            arguments={"workspace_id": str(uuid4()), "path": "src/two.py", "content": "two"},
+        ),
     )
     assistant = Message(
         role=MessageRole.ASSISTANT,
         content=None,
-        tool_calls=(second_call,),
-        created_at=STARTED + timedelta(seconds=4),
+        tool_calls=calls,
+        created_at=STARTED + timedelta(seconds=1),
     )
-    next_state = state.record_model_step(
+    response = running.record_model_step(
         None,
-        tool_call_count=1,
-        at=STARTED + timedelta(seconds=4),
+        tool_call_count=2,
+        at=STARTED + timedelta(seconds=1),
     )
-    invocation = ToolInvocationDraft.from_call(
-        second_call,
-        assistant_message_id=assistant.id,
-        call_index=0,
-        replay_safe=False,
-        created_at=STARTED + timedelta(seconds=4),
+    invocations = tuple(
+        ToolInvocationDraft.from_call(
+            call,
+            assistant_message_id=assistant.id,
+            call_index=index,
+            replay_safe=False,
+            created_at=STARTED + timedelta(seconds=1),
+        )
+        for index, call in enumerate(calls)
     )
-    next_state, _, _ = runtime_store.commit_run_update(
-        next_state,
-        expected_revision=state.revision,
+    response, _, _ = runtime_store.commit_run_update(
+        response,
+        expected_revision=running.revision,
         messages=(assistant,),
-        tool_invocations=(invocation,),
-        expected_session_sequence=2,
+        tool_invocations=invocations,
+        expected_session_sequence=1,
     )
-    binding = make_binding(next_state, second_call, invocation)
-    second_draft = ToolApprovalDraft(
-        binding=binding,
-        created_at=STARTED + timedelta(seconds=5),
+    approval_drafts = tuple(
+        ToolApprovalDraft(
+            binding=make_binding(response, call, invocation),
+            created_at=STARTED + timedelta(seconds=2 + index),
+        )
+        for index, (call, invocation) in enumerate(zip(calls, invocations, strict=True))
     )
-    waiting = next_state._replace(
-        at=STARTED + timedelta(seconds=5),
-        pending_approvals=(call.id, second_call.id),
+    waiting = response.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=4),
+        pending_approval_ids=tuple(call.id for call in calls),
     )
-    event = RuntimeEventDraft(
-        run_id=state.run_id,
-        session_id=state.session_id,
-        type=RuntimeEventType.TOOL_APPROVAL_REQUIRED,
-        data=ToolApprovalRequiredData(
-            tool_call_id=second_call.id,
-            approval_id=second_draft.approval_id,
-            name=second_call.name,
-        ),
-        created_at=STARTED + timedelta(seconds=5),
-        state_revision=waiting.revision,
+    events = tuple(
+        RuntimeEventDraft(
+            run_id=response.run_id,
+            session_id=response.session_id,
+            type=RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+            data=ToolApprovalRequiredData(
+                tool_call_id=call.id,
+                approval_id=draft.approval_id,
+                name=call.name,
+            ),
+            created_at=draft.created_at,
+            state_revision=waiting.revision,
+        )
+        for call, draft in zip(calls, approval_drafts, strict=True)
     )
 
     runtime_store.commit_run_update(
         waiting,
-        expected_revision=next_state.revision,
-        events=(event,),
-        tool_approvals=(second_draft,),
+        expected_revision=response.revision,
+        events=events,
+        tool_approvals=approval_drafts,
     )
 
-    approvals = runtime_store.list_tool_approvals(state.run_id)
+    approvals = runtime_store.list_tool_approvals(response.run_id)
     assert [item.approval_id for item in approvals] == [
-        first_draft.approval_id,
-        second_draft.approval_id,
+        draft.approval_id for draft in approval_drafts
     ]
-
+    assert [item.binding.tool_call_id for item in approvals] == [call.id for call in calls]
 
 def test_approval_binding_must_match_prepared_invocation(stores) -> None:
     runtime_store, _ = stores
