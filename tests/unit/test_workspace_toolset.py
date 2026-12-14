@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -288,11 +288,7 @@ async def test_toolset_review_handler_persists_trusted_call_evidence(tmp_path) -
 
         assert result.error is None
         payload = json.loads(result.content)
-        stored = runtime_store.get_workspace_change_review(uuid4())
-        assert stored is None
-        stored = runtime_store.get_workspace_change_review(
-            __import__("uuid").UUID(payload["review_id"])
-        )
+        stored = runtime_store.get_workspace_change_review(UUID(payload["review_id"]))
         assert stored is not None
         assert stored.run_id == state.run_id
         assert stored.tool_call_id == call.id
