@@ -2378,14 +2378,32 @@ class SQLiteRuntimeStore:
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
             previous_state = RunState.model_validate_json(row["payload_json"])
+            # 审批等待期间 Worker 已释放运行租约。仅允许一个纯审批决策事务
+            # 在确认旧租约已失效后提交；不能借此绕过其他运行状态的 fencing。
+            unleased_approval_resolution = (
+                lease_token is None
+                and previous_state.status == RunStatus.WAITING_FOR_APPROVAL
+                and state.status in {
+                    RunStatus.WAITING_FOR_APPROVAL,
+                    RunStatus.QUEUED,
+                }
+                and bool(approval_resolution_items)
+                and not message_items
+                and not invocation_items
+                and not invocation_result_items
+                and not approval_items
+            )
             self._check_run_lease_in_transaction(
                 connection,
                 state.run_id,
                 lease_token,
                 at=lease_at,
                 allow_expired=(
-                    previous_state.status == RunStatus.INTERRUPTED
-                    and state.status == RunStatus.QUEUED
+                    (
+                        previous_state.status == RunStatus.INTERRUPTED
+                        and state.status == RunStatus.QUEUED
+                    )
+                    or unleased_approval_resolution
                 ),
             )
             self._check_run_revision(row, state, expected_revision)
