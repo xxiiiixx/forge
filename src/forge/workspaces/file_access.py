@@ -9,7 +9,6 @@ from uuid import UUID
 from pydantic import Field
 
 from forge.base import ImmutableModel
-
 from forge.workspaces.registry import (
     Workspace,
     WorkspaceError,
