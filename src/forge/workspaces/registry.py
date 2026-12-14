@@ -1,0 +1,247 @@
+"""用户显式登记的工作区及其路径边界校验。"""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from os import PathLike, fspath
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from threading import RLock
+from uuid import UUID, uuid4
+
+from pydantic import Field, field_validator
+
+from forge.base import ImmutableModel
+from forge.validation import normalize_utc_timestamp
+
+
+class WorkspaceError(RuntimeError):
+    """工作区登记或访问边界操作失败。"""
+
+
+class WorkspaceRegistrationError(WorkspaceError):
+    """工作区根目录不存在、不可访问或不是目录。"""
+
+
+class WorkspaceNotFoundError(WorkspaceError, LookupError):
+    """指定工作区尚未登记或已经注销。"""
+
+
+class WorkspaceConflictError(WorkspaceError):
+    """工作区根目录或名称与已登记工作区冲突。"""
+
+
+class WorkspacePathError(WorkspaceError, ValueError):
+    """候选路径不符合工作区访问边界。"""
+
+
+class WorkspaceRootUnavailableError(WorkspacePathError):
+    """工作区根目录在登记后消失或被替换。"""
+
+
+class Workspace(ImmutableModel):
+    """一个由用户明确授权的本地目录。"""
+
+    workspace_id: UUID = Field(default_factory=uuid4, description="工作区唯一标识")
+    name: str = Field(min_length=1, max_length=128, description="工作区显示名称")
+    root_path: Path = Field(description="规范化后的绝对工作区根路径")
+    registered_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="工作区登记时间",
+    )
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        """拒绝空白名称和控制字符，避免 UI 与日志中的歧义。"""
+        if value != value.strip() or not value:
+            raise ValueError("工作区名称不能为空或包含首尾空白")
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError("工作区名称不能包含控制字符")
+        return value
+
+    @field_validator("root_path")
+    @classmethod
+    def normalize_root_path(cls, value: Path) -> Path:
+        """将模型中的根路径规范化为绝对路径。"""
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("工作区根路径必须是绝对路径")
+        try:
+            return path.resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise ValueError("工作区根路径无法规范化") from error
+
+    @field_validator("registered_at")
+    @classmethod
+    def normalize_registered_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "registered_at")
+
+
+class WorkspacePathResolver:
+    """把相对路径解析到已登记根目录内，并检查符号链接的最终目标。
+
+    该解析器只负责路径边界决策，不负责打开文件。检查与使用之间仍存在
+    TOCTOU 竞争窗口；真正的文件工具必须进一步使用目录文件描述符及
+    O_NOFOLLOW / openat 等受限打开方式。
+    """
+
+    def resolve(self, workspace: Workspace, relative_path: str | PathLike[str]) -> Path:
+        """解析工作区内路径；允许目标尚不存在，但拒绝任何越界结果。"""
+        if not isinstance(workspace, Workspace):
+            raise TypeError("workspace 必须是 Workspace 实例")
+
+        root = self._resolve_root(workspace)
+        raw_path = self._path_text(relative_path)
+        if not raw_path or not raw_path.strip():
+            raise WorkspacePathError("工作区相对路径不能为空")
+        if "\x00" in raw_path:
+            raise WorkspacePathError("路径不能包含 NUL 字符")
+
+        # 同时识别 POSIX 和 Windows 绝对路径，避免跨平台路径被误判为普通文件名。
+        windows_path = PureWindowsPath(raw_path)
+        if windows_path.drive or windows_path.root:
+            raise WorkspacePathError("只能访问工作区内的相对路径")
+
+        # 统一分隔符后再检查，避免在 POSIX 主机上把反斜杠形式的 .. 当作普通字符。
+        portable_path = PurePosixPath(raw_path.replace("\\", "/"))
+        if portable_path.is_absolute():
+            raise WorkspacePathError("只能访问工作区内的相对路径")
+        if any(part == ".." for part in portable_path.parts):
+            raise WorkspacePathError("路径不能包含 ..")
+        if any(":" in part for part in portable_path.parts):
+            # Windows Alternate Data Stream 使用冒号，不作为可移植工作区路径接受。
+            raise WorkspacePathError("路径组件不能包含冒号")
+
+        try:
+            candidate = root.joinpath(*portable_path.parts).resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise WorkspacePathError("候选路径无法安全解析") from error
+
+        try:
+            candidate.relative_to(root)
+        except ValueError as error:
+            raise WorkspacePathError("解析后的路径超出授权工作区") from error
+        return candidate
+
+    @staticmethod
+    def _path_text(value: str | PathLike[str]) -> str:
+        """接受字符串或 PathLike，并拒绝 bytes 等有歧义的路径输入。"""
+        try:
+            path_text = fspath(value)
+        except TypeError as error:
+            raise TypeError("relative_path 必须是字符串或 PathLike") from error
+        if not isinstance(path_text, str):
+            raise TypeError("relative_path 必须是文本路径")
+        return path_text
+
+    @staticmethod
+    def _resolve_root(workspace: Workspace) -> Path:
+        """确认根目录仍是登记时的规范目录，而不是后来替换的符号链接。"""
+        try:
+            root = workspace.root_path.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise WorkspaceRootUnavailableError("工作区根目录已不可访问") from error
+        if root != workspace.root_path or not root.is_dir():
+            raise WorkspaceRootUnavailableError("工作区根目录已改变或不再是目录")
+        return root
+
+
+class WorkspaceRegistry:
+    """进程内工作区登记表；不创建、移动或删除用户文件。"""
+
+    def __init__(
+        self,
+        *,
+        path_resolver: WorkspacePathResolver | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        if path_resolver is not None and not isinstance(path_resolver, WorkspacePathResolver):
+            raise TypeError("path_resolver 必须是 WorkspacePathResolver 实例")
+        if clock is not None and not callable(clock):
+            raise TypeError("clock 必须可调用")
+
+        self._path_resolver = path_resolver or WorkspacePathResolver()
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._lock = RLock()
+        self._by_id: dict[UUID, Workspace] = {}
+        self._by_name: dict[str, UUID] = {}
+        self._by_root: dict[Path, UUID] = {}
+
+    def register(
+        self,
+        root_path: str | PathLike[str],
+        *,
+        name: str | None = None,
+    ) -> Workspace:
+        """登记一个已存在的目录；重复根路径和名称都会被拒绝。"""
+        try:
+            raw_path = fspath(root_path)
+        except TypeError as error:
+            raise TypeError("root_path 必须是字符串或 PathLike") from error
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise TypeError("root_path 必须是非空文本路径")
+
+        try:
+            canonical_root = Path(raw_path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise WorkspaceRegistrationError("工作区根目录不存在或无法解析") from error
+        if not canonical_root.is_dir():
+            raise WorkspaceRegistrationError("工作区根路径必须指向目录")
+
+        workspace_name = name if name is not None else (canonical_root.name or "workspace")
+        workspace = Workspace(
+            name=workspace_name,
+            root_path=canonical_root,
+            registered_at=self._clock(),
+        )
+        name_key = workspace.name.casefold()
+
+        with self._lock:
+            if canonical_root in self._by_root:
+                raise WorkspaceConflictError("该工作区根目录已经登记")
+            if name_key in self._by_name:
+                raise WorkspaceConflictError("工作区名称已经被使用")
+            self._by_id[workspace.workspace_id] = workspace
+            self._by_name[name_key] = workspace.workspace_id
+            self._by_root[canonical_root] = workspace.workspace_id
+        return workspace
+
+    def get(self, workspace_id: UUID) -> Workspace:
+        """按唯一标识读取已登记工作区。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._lock:
+            workspace = self._by_id.get(workspace_id)
+        if workspace is None:
+            raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+        return workspace
+
+    def list(self) -> tuple[Workspace, ...]:
+        """返回稳定排序的工作区快照。"""
+        with self._lock:
+            workspaces = tuple(self._by_id.values())
+        return tuple(
+            sorted(workspaces, key=lambda item: (item.name.casefold(), str(item.workspace_id)))
+        )
+
+    def unregister(self, workspace_id: UUID) -> Workspace:
+        """从登记表移除工作区，不删除也不修改其目录内容。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._lock:
+            workspace = self._by_id.get(workspace_id)
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            self._by_id.pop(workspace_id)
+            self._by_name.pop(workspace.name.casefold(), None)
+            self._by_root.pop(workspace.root_path, None)
+        return workspace
+
+    def resolve_path(
+        self,
+        workspace_id: UUID,
+        relative_path: str | PathLike[str],
+    ) -> Path:
+        """在指定工作区的授权根目录内解析相对路径。"""
+        with self._lock:
+            workspace = self.get(workspace_id)
+            return self._path_resolver.resolve(workspace, relative_path)
