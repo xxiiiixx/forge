@@ -77,7 +77,7 @@ def test_workspace_registration_uniqueness_is_scoped_to_owner_and_survives_insta
         second = bob.register(first_root, name="Forge")
         assert first.workspace_id != second.workspace_id
         assert alice_a.list() == (first,)
-        assert alice_b.list() == ()
+        assert alice_b.list() == (first,)
         assert bob.list() == (second,)
     finally:
         event_store_a.close()
