@@ -65,6 +65,16 @@ def make_app(
     )
 
 
+def allow_workspace_access(principal, workspace, store) -> bool:
+    """测试宿主允许当前主体访问工作区。"""
+    return True
+
+
+def deny_workspace_registration(principal, path) -> bool:
+    """测试宿主拒绝登记任何目录。"""
+    return False
+
+
 def persistent_registry_provider():
     """返回按主体缓存且共享应用 SQLiteRuntimeStore 的 Registry 提供器。"""
     registries: dict[str, WorkspaceRegistry] = {}
@@ -104,7 +114,7 @@ async def test_workspace_provider_must_bind_registry_to_authenticated_owner_and_
     def wrong_owner(principal: str, store: SQLiteRuntimeStore) -> WorkspaceRegistry:
         return WorkspaceRegistry(runtime_store=store, owner_id="bob")
 
-    access_authorizer = lambda principal, workspace, store: True
+    access_authorizer = allow_workspace_access
     router = create_workspace_router(
         principal_resolver=lambda request: "alice",
         registry_provider=wrong_owner,
@@ -138,7 +148,7 @@ async def test_workspace_provider_must_use_the_application_runtime_store(tmp_pat
             owner_id=principal,
         )
 
-    access_authorizer = lambda principal, workspace, store: True
+    access_authorizer = allow_workspace_access
     router = create_workspace_router(
         principal_resolver=lambda request: "alice",
         registry_provider=wrong_store,
@@ -169,8 +179,8 @@ async def test_registration_requires_host_path_authorization_and_leaves_no_recor
     root = tmp_path / "private"
     root.mkdir()
     provider, _ = persistent_registry_provider()
-    registration_authorizer = lambda principal, path: False
-    access_authorizer = lambda principal, workspace, store: True
+    registration_authorizer = deny_workspace_registration
+    access_authorizer = allow_workspace_access
     router = create_workspace_router(
         principal_resolver=lambda request: "alice",
         registry_provider=provider,
@@ -305,7 +315,7 @@ async def test_registration_rejects_directory_replacement_between_authorization_
         root.mkdir()
         return authorized_path == root.resolve()
 
-    access_authorizer = lambda principal, workspace, store: True
+    access_authorizer = allow_workspace_access
     router = create_workspace_router(
         principal_resolver=lambda request: "alice",
         registry_provider=provider,
