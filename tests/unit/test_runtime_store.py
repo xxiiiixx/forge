@@ -466,3 +466,36 @@ def test_runtime_store_reopens_existing_database(tmp_path) -> None:
 
     assert reopened_runtime_store.get_run(state.run_id) == state
     reopened_event_store.close()
+
+
+def test_runtime_store_lists_runs_by_status(runtime_stores) -> None:
+    store, _ = runtime_stores
+    queued = make_state()
+    interrupted_queued = make_state()
+    store.create_run(queued)
+    store.create_run(interrupted_queued)
+
+    running = interrupted_queued.transition(RunStatus.RUNNING, at=STARTED)
+    running, _, _ = store.commit_run_update(
+        running,
+        expected_revision=0,
+    )
+    interrupted = running.transition(
+        RunStatus.INTERRUPTED,
+        at=STARTED + timedelta(seconds=1),
+    )
+    store.commit_run_update(
+        interrupted,
+        expected_revision=running.revision,
+    )
+
+    assert store.list_runs_by_status(RunStatus.QUEUED) == (queued,)
+    assert store.list_runs_by_status(RunStatus.INTERRUPTED) == (interrupted,)
+    assert store.list_runs_by_status(RunStatus.FAILED) == ()
+
+
+def test_runtime_store_rejects_invalid_run_status_filter(runtime_stores) -> None:
+    store, _ = runtime_stores
+
+    with pytest.raises(TypeError, match="RunStatus"):
+        store.list_runs_by_status("interrupted")

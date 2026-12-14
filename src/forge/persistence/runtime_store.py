@@ -403,6 +403,28 @@ class SQLiteRuntimeStore:
             self._insert_run(connection, state)
             return state
 
+    def list_runs_by_status(
+        self,
+        status: RunStatus,
+        *,
+        limit: int = 100,
+    ) -> tuple[RunState, ...]:
+        """按创建顺序列出指定状态的运行任务，供恢复扫描器分页使用。"""
+        if not isinstance(status, RunStatus):
+            raise TypeError("status 必须是 RunStatus 实例")
+        self._validate_page_size(limit)
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json FROM runtime_runs
+                WHERE status = ?
+                ORDER BY rowid ASC
+                LIMIT ?
+                """,
+                (status.value, limit),
+            ).fetchall()
+        return tuple(RunState.model_validate_json(row["payload_json"]) for row in rows)
+
     def get_run(self, run_id: UUID) -> RunState | None:
         """按运行 ID 读取不可变状态快照；不存在时返回 None。"""
         if not isinstance(run_id, UUID):

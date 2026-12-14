@@ -19,7 +19,8 @@
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
-| 检查点协调与进程重启恢复 | 未实现 | 已持久化工具调用阶段，但没有恢复协调器、未知副作用人工对账和预算重算 |
+| RunRecoveryCoordinator | 部分实现 | `src/forge/runtime/recovery.py`；只读评估 interrupted 任务，不修改状态、不执行工具 |
+| 检查点协调与进程重启恢复 | 未实现 | 尚无 stale running 扫描、恢复租约、自动重入队、续跑和未知副作用人工对账 |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
@@ -205,7 +206,7 @@ ToolCall 只描述模型提出的调用请求，不描述工具是否已经执�
 
 #### 3.3.5 工具定义与注册表
 
-`ToolDefinition` 是向模型公开的不可变工具描述，包含唯一名称、非空用途说明和参数 JSON Schema；另有默认 `False` 的运行时元数据 `read_only`，只有明确无副作用的工具才能设为 `True`，该字段不会导出给模型供应商。参数 Schema 的根类型必须为 `object`；如果提供 `properties`、`required` 或 `additionalProperties`，注册时会检查其基础结构。注册后，Schema 中的嵌套对象和数组也不可修改。
+`ToolDefinition` 是向模型公开的不可变工具描述，包含唯一名称、非空用途说明和参数 JSON Schema；另有默认 `False` 的运行时元数据 `read_only` 和 `replay_safe`。前者控制并发，后者是结果未知时允许重放的显式承诺；两者都不会导出给模型供应商。参数 Schema 的根类型必须为 `object`；如果提供 `properties`、`required` 或 `additionalProperties`，注册时会检查其基础结构。注册后，Schema 中的嵌套对象和数组也不可修改。
 
 `ToolRegistry` 负责按注册顺序管理 `ToolDefinition`：
 
@@ -391,7 +392,7 @@ result = await runtime.run(state, messages)
 - 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
 - 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
 
-当前尚未实现 running / interrupted 任务的恢复协调器、未完成工具调用对账、检查点恢复策略、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。恢复协调器后续只能自动重放 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+只读 RunRecoveryCoordinator 已实现消息游标、工具调用账本和预算评估；当前尚未实现自动恢复执行器、stale running 任务扫描、恢复租约、未知副作用人工对账、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。恢复协调器后续只能自动重放 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -619,17 +620,31 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 不得盲目重试提交代码或产生外部副作用等非幂等操作。
 
-## 11. 取消与恢复（目标设计；恢复协调器尚未实现）
+## 11. 取消与恢复（只读恢复评估已实现；自动恢复尚未实现）
 
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
 - 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
 - 进程异常退出且持久化状态为 `running` 时，将任务标记为 `interrupted`；不要把它误记为 `failed`。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
-- 恢复协调器必须验证检查点、对账所有未完成工具调用，并重新检查剩余预算；全部通过后将任务重新放入 `queued`，由正常调度器执行。
+- 自动恢复执行器必须先调用只读恢复评估器，验证检查点、对账所有未完成工具调用并重新检查剩余预算；全部通过后才能将任务重新放入 `queued`，由专用续跑入口执行。
 - 如果某个修改类工具的执行结果未知，不得自动重放该操作；无法安全消除不确定性时，保持中断并要求人工处理，或记录明确的恢复失败。
 - 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
 - 对状态和进度的并发写入必须使用 revision compare-and-swap；冲突时重新加载状态，不得最后写入者覆盖。
+
+
+### 11.1 已实现的只读恢复评估
+
+`RunRecoveryCoordinator.inspect_run` 和 `inspect_interrupted_runs` 当前只读取数据，不修改运行状态：
+
+- 按运行消息游标分页读取完整消息，并确认 `RunState.message_cursor` 与最后一条运行消息一致。
+- 对照 assistant 消息中的 ToolCall、`call_index`、工具名称和参数 SHA-256 摘要，验证 `tool_invocations` 记录没有缺失或错配。
+- 验证 succeeded / failed 调用都关联到内容一致的 tool 消息，并核对 `tool_call_count` 与 `tool_result_count`。
+- 将 prepared 调用列为待执行；将 replay_safe 的 executing 调用列为可重放；将其他 executing 调用列为人工对账阻塞项。
+- 使用 StopController 重新检查模型轮数、Token 和墙钟预算。
+- 评估期间再次读取 RunState，若 revision 或状态发生变化，则拒绝把该次评估视为有效结果。
+
+该评估器不会自动重置 executing 记录、重新入队或启动工具。它也不会判断进程仍在运行的 running 任务是否已经成为孤儿；这需要后续 worker 租约和心跳机制。
 
 ## 12. 测试策略
 

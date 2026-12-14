@@ -2,7 +2,7 @@
 
 **Forge 是一个本地优先的通用智能体工作平台，第一阶段专注于软件工程任务。** 项目采用 Python 构建可独立运行的智能体核心，未来提供本地 API 和 Web 工作台。
 
-> **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。工具调用具有 prepared / executing / succeeded / failed 阶段；结果未知时只有显式声明 replay_safe 的工具才允许自动重放。当前仍未实现 running 任务恢复协调器、人工对账流程、真实模型供应商、内置编程工具、工作区安全边界、执行沙箱、FastAPI 或 Web 前端。
+> **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。工具调用具有 prepared / executing / succeeded / failed 阶段；结果未知时只有显式声明 replay_safe 的工具才允许自动重放。RunRecoveryCoordinator 已实现只读恢复评估；自动重新入队、恢复执行、stale running 任务扫描和人工对账流程尚未实现。真实模型供应商、内置编程工具、工作区安全边界、执行沙箱、FastAPI 或 Web 前端也尚未实现。
 
 ## 项目方向
 
@@ -21,7 +21,8 @@
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
 | ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交；已接入 AgentRuntime | 尚无检查点恢复协调器、未完成工具调用对账和进程重启恢复 |
+| RunRecoveryCoordinator | 只读检查 interrupted 任务的消息游标、工具调用账本、重放安全性和剩余预算 | 不修改任务状态，不会自动重入队或执行工具 |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、状态筛选、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交 | 尚无 stale running 任务扫描、自动恢复执行和进程重启恢复 |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
@@ -31,7 +32,7 @@
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
 - 工作区登记、路径边界检查和完整的 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
-- running 任务恢复协调器、未完成工具调用对账，以及对执行结果未知的非 replay_safe 工具进行人工处理。
+- 自动恢复执行、running 任务租约 / 孤儿扫描，以及对执行结果未知的非 replay_safe 工具进行人工处理。
 - SSE 事件流、断线续传和本地 API 身份认证。
 - FastAPI 服务、React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。
@@ -58,7 +59,7 @@ forge/
 ├── src/forge/
 │   ├── models/              # 消息、运行状态、工具调用与结果模型
 │   ├── events/              # 运行事件协议
-│   ├── runtime/             # AgentRuntime、ModelAdapter 协议与停止控制器
+│   ├── runtime/             # AgentRuntime、ModelAdapter、停止控制器与恢复评估器
 │   ├── tools/               # 工具定义、注册表与调度器
 │   ├── persistence/         # SQLite EventStore、Outbox 与 RuntimeStore
 │   ├── context/             # 预留包，尚无上下文引擎实现
