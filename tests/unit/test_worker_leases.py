@@ -109,11 +109,12 @@ def test_worker_schema_migration_is_idempotent(tmp_path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,)]
+    assert versions == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
     assert {"runtime_workers", "runtime_run_leases"} <= tables
     assert {
         "workspace_change_reviews",
         "workspace_change_review_verifications",
+        "workspace_registrations",
     } <= tables
 
 
