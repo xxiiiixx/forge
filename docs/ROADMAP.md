@@ -37,7 +37,7 @@
 - [ ] 文件写入、补丁应用与变更审查。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
-- [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；决策只能消费一次。
+- [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
 - [ ] 将审批账本接入 AgentRuntime：创建请求、进入 waiting_for_approval、处理批准/拒绝、恢复原工具调用批次，并验证审批人身份和策略版本。
 - [ ] Docker 或其他隔离执行后端。
 - [ ] Git 状态、差异、提交和工作树集成。
