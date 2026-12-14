@@ -206,6 +206,8 @@ class AgentRuntime:
             if (
                 _recovery_plan is not None
                 or state.status != RunStatus.QUEUED
+                or state.resume_count != 0
+                or state.last_interrupted_at is not None
                 or state.pending_approvals
                 or transcript[-1].role != MessageRole.ASSISTANT
                 or not transcript[-1].tool_calls
@@ -358,6 +360,8 @@ class AgentRuntime:
             if (
                 self._runtime_store is None
                 or state.status != RunStatus.QUEUED
+                or state.resume_count != 0
+                or state.last_interrupted_at is not None
                 or state.pending_approvals
                 or transcript[-1].role != MessageRole.ASSISTANT
                 or not transcript[-1].tool_calls
@@ -894,6 +898,8 @@ class AgentRuntime:
                     messages=tuple(self._load_session_history(state)),
                 )
             if state.status == RunStatus.QUEUED:
+                if state.resume_count > 0 or state.last_interrupted_at is not None:
+                    return await self.resume(run_id)
                 transcript = self._load_session_history(state)
                 return await self.run(state, transcript, _approval_resume=True)
             raise ToolApprovalConflictError("审批请求已处理，当前运行不再等待审批")
@@ -959,6 +965,8 @@ class AgentRuntime:
         )
         if next_state.status == RunStatus.WAITING_FOR_APPROVAL:
             return AgentRunResult(state=next_state, messages=tuple(transcript))
+        if next_state.resume_count > 0 or next_state.last_interrupted_at is not None:
+            return await self.resume(run_id)
         return await self.run(next_state, transcript, _approval_resume=True)
 
     async def resume(self, run_id: UUID) -> AgentRunResult:
