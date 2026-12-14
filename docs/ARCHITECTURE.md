@@ -102,7 +102,7 @@ Python 核心模块负责：
 |---|---|---|
 | AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；已接入审批暂停、批准/拒绝及原始工具调用批次恢复 | SSE 发布和宿主审批身份认证/API/UI 尚未实现 |
 | RecoveryCoordinator | 安全恢复校验与原子重新入队；提供默认拒绝、可注入授权策略的工具结果人工对账 | 人工对账 UI/API 和宿主身份认证尚未实现 |
-| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter / WorkspacePatchApplier / WorkspaceGitInspector / WorkspaceChangeReviewer | 支持进程内登记或 RuntimeStore schema v7 按 owner_id 持久化恢复；安全文件操作、只读 Git 状态/差异/日志及不可变变更审查均提供工具处理函数；schema v6 审查账本可由 contextual handler 工厂接入 | `WorkspaceToolset` 已统一装配 9 个工具及持久化审查账本；owner_id 必须来自可信主体，工作区管理 API 和权限策略仍由宿主负责；尚无多文件补丁事务、Git 提交/推送和隔离工作树；并发目录重命名仍需更强防护 |
+| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter / WorkspacePatchApplier / WorkspaceGitInspector / WorkspaceChangeReviewer | 支持进程内登记或 RuntimeStore schema v7 按 owner_id 持久化恢复；安全文件操作、只读 Git 状态/差异/日志及不可变变更审查均提供工具处理函数；schema v6 审查账本已由 WorkspaceToolset 装配 | `WorkspaceToolset` 已统一装配 9 个工具及持久化审查账本；owner_id 必须来自可信主体，工作区管理 API 和权限策略仍由宿主负责；尚无多文件补丁事务、Git 提交/推送和隔离工作树；并发目录重命名仍需更强防护 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查、审批查询/决策路由，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE、内置身份认证和 Host/Origin 防护；审批 API 依赖宿主注入认证/授权 |
 | WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 由 FastAPI lifespan 启动与停止；只回收 running 任务 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
