@@ -405,6 +405,7 @@ async def test_review_tools_are_read_only_replay_safe_and_verifiable(review_work
     verify_call = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": review_data["review_id"],
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": review_data["snapshot_sha256"],
             "verification_ready": review_data["verification_ready"],
@@ -447,6 +448,7 @@ async def test_review_tool_handlers_validate_arguments(review_workspace) -> None
     invalid_digest = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": str(uuid4()),
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": "invalid",
             "verification_ready": True,
@@ -455,6 +457,7 @@ async def test_review_tool_handlers_validate_arguments(review_workspace) -> None
     invalid_ready = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": str(uuid4()),
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": "0" * 64,
             "verification_ready": "yes",
