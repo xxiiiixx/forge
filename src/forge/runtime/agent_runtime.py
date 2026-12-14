@@ -601,6 +601,8 @@ class AgentRuntime:
                                 started_call.id,
                                 event=started_event,
                                 at=started_event.created_at,
+                                lease_token=self._run_leases[state_snapshot.run_id].lease_token,
+                                lease_at=self._now(),
                             )
 
                         try:
@@ -915,6 +917,8 @@ class AgentRuntime:
                         event=started_event,
                         at=started_event.created_at,
                         allow_replay=allow_replay,
+                        lease_token=self._run_leases[state_snapshot.run_id].lease_token,
+                        lease_at=self._now(),
                     )
 
                 results = await self._dispatcher.dispatch(
@@ -1044,6 +1048,12 @@ class AgentRuntime:
             tool_invocations=tuple(tool_invocations),
             tool_invocation_results=tuple(tool_invocation_results),
             expected_session_sequence=expected_session_sequence,
+            lease_token=(
+                self._run_leases[state.run_id].lease_token
+                if state.run_id in self._run_leases
+                else None
+            ),
+            lease_at=self._now(),
         )
         return committed_state
 
