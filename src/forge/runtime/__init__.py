@@ -11,6 +11,7 @@ from forge.runtime.recovery_planner import (
     RecoveryPlanner,
 )
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
+from forge.runtime.worker import WorkerLeaseReaper
 
 __all__ = [
     "AgentRunResult",
@@ -28,4 +29,5 @@ __all__ = [
     "StopReason",
     "StopRequested",
     "ToolSchema",
+    "WorkerLeaseReaper",
 ]
