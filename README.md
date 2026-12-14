@@ -96,7 +96,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与心跳（PR #22）及其 CI 时序稳定性修复（PR #23）已合并；最终回答原子提交与崩溃恢复（PR #24）也已合并到 main，提交 `ab27793`。合并后 GitHub Actions Push #49273498108 验证 `441 passed`，Ruff 与 Python compileall 均通过。
+Worker 租约与心跳（PR #22）、心跳测试稳定性修复（PR #23）、最终回答原子提交与崩溃恢复（PR #24），以及默认拒绝的工具结果人工对账服务（PR #25）均已合并到 main，最新提交 `0bbd532`。合并后 GitHub Actions Push #49279844499 验证 `451 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
