@@ -432,7 +432,9 @@ class WorkspaceChangeReviewer:
                 "files_changed": len(files),
                 "staged_files": sum(item.staged for item in files),
                 "unstaged_files": sum(item.unstaged for item in files),
-                "untracked_files": sum(item.change_type == "untracked" for item in files),
+                "untracked_files": sum(
+                    item.change_type in {"untracked", "replaced"} for item in files
+                ),
                 "conflicted_files": sum(item.conflicted for item in files),
                 "sensitive_files": sum(item.sensitive for item in files),
                 "high_risk_files": sum(_is_high_risk(item.risk_flags) for item in files),
