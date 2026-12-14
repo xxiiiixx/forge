@@ -116,8 +116,8 @@ class RunLease(ImmutableModel):
     def validate_lease_window(self) -> "RunLease":
         if self.heartbeat_at < self.acquired_at:
             raise ValueError("运行租约心跳时间不能早于认领时间")
-        if self.expires_at <= self.heartbeat_at:
-            raise ValueError("运行租约过期时间必须晚于心跳时间")
+        if self.expires_at < self.heartbeat_at:
+            raise ValueError("运行租约过期时间不能早于心跳时间")
         return self
 
 
