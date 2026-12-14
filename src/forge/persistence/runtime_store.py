@@ -392,8 +392,9 @@ class StoredToolApproval(ImmutableModel):
     created_at: datetime = Field(description="审批请求创建时间")
     resolved_at: datetime | None = Field(default=None, description="审批决策时间")
     reviewer_id: str | None = Field(default=None, description="已认证的审批操作者标识")
+    consumed_at: datetime | None = Field(default=None, description="审批凭据首次越过执行边界的时间")
 
-    @field_validator("created_at", "resolved_at")
+    @field_validator("created_at", "resolved_at", "consumed_at")
     @classmethod
     def normalize_timestamps(
         cls,
@@ -415,6 +416,11 @@ class StoredToolApproval(ImmutableModel):
                 raise ValueError("pending 审批不能包含决策时间或审批人")
         elif self.resolved_at is None or self.reviewer_id is None:
             raise ValueError("已决策审批必须包含 resolved_at 和 reviewer_id")
+        if self.consumed_at is not None:
+            if self.status != ToolApprovalStatus.APPROVED:
+                raise ValueError("只有已批准的审批凭据才能被消费")
+            if self.resolved_at is None or self.consumed_at < self.resolved_at:
+                raise ValueError("consumed_at 不能早于 resolved_at")
         return self
 
 
@@ -730,6 +736,7 @@ class SQLiteRuntimeStore:
                         created_at TEXT NOT NULL,
                         resolved_at TEXT,
                         reviewer_id TEXT,
+                        consumed_at TEXT,
                         UNIQUE (run_id, tool_call_id),
                         FOREIGN KEY (run_id, tool_call_id)
                             REFERENCES tool_invocations (run_id, tool_call_id)
@@ -740,6 +747,11 @@ class SQLiteRuntimeStore:
                             OR
                             (status IN ('approved', 'rejected')
                              AND resolved_at IS NOT NULL AND reviewer_id IS NOT NULL)
+                        ),
+                        CHECK (
+                            consumed_at IS NULL
+                            OR (status = 'approved' AND resolved_at IS NOT NULL
+                                AND consumed_at >= resolved_at)
                         )
                     )
                     """
@@ -2091,6 +2103,11 @@ class SQLiteRuntimeStore:
                 else None
             ),
             reviewer_id=row["reviewer_id"],
+            consumed_at=(
+                datetime.fromisoformat(row["consumed_at"])
+                if row["consumed_at"] is not None
+                else None
+            ),
         )
 
 
@@ -2320,6 +2337,7 @@ class SQLiteRuntimeStore:
             )
             self._insert_tool_approvals_in_transaction(
                 connection,
+                previous_state,
                 state,
                 approval_items,
             )
