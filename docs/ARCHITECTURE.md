@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore、RecoveryPlanner / RecoveryCoordinator，以及 Worker 租约与心跳。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，之后可进入既有恢复流程。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。后台回收循环仍需由未来应用入口启动；人工对账 UI/API、宿主身份认证、真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱、API 和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
@@ -102,6 +102,7 @@ Python 核心模块负责：
 |---|---|---|
 | AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；最终回答原子提交 | 需要宿主应用启动 WorkerLeaseReaper；未实现审批和 SSE 发布 |
 | RecoveryCoordinator | 安全恢复校验与原子重新入队；提供默认拒绝、可注入授权策略的工具结果人工对账 | 人工对账 UI/API、宿主身份认证和完整审批流程尚未实现 |
+| FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE 和身份认证 |
 | WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 后台循环需由宿主应用启动与停止 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
