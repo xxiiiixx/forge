@@ -13,6 +13,7 @@ from forge.workspaces import (
     WorkspacePathError,
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
+    WorkspaceSecureOpenUnavailableError,
     WorkspaceSpecialFileError,
 )
 
@@ -127,6 +128,19 @@ def test_reader_rejects_workspace_root_replaced_after_registration(tmp_path) -> 
 
     with pytest.raises(WorkspaceRootUnavailableError):
         reader.read_bytes(workspace.workspace_id, "unauthorized.txt")
+    assert registry.get(workspace.workspace_id) == workspace
+
+
+def test_reader_fails_closed_when_dir_fd_support_is_unavailable(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    root = tmp_path / "project"
+    registry, workspace, reader = make_reader(root)
+    monkeypatch.setattr(os, "supports_dir_fd", set())
+
+    with pytest.raises(WorkspaceSecureOpenUnavailableError):
+        reader.read_bytes(workspace.workspace_id, "file.txt")
     assert registry.get(workspace.workspace_id) == workspace
 
 
