@@ -984,6 +984,8 @@ class SQLiteRuntimeStore:
         message: Message,
         *,
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> StoredMessage:
         """追加一条消息并分配会话内序号；相同消息 ID 的相同重试不会重复插入。"""
         stored = self.append_messages(
@@ -991,6 +993,8 @@ class SQLiteRuntimeStore:
             run_id,
             (message,),
             expected_session_sequence=expected_session_sequence,
+            lease_token=lease_token,
+            lease_at=lease_at,
         )
         return stored[0]
 
