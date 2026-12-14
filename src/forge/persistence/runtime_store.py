@@ -606,6 +606,11 @@ class SQLiteRuntimeStore:
                 UPDATE runtime_run_leases
                 SET heartbeat_at = ?, lease_expires_at = ?
                 WHERE worker_id = ? AND worker_lease_token = ?
+                  AND EXISTS (
+                      SELECT 1 FROM runtime_runs
+                      WHERE runtime_runs.run_id = runtime_run_leases.run_id
+                        AND runtime_runs.status = 'running'
+                  )
                 """,
                 (timestamp_text, expires_text, worker_id, str(lease_token)),
             )
@@ -744,7 +749,13 @@ class SQLiteRuntimeStore:
             ).fetchone()
         return self._run_lease_from_row(row) if row is not None else None
 
-    def release_run_lease(self, run_id: UUID, lease_token: UUID) -> bool:
+    def release_run_lease(
+        self,
+        run_id: UUID,
+        lease_token: UUID,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
         """释放已不处于 running 的运行租约；运行中任务必须等待完成或租约过期。"""
         if not isinstance(run_id, UUID) or not isinstance(lease_token, UUID):
             raise TypeError("run_id 和 lease_token 必须是 UUID")
@@ -754,7 +765,9 @@ class SQLiteRuntimeStore:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
             if run_row["status"] == RunStatus.RUNNING.value:
                 raise RunLeaseConflictError("running 任务不能主动释放租约")
-            released_at = self._encode_lease_timestamp(datetime.now(UTC))
+            released_at = self._encode_lease_timestamp(
+                normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            )
             cursor = connection.execute(
                 """
                 UPDATE runtime_run_leases
