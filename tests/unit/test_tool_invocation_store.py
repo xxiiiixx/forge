@@ -425,8 +425,10 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             (json.dumps(legacy_payload), str(state.run_id)),
         )
         connection.execute("DROP TABLE tool_invocations")
+        connection.execute("DROP TABLE runtime_run_leases")
+        connection.execute("DROP TABLE runtime_workers")
         connection.execute(
-            "DELETE FROM runtime_store_schema_migrations WHERE version = 2"
+            "DELETE FROM runtime_store_schema_migrations WHERE version >= 2"
         )
     first_event_store.close()
 
