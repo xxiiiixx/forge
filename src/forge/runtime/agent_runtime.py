@@ -852,6 +852,116 @@ class AgentRuntime:
             final_message=final_message,
         )
 
+
+    async def resolve_tool_approval(
+        self,
+        run_id: UUID,
+        approval_id: UUID,
+        *,
+        approved: bool,
+        reviewer_id: str,
+    ) -> AgentRunResult:
+        """记录一次已认证用户的审批决定，并在全部审批完成后恢复原工具批次。
+
+        reviewer_id 必须来自宿主 API 已认证的用户身份，不能直接信任模型或客户端
+        自行声明的身份。重复提交相同决策是幂等的；不同决策会被拒绝。
+        """
+        if self._runtime_store is None:
+            raise ValueError("工具审批必须配置 SQLiteRuntimeStore")
+        if not isinstance(run_id, UUID) or not isinstance(approval_id, UUID):
+            raise TypeError("run_id 和 approval_id 必须是 UUID")
+        if not isinstance(approved, bool):
+            raise TypeError("approved 必须是布尔值")
+
+        state = self._runtime_store.get_run(run_id)
+        if state is None:
+            raise RunNotFoundError(f"run_id={run_id} 不存在")
+        approval = self._runtime_store.get_tool_approval(approval_id)
+        if approval is None or approval.binding.run_id != run_id:
+            raise ToolApprovalConflictError("审批请求不存在或不属于当前运行")
+
+        outcome = (
+            ToolApprovalOutcome.APPROVED if approved else ToolApprovalOutcome.REJECTED
+        )
+        expected_status = (
+            ToolApprovalStatus.APPROVED if approved else ToolApprovalStatus.REJECTED
+        )
+        if approval.status != ToolApprovalStatus.PENDING:
+            if approval.status != expected_status:
+                raise ToolApprovalConflictError("审批请求已经以相反决策处理")
+            if state.status == RunStatus.WAITING_FOR_APPROVAL:
+                return AgentRunResult(
+                    state=state,
+                    messages=tuple(self._load_session_history(state)),
+                )
+            if state.status == RunStatus.QUEUED:
+                transcript = self._load_session_history(state)
+                return await self.run(state, transcript, _approval_resume=True)
+            raise ToolApprovalConflictError("审批请求已处理，当前运行不再等待审批")
+
+        if (
+            state.status != RunStatus.WAITING_FOR_APPROVAL
+            or approval.binding.tool_call_id not in state.pending_approvals
+        ):
+            raise ToolApprovalConflictError("审批请求不属于当前运行的待审批集合")
+
+        transcript = self._load_session_history(state)
+        call = next(
+            (
+                call
+                for message in transcript
+                if message.role == MessageRole.ASSISTANT
+                for call in message.tool_calls
+                if call.id == approval.binding.tool_call_id
+            ),
+            None,
+        )
+        if call is None:
+            raise ToolApprovalConflictError("审批请求引用的原始 assistant 工具调用不存在")
+
+        decision = self._dispatcher.evaluate_permission(state, call)
+        if (
+            decision is None
+            or decision.action != PermissionAction.REQUIRE_APPROVAL
+            or decision.approval_binding != approval.binding
+        ):
+            raise ToolApprovalConflictError("权限策略已变化，原审批请求绑定已失效")
+
+        resolution = ToolApprovalResolutionDraft(
+            approval_id=approval_id,
+            outcome=outcome,
+            reviewer_id=reviewer_id,
+            resolved_at=self._now(),
+        )
+        next_state = state.resolve_approval(
+            approval.binding.tool_call_id,
+            at=resolution.resolved_at,
+        )
+        event = RuntimeEventDraft(
+            run_id=run_id,
+            session_id=state.session_id,
+            type=RuntimeEventType.TOOL_APPROVAL_RESOLVED,
+            created_at=resolution.resolved_at,
+            state_revision=next_state.revision,
+            data=ToolApprovalResolvedData(
+                approval_id=approval_id,
+                tool_call_id=approval.binding.tool_call_id,
+                outcome=outcome,
+                reviewer_id=resolution.reviewer_id,
+                policy_id=approval.binding.policy_id,
+                policy_version=approval.binding.policy_version,
+            ),
+        )
+        next_state = self._commit_update(
+            state,
+            next_state,
+            events=(event,),
+            tool_approval_resolutions=(resolution,),
+        )
+        if next_state.status == RunStatus.WAITING_FOR_APPROVAL:
+            return AgentRunResult(state=next_state, messages=tuple(transcript))
+        return await self.run(next_state, transcript, _approval_resume=True)
+
     async def resume(self, run_id: UUID) -> AgentRunResult:
         """从 SQLite 恢复 interrupted 运行，或接管此前已重新入队的运行。
 
@@ -866,6 +976,23 @@ class AgentRuntime:
         state = self._runtime_store.get_run(run_id)
         if state is None:
             raise RunNotFoundError(f"run_id={run_id} 不存在")
+
+        if (
+            state.status == RunStatus.QUEUED
+            and state.resume_count == 0
+            and state.last_interrupted_at is None
+        ):
+            approvals = self._runtime_store.list_tool_approvals(run_id)
+            if approvals and all(
+                approval.status != ToolApprovalStatus.PENDING
+                and not (
+                    approval.status == ToolApprovalStatus.APPROVED
+                    and approval.consumed_at is not None
+                )
+                for approval in approvals
+            ):
+                transcript = self._load_session_history(state)
+                return await self.run(state, transcript, _approval_resume=True)
 
         coordinator = RecoveryCoordinator(self._runtime_store, clock=self._clock)
         if state.status != RunStatus.INTERRUPTED and not (
