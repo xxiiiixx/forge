@@ -55,6 +55,17 @@ class FakeRuntime:
         )
 
 
+def get_route(app, path: str):
+    """按实际注册路径查找路由，并在缺失时输出完整路径列表。"""
+    paths = [getattr(item, "path", None) for item in app.routes]
+    route = next(
+        (item for item in app.routes if getattr(item, "path", None) == path),
+        None,
+    )
+    assert route is not None, f"missing route {path!r}; registered paths={paths!r}"
+    return route
+
+
 def make_request(app, path: str) -> Request:
     """创建直接调用路由 endpoint 所需的最小 ASGI Request。"""
     return Request(
@@ -97,11 +108,7 @@ def make_approval(run_id) -> StoredToolApproval:
 async def test_approval_routes_fail_closed_without_host_authentication(tmp_path) -> None:
     app = create_app(ForgeApiSettings(database_path=tmp_path / "api.db"))
     run_id = uuid4()
-    route = next(
-        item
-        for item in app.routes
-        if getattr(item, "path", None) == "/runs/{run_id}/approvals"
-    )
+    route = get_route(app, "/runs/{run_id}/approvals")
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
@@ -165,11 +172,7 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
         ),
         runtime_provider=lambda principal, requested_run: runtime,
     )
-    route = next(
-        item
-        for item in app.routes
-        if getattr(item, "path", None) == "/runs/{run_id}/approvals/{approval_id}"
-    )
+    route = get_route(app, "/runs/{run_id}/approvals/{approval_id}")
 
     async with app.router.lifespan_context(app):
         app.state.runtime_store = FakeApprovalStore(run_id)
