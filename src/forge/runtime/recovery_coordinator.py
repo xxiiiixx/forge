@@ -113,8 +113,18 @@ class RecoveryCoordinator:
             not isinstance(reviewer_id, str)
             or not reviewer_id
             or reviewer_id != reviewer_id.strip()
+            or len(reviewer_id) > 128
         ):
-            raise ValueError("reviewer_id 必须是非空且无首尾空白的操作者标识")
+            raise ValueError("reviewer_id 必须是 1 到 128 字符且无首尾空白的操作者标识")
+        if (
+            not isinstance(evidence_summary, str)
+            or not evidence_summary.strip()
+            or evidence_summary != evidence_summary.strip()
+            or len(evidence_summary) > 2000
+        ):
+            raise ValueError("evidence_summary 必须是 1 到 2000 字符且无首尾空白的核对依据")
+        if result is not None and not isinstance(result, ToolResult):
+            raise TypeError("result 必须是 ToolResult 或 None")
 
         state = self._get_recoverable_run(run_id)
         if state.status != RunStatus.INTERRUPTED:
@@ -159,7 +169,7 @@ class RecoveryCoordinator:
         if allowed is not True:
             raise PermissionError("当前操作者未获准核对该工具调用")
 
-        return self._runtime_store.reconcile_tool_invocation(
+        return self._runtime_store._reconcile_tool_invocation(
             run_id,
             tool_call_id,
             expected_revision=state.revision,
