@@ -81,8 +81,14 @@ def persistent_registry_provider():
 
 @pytest.mark.asyncio
 async def test_workspace_routes_fail_closed_without_host_dependencies(tmp_path) -> None:
+    router = create_workspace_router(
+        principal_resolver=None,
+        registry_provider=None,
+        registration_authorizer=None,
+        access_authorizer=None,
+    )
     app = create_app(ForgeApiSettings(database_path=tmp_path / "api.db"))
-    route = get_route(app, "/workspaces")
+    route = get_route(router, "/workspaces")
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
@@ -98,12 +104,19 @@ async def test_workspace_provider_must_bind_registry_to_authenticated_owner_and_
     def wrong_owner(principal: str, store: SQLiteRuntimeStore) -> WorkspaceRegistry:
         return WorkspaceRegistry(runtime_store=store, owner_id="bob")
 
+    access_authorizer = lambda principal, workspace, store: True
+    router = create_workspace_router(
+        principal_resolver=lambda request: "alice",
+        registry_provider=wrong_owner,
+        registration_authorizer=None,
+        access_authorizer=access_authorizer,
+    )
     app = make_app(
         tmp_path / "wrong-owner.db",
         registry_provider=wrong_owner,
-        access_authorizer=lambda principal, workspace, store: True,
+        access_authorizer=access_authorizer,
     )
-    route = get_route(app, "/workspaces")
+    route = get_route(router, "/workspaces")
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
@@ -125,12 +138,19 @@ async def test_workspace_provider_must_use_the_application_runtime_store(tmp_pat
             owner_id=principal,
         )
 
+    access_authorizer = lambda principal, workspace, store: True
+    router = create_workspace_router(
+        principal_resolver=lambda request: "alice",
+        registry_provider=wrong_store,
+        registration_authorizer=None,
+        access_authorizer=access_authorizer,
+    )
     app = make_app(
         tmp_path / "app.db",
         registry_provider=wrong_store,
-        access_authorizer=lambda principal, workspace, store: True,
+        access_authorizer=access_authorizer,
     )
-    route = get_route(app, "/workspaces")
+    route = get_route(router, "/workspaces")
 
     try:
         async with app.router.lifespan_context(app):
@@ -149,13 +169,21 @@ async def test_registration_requires_host_path_authorization_and_leaves_no_recor
     root = tmp_path / "private"
     root.mkdir()
     provider, _ = persistent_registry_provider()
+    registration_authorizer = lambda principal, path: False
+    access_authorizer = lambda principal, workspace, store: True
+    router = create_workspace_router(
+        principal_resolver=lambda request: "alice",
+        registry_provider=provider,
+        registration_authorizer=registration_authorizer,
+        access_authorizer=access_authorizer,
+    )
     app = make_app(
         tmp_path / "denied-registration.db",
         registry_provider=provider,
-        registration_authorizer=lambda principal, path: False,
-        access_authorizer=lambda principal, workspace, store: True,
+        registration_authorizer=registration_authorizer,
+        access_authorizer=access_authorizer,
     )
-    route = get_route(app, "/workspaces", "POST")
+    route = get_route(router, "/workspaces", "POST")
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
@@ -184,15 +212,21 @@ async def test_workspace_registration_list_and_unregistration_use_owner_scoped_r
     def access_authorizer(principal, workspace, store) -> bool:
         return principal == "alice" and workspace.name != "Hidden"
 
+    router = create_workspace_router(
+        principal_resolver=lambda request: "alice",
+        registry_provider=provider,
+        registration_authorizer=registration_authorizer,
+        access_authorizer=access_authorizer,
+    )
     app = make_app(
         tmp_path / "workspace-api.db",
         registry_provider=provider,
         registration_authorizer=registration_authorizer,
         access_authorizer=access_authorizer,
     )
-    register_route = get_route(app, "/workspaces", "POST")
-    list_route = get_route(app, "/workspaces")
-    delete_route = get_route(app, "/workspaces/{workspace_id}", "DELETE")
+    register_route = get_route(router, "/workspaces", "POST")
+    list_route = get_route(router, "/workspaces")
+    delete_route = get_route(router, "/workspaces/{workspace_id}", "DELETE")
 
     async with app.router.lifespan_context(app):
         created = await register_route.endpoint(
@@ -271,13 +305,20 @@ async def test_registration_rejects_directory_replacement_between_authorization_
         root.mkdir()
         return authorized_path == root.resolve()
 
+    access_authorizer = lambda principal, workspace, store: True
+    router = create_workspace_router(
+        principal_resolver=lambda request: "alice",
+        registry_provider=provider,
+        registration_authorizer=replace_directory,
+        access_authorizer=access_authorizer,
+    )
     app = make_app(
         tmp_path / "workspace-race.db",
         registry_provider=provider,
         registration_authorizer=replace_directory,
-        access_authorizer=lambda principal, workspace, store: True,
+        access_authorizer=access_authorizer,
     )
-    route = get_route(app, "/workspaces", "POST")
+    route = get_route(router, "/workspaces", "POST")
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
