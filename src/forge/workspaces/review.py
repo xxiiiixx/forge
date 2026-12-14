@@ -279,6 +279,7 @@ class WorkspaceChangeReviewer:
     )
     _AUTOMATION_FILENAMES = {
         ".pre-commit-config.yaml",
+        ".gitlab-ci.yml",
         "makefile",
         "dockerfile",
         "docker-compose.yml",
@@ -532,8 +533,8 @@ class WorkspaceChangeReviewer:
             unstaged=change.untracked or change.worktree_status not in {".", "?"},
             sensitive=sensitive,
             conflicted=change.conflicted,
-            head_blob_oid=change.head_blob_oid,
-            index_blob_oid=change.index_blob_oid,
+            head_blob_oid=None if sensitive else change.head_blob_oid,
+            index_blob_oid=None if sensitive else change.index_blob_oid,
             worktree_sha256=worktree_sha256,
             hash_state=hash_state,
             staged_additions=staged_additions,
