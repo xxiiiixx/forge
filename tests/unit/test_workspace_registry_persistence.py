@@ -1,7 +1,7 @@
 """SQLite 持久化工作区登记与安全主体隔离测试。"""
 
 import sqlite3
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
