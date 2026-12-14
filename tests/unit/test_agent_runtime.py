@@ -21,11 +21,14 @@ from forge.models import (
 )
 from forge.persistence import (
     RunConflictError,
+    ToolApprovalConflictError,
+    ToolApprovalStatus,
     SQLiteEventStore,
     SQLiteRuntimeStore,
     ToolInvocationStatus,
 )
 from forge.runtime import AgentRuntime, ModelAdapterError, StopController
+from forge.security import PermissionAction, PermissionEngine, PermissionPolicy, PermissionRule
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
@@ -108,6 +111,7 @@ def make_tool(
     name: str = "filesystem.read_file",
     *,
     replay_safe: bool = False,
+    read_only: bool = True,
 ) -> ToolDefinition:
     """创建参数必须包含 path 的只读测试工具。"""
     return ToolDefinition(
@@ -119,7 +123,7 @@ def make_tool(
             "required": ["path"],
             "additionalProperties": False,
         },
-        read_only=True,
+        read_only=read_only,
         replay_safe=replay_safe,
     )
 
@@ -145,6 +149,7 @@ def build_runtime(
         registry,
         handlers or {},
         authorizer=authorizer,
+        permission_engine=permission_engine,
         stop_controller=stop_controller,
     )
     adapter = ScriptedAdapter(responses)
