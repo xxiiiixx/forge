@@ -20,6 +20,7 @@ from forge.workspaces.registry import WorkspaceRegistry
 from forge.workspaces.review import WorkspaceChangeReviewer
 from forge.workspaces.tools import (
     WORKSPACE_APPLY_PATCH_DEFINITION,
+    WORKSPACE_APPLY_PATCH_SET_DEFINITION,
     WORKSPACE_GIT_DIFF_DEFINITION,
     WORKSPACE_GIT_LOG_DEFINITION,
     WORKSPACE_GIT_STATUS_DEFINITION,
@@ -30,6 +31,7 @@ from forge.workspaces.tools import (
     WORKSPACE_WRITE_FILE_DEFINITION,
     create_workspace_git_handlers,
     create_workspace_patch_handlers,
+    create_workspace_patch_set_handlers,
     create_workspace_read_handlers,
     create_workspace_review_ledger_handlers,
     create_workspace_search_handlers,
@@ -46,6 +48,7 @@ _WORKSPACE_TOOL_DEFINITIONS = (
     WORKSPACE_SEARCH_DEFINITION,
     WORKSPACE_WRITE_FILE_DEFINITION,
     WORKSPACE_APPLY_PATCH_DEFINITION,
+    WORKSPACE_APPLY_PATCH_SET_DEFINITION,
     WORKSPACE_GIT_STATUS_DEFINITION,
     WORKSPACE_GIT_DIFF_DEFINITION,
     WORKSPACE_GIT_LOG_DEFINITION,
@@ -112,6 +115,7 @@ class WorkspaceToolset:
             create_workspace_search_handlers(self._code_searcher),
             create_workspace_write_handlers(self._file_writer),
             create_workspace_patch_handlers(self._patch_applier),
+            create_workspace_patch_set_handlers(self._patch_applier),
             create_workspace_git_handlers(self._git_inspector),
         ):
             duplicate_names = handlers.keys() & handler_group.keys()
