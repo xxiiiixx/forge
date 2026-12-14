@@ -30,6 +30,7 @@ from forge.models import (
     Message,
     MessageRole,
     ModelResponse,
+    PermissionRequestBinding,
     RunFailure,
     RunState,
     RunStatus,
@@ -44,6 +45,7 @@ from forge.persistence import (
     RuntimeEventDraft,
     SQLiteRuntimeStore,
     StoredToolApproval,
+    ToolApprovalConflictError,
     ToolApprovalDraft,
     ToolApprovalResolutionDraft,
     ToolApprovalStatus,
@@ -153,6 +155,16 @@ class AgentRuntime:
         ):
             raise ValueError("worker_id 必须是 1 到 128 个字符且不能包含首尾空白")
 
+        permission_engine = dispatcher.permission_engine
+        if runtime_store is None and permission_engine is not None and (
+            permission_engine.policy.default_action == PermissionAction.REQUIRE_APPROVAL
+            or any(
+                rule.action == PermissionAction.REQUIRE_APPROVAL
+                for rule in permission_engine.policy.rules
+            )
+        ):
+            raise ValueError("require_approval 权限策略必须配置 SQLiteRuntimeStore")
+
         self._model_adapter = model_adapter
         self._dispatcher = dispatcher
         self._stop_controller = stop_controller or dispatcher_controller
@@ -200,6 +212,17 @@ class AgentRuntime:
                 or not transcript[-1].tool_calls
             ):
                 raise RunConflictError("审批恢复必须引用已重新排队且包含原始工具调用的运行")
+            stored_state = self._runtime_store.get_run(state.run_id)
+            approvals = self._runtime_store.list_tool_approvals(state.run_id)
+            if stored_state != state or not approvals or any(
+                approval.status == ToolApprovalStatus.PENDING
+                or (
+                    approval.status == ToolApprovalStatus.APPROVED
+                    and approval.consumed_at is not None
+                )
+                for approval in approvals
+            ):
+                raise RunConflictError("审批恢复快照与已持久化审批账本不一致")
         elif _recovery_plan is None:
             if state.status != RunStatus.QUEUED:
                 raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
