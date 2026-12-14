@@ -195,8 +195,8 @@ def test_review_summarizes_file_kinds_hashes_stats_and_risks(review_workspace) -
     assert by_path["new-staged.txt"].change_type == "added"
     assert by_path["new-staged.txt"].head_blob_oid is None
     assert by_path["new-staged.txt"].index_blob_oid is not None
-    assert by_path["untracked.txt"].change_type == "untracked"
-    assert by_path["untracked.txt"].hash_state == "hashed"
+    assert by_path["untracked-dir/nested.txt"].change_type == "untracked"
+    assert by_path["untracked-dir/nested.txt"].hash_state == "hashed"
 
     deleted = by_path["delete-me.txt"]
     assert deleted.change_type == "deleted"
