@@ -1252,6 +1252,7 @@ class AgentRuntime:
                     started_call: ToolCall,
                     *,
                     state_snapshot: RunState = state,
+                    allow_replay_snapshot: bool = allow_replay,
                     approved_id: UUID | None = approval_id,
                     approved_binding: PermissionRequestBinding | None = approval_binding,
                 ) -> None:
@@ -1270,7 +1271,7 @@ class AgentRuntime:
                         started_call.id,
                         event=event,
                         at=event.created_at,
-                        allow_replay=allow_replay,
+                        allow_replay=allow_replay_snapshot,
                         approval_id=approved_id,
                         approval_binding=approved_binding,
                         lease_token=lease.lease_token if lease is not None else None,
