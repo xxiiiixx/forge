@@ -225,8 +225,12 @@ class WorkspaceRegistry:
 
     def unregister(self, workspace_id: UUID) -> Workspace:
         """从登记表移除工作区，不删除也不修改其目录内容。"""
-        workspace = self.get(workspace_id)
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
         with self._lock:
+            workspace = self._by_id.get(workspace_id)
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
             self._by_id.pop(workspace_id)
             self._by_name.pop(workspace.name.casefold(), None)
             self._by_root.pop(workspace.root_path, None)
@@ -238,4 +242,6 @@ class WorkspaceRegistry:
         relative_path: str | PathLike[str],
     ) -> Path:
         """在指定工作区的授权根目录内解析相对路径。"""
-        return self._path_resolver.resolve(self.get(workspace_id), relative_path)
+        with self._lock:
+            workspace = self.get(workspace_id)
+            return self._path_resolver.resolve(workspace, relative_path)
