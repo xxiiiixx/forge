@@ -3,7 +3,7 @@
 import difflib
 import hashlib
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -370,7 +370,7 @@ def test_failed_rollback_keeps_journal_and_next_access_recovers(tmp_path, monkey
         assert (root / "first.py").read_text(encoding="utf-8") == "first = 10\n"
 
         record, items = runtime_store.get_workspace_patch_transaction(
-            __import__("uuid").UUID(row["transaction_id"])
+            UUID(row["transaction_id"])
         )
         assert record.status == WorkspacePatchTransactionStatus.COMMITTED
         assert items == ()
