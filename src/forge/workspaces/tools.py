@@ -1,9 +1,9 @@
 """将已授权工作区的安全文件操作能力注册为模型工具。"""
 
 import asyncio
-from collections.abc import Mapping  # noqa: I001
 import hashlib
 import json
+from collections.abc import Mapping  # noqa: I001
 from typing import Any
 from uuid import UUID
 
