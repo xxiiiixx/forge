@@ -17,7 +17,7 @@
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
 | SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、Worker/Run 双层租约、心跳续租、fencing 与失联任务回收 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
-| PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
+| PermissionEngine / 审批协调 | 已实现第一版纯策略评估器 | `src/forge/security/permissions.py`；精确工具规则、默认拒绝、三种决策及参数摘要绑定；尚未接入 ToolDispatcher/AgentRuntime，也没有审批持久化和恢复流程 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
