@@ -115,12 +115,12 @@
 
 ## 最近一次验证
 
-- 对应合并提交：`d5a384e`（PR #29：将安全工作区文件读取接入 ToolDispatcher）
-- 相关前置合并：PR #22–#28（Worker 租约、最终回答原子提交、工具结果人工对账、FastAPI 生命周期、工作区登记与安全文件读取）
-- GitHub Actions：main Push #49289464818
-- pytest：`488 passed`
+- 对应合并提交：`7b0919b`（PR #31：实现安全受限的工作区代码搜索）
+- 相关前置合并：PR #22–#30（Worker 租约、恢复与原子提交、FastAPI 生命周期、工作区安全读取、工具接入和文档状态同步）
+- GitHub Actions：main Push #49298641934
+- pytest：`499 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次验证在既有安全文件读取、WorkspaceRegistry、FastAPI lifespan、人工对账、SQLite 迁移、最终回答崩溃恢复和 Worker fencing 覆盖之外，新增 workspace.read_file 经 ToolDispatcher 的读取成功、授权拒绝、路径越界和无效工作区 ID 测试。
+- 本次新增覆盖：字面文本与大小写匹配、相对路径/行列定位、凭据和生成目录排除、符号链接与特殊文件拒绝、目录深度/目录项/文件数限制、单文件与总扫描字节限制、结果数限制，以及 ToolDispatcher 授权和参数校验。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
