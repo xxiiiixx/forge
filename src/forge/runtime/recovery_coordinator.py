@@ -22,7 +22,11 @@ from forge.persistence import (
     ToolInvocationResultDraft,
     ToolInvocationStatus,
 )
-from forge.runtime.recovery_planner import RecoveryPlan, RecoveryPlanner
+from forge.runtime.recovery_planner import (
+    RecoveryActionKind,
+    RecoveryPlan,
+    RecoveryPlanner,
+)
 from forge.validation import normalize_utc_timestamp
 
 
@@ -88,6 +92,7 @@ class RecoveryCoordinator:
 
         NOT_EXECUTED 会把调用标记为可重新执行；SUCCEEDED / FAILED 会把
         人工提供的结果与 tool 消息、运行计数和审计事件放入同一事务。
+        调用方必须先验证外部事实，并在未来 API 层完成操作者授权。
         """
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
@@ -103,7 +108,7 @@ class RecoveryCoordinator:
         plan = self._build_plan(state)
         if not plan.validation.checkpoint_verified or not any(
             action.tool_call_id == tool_call_id
-            and action.kind.value == "manual_review"
+            and action.kind == RecoveryActionKind.MANUAL_REVIEW
             for action in plan.actions
         ):
             raise ToolInvocationConflictError(
