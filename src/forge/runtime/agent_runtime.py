@@ -1052,6 +1052,9 @@ class AgentRuntime:
         """在重新入队前验证动作关联，并确保审批凭据不会被自动重放。"""
         if self._runtime_store is None:
             raise ValueError("恢复校验必须配置 SQLiteRuntimeStore")
+        recovery_state = self._runtime_store.get_run(plan.run_id)
+        if recovery_state is None:
+            raise RunNotFoundError(f"run_id={plan.run_id} 不存在")
         calls = {
             call.id: call
             for message in transcript
@@ -1083,7 +1086,7 @@ class AgentRuntime:
                 action.tool_call_id,
             )
             decision = self._dispatcher.evaluate_permission(
-                self._runtime_store.get_run(plan.run_id),
+                recovery_state,
                 call,
             )
             if action.kind == RecoveryActionKind.REPLAY:
