@@ -492,6 +492,7 @@ class WorkspaceCodeSearcher:
     ) -> None:
         """只通过已打开的目录描述符递归；任何目录项都先以 no-follow 检查。"""
         names: list[str] = []
+        directory_limit_reached = False
         try:
             with os.scandir(directory_fd) as entries:
                 for entry in entries:
@@ -500,7 +501,7 @@ class WorkspaceCodeSearcher:
                         or int(state["entries_seen"]) >= self._MAX_TOTAL_DIRECTORY_ENTRIES
                     ):
                         reasons.add("directory_entry_limit")
-                        state["stop"] = True
+                        directory_limit_reached = True
                         break
                     names.append(entry.name)
                     state["entries_seen"] = int(state["entries_seen"]) + 1
@@ -653,6 +654,9 @@ class WorkspaceCodeSearcher:
                     reasons.add("result_limit")
                     state["stop"] = True
                     return
+
+        if directory_limit_reached:
+            state["stop"] = True
 
     @classmethod
     def _line_snippet(cls, line: str, match_start: int) -> str:
