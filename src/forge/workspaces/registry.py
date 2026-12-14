@@ -396,10 +396,9 @@ class WorkspaceRegistry:
         """从登记表移除工作区，不删除也不修改其目录内容。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
+        # get() 会在持久化模式下加载其他进程新登记的工作区并校验归属。
+        workspace = self.get(workspace_id)
         with self._lock:
-            workspace = self._by_id.get(workspace_id)
-            if workspace is None:
-                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
             if self._runtime_store is not None and self._owner_id is not None:
                 removed = self._runtime_store.unregister_workspace_registration(
                     self._owner_id,
@@ -407,12 +406,11 @@ class WorkspaceRegistry:
                     at=self._clock(),
                 )
                 if not removed:
+                    self._remove_workspace(workspace_id)
                     raise WorkspaceNotFoundError(
                         f"workspace_id={workspace_id} 不再属于当前主体或已经注销"
                     )
-            self._by_id.pop(workspace_id)
-            self._by_name.pop(workspace.name.casefold(), None)
-            self._by_root.pop(workspace.root_path, None)
+            self._remove_workspace(workspace_id)
         return workspace
 
     def resolve_path(
