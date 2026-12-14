@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -256,6 +257,26 @@ def test_git_inspector_rejects_symlinks_inside_git_metadata(git_workspace, tmp_p
 
     with pytest.raises(WorkspaceGitMetadataError):
         WorkspaceGitInspector(registry).status(workspace.workspace_id)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="外部可执行文件测试仅在 POSIX 环境运行")
+def test_git_diff_never_runs_repository_configured_external_diff(git_workspace, tmp_path) -> None:
+    root, registry, workspace, git = git_workspace
+    marker = tmp_path / "external-diff-was-run"
+    external_diff = tmp_path / "external_diff.py"
+    external_diff.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('executed')\n",
+        encoding="utf-8",
+    )
+    external_diff.chmod(0o700)
+    git("config", "diff.external", str(external_diff))
+    (root / "README.md").write_text("changed content\n", encoding="utf-8")
+
+    result = WorkspaceGitInspector(registry).diff(workspace.workspace_id)
+
+    assert "changed content" in result.diff
+    assert not marker.exists()
 
 
 def test_git_diff_enforces_output_limit(git_workspace) -> None:
