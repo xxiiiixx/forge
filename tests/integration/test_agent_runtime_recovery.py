@@ -1,5 +1,6 @@
 """从 SQLite 持久化快照验证 AgentRuntime 的恢复执行闭环。"""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -113,6 +114,8 @@ def make_runtime(
     replay_safe: bool,
     handler,
     clock=None,
+    worker_lease_seconds: float = 30.0,
+    heartbeat_interval_seconds: float | None = None,
 ):
     controller = StopController(clock=lambda: NOW)
     registry = ToolRegistry((make_tool(replay_safe=replay_safe),))
@@ -130,6 +133,8 @@ def make_runtime(
         stop_controller=controller,
         runtime_store=store,
         clock=clock or (lambda: NOW),
+        worker_lease_seconds=worker_lease_seconds,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
     )
     return runtime, adapter
 
@@ -513,6 +518,8 @@ async def test_final_answer_commit_rolls_back_as_one_unit_and_recovers_after_res
         make_response(content="第一次生成但事务回滚的回答"),
         replay_safe=False,
         handler=None,
+        worker_lease_seconds=1.0,
+        heartbeat_interval_seconds=0.1,
     )
 
     append_events = event_store.append_many_in_transaction
@@ -542,13 +549,13 @@ async def test_final_answer_commit_rolls_back_as_one_unit_and_recovers_after_res
     )
     assert len(first_adapter.requests) == 1
 
-    # 让原 Worker/Run 租约过期，模拟进程退出后由回收器发现失联任务。
-    run_lease = store.get_run_lease(state.run_id)
-    assert run_lease is not None
-    recovered_at = run_lease.expires_at + timedelta(seconds=2)
-    interrupted = store.reap_expired_runs(now=recovered_at)
+    # 等待原 Worker/Run 租约真实过期，再模拟回收器发现失联任务。
+    # 使用一秒租约避免依赖未来时间戳绕过数据库中的有效租约校验。
+    await asyncio.sleep(1.2)
+    interrupted = store.reap_expired_runs()
     assert len(interrupted) == 1
     assert interrupted[0].status == RunStatus.INTERRUPTED
+    recovered_at = interrupted[0].updated_at
     event_store.close()
 
     event_store, store = reopen_store(database)
