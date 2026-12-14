@@ -56,7 +56,8 @@ def review_workspace(tmp_path):
     git("config", "user.email", "review@example.invalid")
     (root / "README.md").write_text("initial\n", encoding="utf-8")
     (root / "delete-me.txt").write_text("delete me\n", encoding="utf-8")
-    git("add", "README.md", "delete-me.txt")
+    (root / "replace-me.txt").write_text("original content\n", encoding="utf-8")
+    git("add", "README.md", "delete-me.txt", "replace-me.txt")
     git("commit", "--quiet", "-m", "initial commit")
 
     registry = WorkspaceRegistry()
