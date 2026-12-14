@@ -173,7 +173,7 @@ def test_search_reports_total_byte_depth_and_result_limits(tmp_path) -> None:
     assert "depth_limit" in depth_limited.truncation_reasons
 
     result_limited = WorkspaceCodeSearcher(
-        searcher._registry,
+        registry,
         max_total_bytes=64,
     ).search(workspace.workspace_id, "hit", max_results=1)
     assert len(result_limited.matches) == 1
