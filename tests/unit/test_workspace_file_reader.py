@@ -142,7 +142,7 @@ def test_search_reports_file_count_and_file_size_limits(tmp_path) -> None:
     assert "file_count_limit" in result.truncation_reasons
 
     small_budget = WorkspaceCodeSearcher(
-        searcher._registry,
+        registry,
         max_file_bytes=4,
         max_total_bytes=16,
     )
