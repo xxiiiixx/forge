@@ -84,6 +84,7 @@ from forge.workspaces.tools import (
     create_workspace_search_handlers,
     create_workspace_write_handlers,
 )
+from forge.workspaces.toolset import WorkspaceToolset
 
 __all__ = [
     "WORKSPACE_APPLY_PATCH",
@@ -151,6 +152,7 @@ __all__ = [
     "WorkspaceSpecialFileError",
     "WorkspaceWriteResult",
     "WorkspaceWriteTooLargeError",
+    "WorkspaceToolset",
     "create_workspace_git_handlers",
     "create_workspace_review_handlers",
     "create_workspace_review_ledger_handlers",
