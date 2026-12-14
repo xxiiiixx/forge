@@ -30,8 +30,9 @@
 
 - [x] 实现进程内 WorkspaceRegistry：用户显式登记已存在目录，保存规范化根路径并拒绝重复根目录/名称。
 - [x] 实现 WorkspacePathResolver：拒绝 POSIX/Windows 绝对路径、路径遍历、Windows ADS 冒号和符号链接越界。
-- [ ] 实现安全文件打开：目录文件描述符、openat / O_NOFOLLOW、特殊文件拒绝及 TOCTOU 防护。
-- [ ] 只读文件系统工具和代码搜索工具。
+- [x] 实现 WorkspaceFileReader：通过目录文件描述符逐级打开路径，使用 O_NOFOLLOW、lstat/fstat 身份核对，拒绝符号链接和特殊文件，并限制读取字节数；不支持安全打开的平台直接拒绝。
+- [ ] 将 WorkspaceFileReader 接入 ToolDispatcher，提供只读文件系统工具和代码搜索工具。
+- [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
 - [ ] 文件写入、补丁应用与变更审查。
 - [ ] 完整 PermissionEngine、审批绑定和暂停/恢复审批流程（当前只有 allow/deny 授权回调，默认拒绝）。
 - [ ] Docker 或其他隔离执行后端。
