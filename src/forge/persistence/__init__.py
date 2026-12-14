@@ -40,6 +40,8 @@ from forge.persistence.runtime_store import (
     WorkspaceChangeReviewConflictError,
     WorkspaceChangeReviewRecord,
     WorkspaceChangeReviewVerificationRecord,
+    WorkspaceRegistrationConflictError,
+    WorkspaceRegistrationRecord,
 )
 
 __all__ = [
@@ -79,5 +81,7 @@ __all__ = [
     "WorkspaceChangeReviewConflictError",
     "WorkspaceChangeReviewRecord",
     "WorkspaceChangeReviewVerificationRecord",
+    "WorkspaceRegistrationConflictError",
+    "WorkspaceRegistrationRecord",
     "UnsupportedSchemaVersionError",
 ]

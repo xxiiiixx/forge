@@ -604,7 +604,7 @@ Outbox Publisher 的工作流程：
 
 #### Worker 租约、心跳与 fencing
 
-RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态；schema version 5 新增工具审批账本并保留既有运行和调用记录。审批决策只能从 pending 转换一次为 approved 或 rejected；approved 凭据只能在工具执行开始边界消费一次。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
+RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态；schema version 5 新增工具审批账本；schema version 6 新增不可变工作区审查/验证账本；schema version 7 新增按 owner_id 隔离的工作区登记表，支持重启恢复和一次性软注销。工作区名称与根路径的唯一约束按 owner_id 生效，登记身份字段不可更新，历史记录不可删除。审批决策只能从 pending 转换一次为 approved 或 rejected；approved 凭据只能在工具执行开始边界消费一次。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
 
 - `register_worker` 创建 Worker 租约。相同 worker_id 在租约有效时不能被第二个进程注册；过期后重新注册会轮换 Worker token。
 - `claim_run` 只允许有效 Worker 认领 queued 任务，并为每次认领生成独立 Run token 和递增 generation。已有有效租约时拒绝第二个 Worker。

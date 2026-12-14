@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
@@ -61,6 +62,10 @@ class ToolApprovalConflictError(RuntimeStoreError):
 
 class WorkspaceChangeReviewConflictError(RuntimeStoreError):
     """工作区审查证据与工具调用或既有账本记录发生冲突。"""
+
+
+class WorkspaceRegistrationConflictError(RuntimeStoreError):
+    """同一安全主体的工作区名称、根路径或唯一标识发生冲突。"""
 
 
 class WorkerLeaseConflictError(RuntimeStoreError):
@@ -596,6 +601,56 @@ class WorkspaceChangeReviewVerificationRecord(ImmutableModel):
         return self
 
 
+class WorkspaceRegistrationRecord(ImmutableModel):
+    """按安全主体持久化的工作区登记；注销只记录时间，不删除历史身份。"""
+
+    workspace_id: UUID = Field(description="工作区唯一标识")
+    owner_id: str = Field(min_length=1, max_length=128, description="可信认证主体标识")
+    name: str = Field(min_length=1, max_length=128, description="工作区显示名称")
+    root_path: str = Field(min_length=1, max_length=4096, description="登记时的规范绝对根路径")
+    root_device: int = Field(ge=0, strict=True, description="登记时根目录设备标识")
+    root_inode: int = Field(ge=0, strict=True, description="登记时根目录 inode 标识")
+    registered_at: datetime = Field(description="工作区登记时间")
+    unregistered_at: datetime | None = Field(
+        default=None,
+        description="注销时间；为空表示当前仍有效",
+    )
+
+    @field_validator("owner_id", "name")
+    @classmethod
+    def validate_names(cls, value: str, info: object) -> str:
+        """拒绝空白和首尾空格，保持身份与工作区名称的稳定表示。"""
+        field_name = getattr(info, "field_name", "name")
+        validate_trimmed_name(value, field_name)
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError(f"{field_name} 不能包含控制字符")
+        return value
+
+    @field_validator("root_path")
+    @classmethod
+    def validate_root_path(cls, value: str) -> str:
+        """拒绝空路径和 NUL；根路径由 WorkspaceRegistry 预先规范化。"""
+        if not value.strip() or "\\x00" in value:
+            raise ValueError("root_path 必须是非空且不含 NUL 的路径")
+        if not Path(value).is_absolute():
+            raise ValueError("root_path 必须是绝对路径")
+        return value
+
+    @field_validator("registered_at", "unregistered_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime | None, info: object) -> datetime | None:
+        if value is None:
+            return None
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_registration_window(self) -> "WorkspaceRegistrationRecord":
+        """注销时间只能晚于或等于原始登记时间。"""
+        if self.unregistered_at is not None and self.unregistered_at < self.registered_at:
+            raise ValueError("unregistered_at 不能早于 registered_at")
+        return self
+
+
 class SQLiteRuntimeStore:
     """将 RunState、会话消息和 RuntimeEvent 写入同一个 SQLite 事务。
 
@@ -605,7 +660,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 6
+    _SCHEMA_VERSION = 7
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -1077,6 +1132,86 @@ class SQLiteRuntimeStore:
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (6, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+
+            if current_version < 7:
+                connection.execute(
+                    """
+                    CREATE TABLE workspace_registrations (
+                        workspace_id TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        name_key TEXT NOT NULL,
+                        root_path TEXT NOT NULL,
+                        root_device INTEGER NOT NULL CHECK (root_device >= 0),
+                        root_inode INTEGER NOT NULL CHECK (root_inode >= 0),
+                        registered_at TEXT NOT NULL,
+                        unregistered_at TEXT,
+                        CHECK (
+                            unregistered_at IS NULL
+                            OR unregistered_at >= registered_at
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX idx_workspace_registrations_owner_name_active
+                    ON workspace_registrations (owner_id, name_key)
+                    WHERE unregistered_at IS NULL
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX idx_workspace_registrations_owner_root_active
+                    ON workspace_registrations (owner_id, root_path)
+                    WHERE unregistered_at IS NULL
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_workspace_registrations_owner_active
+                    ON workspace_registrations (owner_id, registered_at, workspace_id)
+                    WHERE unregistered_at IS NULL
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_registrations_identity_immutable
+                    BEFORE UPDATE OF
+                        workspace_id, owner_id, name, name_key, root_path,
+                        root_device, root_inode, registered_at
+                    ON workspace_registrations
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace registration identity is immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_registrations_unregister_once
+                    BEFORE UPDATE OF unregistered_at ON workspace_registrations
+                    WHEN OLD.unregistered_at IS NOT NULL OR NEW.unregistered_at IS NULL
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace registration can only be unregistered once');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_registrations_no_delete
+                    BEFORE DELETE ON workspace_registrations
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace registrations cannot be deleted');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (7, ?)
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
@@ -1732,6 +1867,133 @@ class SQLiteRuntimeStore:
                 (str(run_id),),
             ).fetchall()
         return tuple(self._stored_tool_approval(row) for row in rows)
+
+    @staticmethod
+    def _validate_workspace_owner_id(owner_id: str) -> str:
+        """校验来自可信主体解析器的登记所有者标识。"""
+        if not isinstance(owner_id, str) or len(owner_id) > 128:
+            raise TypeError("owner_id 必须是 1 到 128 个字符的文本")
+        validate_trimmed_name(owner_id, "owner_id")
+        if any(ord(character) < 32 or ord(character) == 127 for character in owner_id):
+            raise ValueError("owner_id 不能包含控制字符")
+        return owner_id
+
+    def register_workspace_registration(
+        self,
+        record: WorkspaceRegistrationRecord,
+    ) -> WorkspaceRegistrationRecord:
+        """追加工作区登记；唯一约束按 owner_id 隔离名称和根路径。"""
+        if not isinstance(record, WorkspaceRegistrationRecord):
+            raise TypeError("record 必须是 WorkspaceRegistrationRecord 实例")
+        # 即使调用方通过 model_construct 创建实例，也必须在仓储边界重新校验。
+        record = WorkspaceRegistrationRecord.model_validate(record.model_dump())
+        self._validate_workspace_owner_id(record.owner_id)
+        if record.unregistered_at is not None:
+            raise ValueError("新工作区登记不能带有 unregistered_at")
+
+        with self._event_store.transaction() as connection:
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO workspace_registrations (
+                        workspace_id, owner_id, name, name_key, root_path,
+                        root_device, root_inode, registered_at, unregistered_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        str(record.workspace_id),
+                        record.owner_id,
+                        record.name,
+                        record.name.casefold(),
+                        record.root_path,
+                        record.root_device,
+                        record.root_inode,
+                        record.registered_at.isoformat(timespec="microseconds"),
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise WorkspaceRegistrationConflictError(
+                    "工作区 ID、名称或根路径已由该主体登记"
+                ) from error
+        return record
+
+    def list_workspace_registrations(
+        self,
+        owner_id: str,
+        *,
+        include_unregistered: bool = False,
+    ) -> tuple[WorkspaceRegistrationRecord, ...]:
+        """只读取指定安全主体的工作区登记；默认隐藏已注销记录。"""
+        owner_id = self._validate_workspace_owner_id(owner_id)
+        if not isinstance(include_unregistered, bool):
+            raise TypeError("include_unregistered 必须是布尔值")
+
+        query = "SELECT * FROM workspace_registrations WHERE owner_id = ?"
+        if not include_unregistered:
+            query += " AND unregistered_at IS NULL"
+        query += " ORDER BY registered_at ASC, workspace_id ASC"
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(query, (owner_id,)).fetchall()
+        return tuple(self._stored_workspace_registration(row) for row in rows)
+
+    def get_workspace_registration(
+        self,
+        owner_id: str,
+        workspace_id: UUID,
+    ) -> WorkspaceRegistrationRecord | None:
+        """按安全主体读取仍有效的工作区登记，避免跨主体枚举。"""
+        owner_id = self._validate_workspace_owner_id(owner_id)
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+        return self._stored_workspace_registration(row) if row is not None else None
+
+    def unregister_workspace_registration(
+        self,
+        owner_id: str,
+        workspace_id: UUID,
+        *,
+        at: datetime | None = None,
+    ) -> bool:
+        """按 owner_id 原子注销工作区；保留原始登记证据且只能注销一次。"""
+        owner_id = self._validate_workspace_owner_id(owner_id)
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT registered_at FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+            if row is None:
+                return False
+            registered_at = datetime.fromisoformat(row["registered_at"])
+            if timestamp < registered_at:
+                raise ValueError("工作区注销时间不能早于登记时间")
+
+            cursor = connection.execute(
+                """
+                UPDATE workspace_registrations
+                SET unregistered_at = ?
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (
+                    timestamp.isoformat(timespec="microseconds"),
+                    owner_id,
+                    str(workspace_id),
+                ),
+            )
+            return cursor.rowcount == 1
 
     def record_workspace_change_review(
         self,
@@ -2770,6 +3032,26 @@ class SQLiteRuntimeStore:
             result=ToolResult.model_validate_json(result_json) if result_json else None,
         )
 
+
+    @staticmethod
+    def _stored_workspace_registration(
+        row: sqlite3.Row,
+    ) -> WorkspaceRegistrationRecord:
+        """将 SQLite 行转换为经过校验的工作区登记记录。"""
+        return WorkspaceRegistrationRecord(
+            workspace_id=UUID(row["workspace_id"]),
+            owner_id=row["owner_id"],
+            name=row["name"],
+            root_path=row["root_path"],
+            root_device=row["root_device"],
+            root_inode=row["root_inode"],
+            registered_at=datetime.fromisoformat(row["registered_at"]),
+            unregistered_at=(
+                datetime.fromisoformat(row["unregistered_at"])
+                if row["unregistered_at"] is not None
+                else None
+            ),
+        )
 
     @staticmethod
     def _stored_workspace_change_review(

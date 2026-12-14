@@ -28,7 +28,7 @@
 
 ## 阶段 2：编程工具与权限策略
 
-- [x] 实现进程内 WorkspaceRegistry：用户显式登记已存在目录，保存规范化根路径并拒绝重复根目录/名称。
+- [x] 实现 WorkspaceRegistry：支持进程内登记及按可信 owner_id 持久化登记，用户显式授权已存在目录，保存规范化根路径并拒绝重复根目录/名称。
 - [x] 实现 WorkspacePathResolver：拒绝 POSIX/Windows 绝对路径、路径遍历、Windows ADS 冒号和符号链接越界。
 - [x] 实现 WorkspaceFileReader：通过目录文件描述符逐级打开路径，使用 O_NOFOLLOW、lstat/fstat 身份核对，拒绝符号链接和特殊文件，并限制读取字节数；不支持安全打开的平台直接拒绝。
 - [x] 将 WorkspaceFileReader 接入 ToolDispatcher，提供 `workspace.read_file` UTF-8 只读工具；工作区 ID 与相对路径均经 JSON Schema 和读取器双重校验，授权仍由 ToolDispatcher 策略回调决定。
@@ -37,7 +37,7 @@
 - [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
 - [x] 实现严格单文件 Unified Diff 补丁应用：要求目标路径、原文件 SHA-256 和逐行上下文完全匹配；拒绝模糊应用、新增/删除/重命名/二进制/模式变更；通过 WorkspaceFileWriter 原子发布，并经 ToolDispatcher 权限策略控制。
 - [x] 为 `workspace.read_file` 增加可选元数据输出，提供补丁应用所需的原文件 SHA-256，同时保持默认纯文本返回兼容。
-- [ ] 多文件补丁事务与工作区持久化登记；按用户/安全主体隔离并恢复 WorkspaceRegistry。
+- [ ] 多文件补丁事务。
 - [x] 增加 `workspace.review_changes`：生成不可变内存快照，汇总 Git 状态、暂存/未暂存行数、Git blob OID、工作区文件 SHA-256 和确定性风险标记。
 - [x] 增加 `workspace.verify_changes`：重新审查并比较快照摘要；敏感文件、冲突、submodule、超大或不可安全读取文件均 fail closed。
 - [x] 将变更审查快照写入 SQLiteRuntimeStore schema v6 追加式审计账本，并与 executing 工具调用的 run_id/tool_call_id 关联；验证结果独立追加，更新/删除由 SQLite 触发器拒绝，崩溃重放返回原记录。
@@ -62,6 +62,7 @@
 
 - [x] SQLiteEventStore 数据表、独立 schema 迁移和事件顺序持久化。
 - [x] SQLiteRuntimeStore 数据表和独立 schema 迁移。
+- [x] 将 WorkspaceRegistry 的 owner-scoped 持久化登记接入 RuntimeStore schema v7：重启后恢复当前主体的登记，软注销保留历史，旧 Registry 在 get/access 时重新验证活动状态。
 - [x] RunState 持久化及 revision compare-and-swap 并发保护。
 - [x] 会话消息顺序分配、游标分页和幂等追加。
 - [x] 在同一 SQLite 事务中原子提交 RunState、消息、RuntimeEvent 和 Outbox。
@@ -77,7 +78,7 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）、审批请求账本（schema version 5）和工作区审查/验证账本（schema version 6）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
+- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）、审批请求账本（schema version 5）、工作区审查/验证账本（schema version 6）和 owner-scoped 工作区登记（schema version 7）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
 - [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
 - [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
@@ -129,12 +130,12 @@
 
 ## 最近一次验证
 
-- 对应 PR：#44（将全部工作区工具与持久化审查账本组合为 AgentRuntime 工具集）
-- 相关前置合并：PR #22–#43（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API 和持久化工作区审查账本）
-- GitHub Actions：PR #44 Push #875
-- pytest：`602 passed`
+- 对应 PR：#45（按可信 owner_id 持久化并恢复工作区登记）
+- 相关前置合并：PR #22–#44（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API、持久化工作区审查账本及 WorkspaceToolset）
+- GitHub Actions：PR #45 Push #910
+- pytest：`611 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次新增覆盖：九个工作区工具统一注册、默认拒绝和显式只读授权、写入工具未授权时保持拒绝、审查账本使用可信 executing 调用上下文持久化，以及 AgentRuntime 与审查账本共享同一 SQLiteRuntimeStore。
+- 本次新增覆盖：SQLite schema v7 迁移、重启恢复、owner_id 隔离、跨 Registry 实例同步、软注销与历史保留、数据库身份不可变触发器、注销后重新登记、时间校验及根目录符号链接替换检测。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
