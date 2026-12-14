@@ -1,6 +1,7 @@
 """SQLite 持久化工作区登记与安全主体隔离测试。"""
 
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -109,6 +110,17 @@ def test_unregister_is_persisted_and_revokes_other_registry_instances(tmp_path) 
         assert len(records) == 1
         assert records[0].workspace_id == workspace.workspace_id
         assert records[0].unregistered_at is not None
+        with first_event_store.transaction() as connection:
+            with pytest.raises(sqlite3.IntegrityError, match="identity is immutable"):
+                connection.execute(
+                    "UPDATE workspace_registrations SET name = ? WHERE workspace_id = ?",
+                    ("tampered", str(workspace.workspace_id)),
+                )
+            with pytest.raises(sqlite3.IntegrityError, match="cannot be deleted"):
+                connection.execute(
+                    "DELETE FROM workspace_registrations WHERE workspace_id = ?",
+                    (str(workspace.workspace_id),),
+                )
     finally:
         first_event_store.close()
         second_event_store.close()
