@@ -2,7 +2,7 @@
 
 **Forge 是一个本地优先的通用智能体工作平台，第一阶段专注于软件工程任务。** 项目采用 Python 构建可独立运行的智能体核心，未来提供本地 API 和 Web 工作台。
 
-> **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存本次运行的用户输入、模型响应、工具结果、运行状态和生命周期事件。当前仍未实现 running 任务恢复、检查点协调器、真实模型供应商、内置编程工具、工作区安全边界、执行沙箱、FastAPI 或 Web 前端。
+> **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。工具调用具有 prepared / executing / succeeded / failed 阶段；结果未知时只有显式声明 replay_safe 的工具才允许自动重放。当前仍未实现 running 任务恢复协调器、人工对账流程、真实模型供应商、内置编程工具、工作区安全边界、执行沙箱、FastAPI 或 Web 前端。
 
 ## 项目方向
 
@@ -17,11 +17,11 @@
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
-| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；可选接入 SQLiteRuntimeStore 原子保存输入、消息、状态及生命周期事件 | 持久化模式当前只接受 queued 任务；不支持 running 任务恢复，也不重新导入调用方提供的历史上下文 |
+| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；可选接入 SQLiteRuntimeStore 原子保存输入、消息、工具调用阶段、状态及生命周期事件 | 持久化模式只接受 queued，并逐个执行和提交工具结果；不支持 running 任务恢复，也不重新导入调用方提供的历史上下文 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
-| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；明确只读工具可受限并发 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
+| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储，以及状态、消息、事件和 Outbox 的原子提交；已接入 AgentRuntime | 尚无检查点恢复协调器、未完成工具调用对账和进程重启恢复 |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交；已接入 AgentRuntime | 尚无检查点恢复协调器、未完成工具调用对账和进程重启恢复 |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
@@ -31,7 +31,7 @@
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
 - 工作区登记、路径边界检查和完整的 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
-- running 任务检查点协调、未完成工具调用对账和进程重启后的安全恢复。
+- running 任务恢复协调器、未完成工具调用对账，以及对执行结果未知的非 replay_safe 工具进行人工处理。
 - SSE 事件流、断线续传和本地 API 身份认证。
 - FastAPI 服务、React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。
@@ -90,7 +90,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-本次 AgentRuntime 持久化集成提交 `e4ca52e` 的 GitHub Actions Push #126 与 PR #127 均已完成：366 项测试通过，Ruff 检查通过，Python 编译检查通过。后续提交仍以各自对应的 CI 结果为准。
+本次工具调用恢复日志提交 `df1caf4` 的 GitHub Actions Push #137 与 PR #138 均已完成：390 项测试通过，Ruff 检查通过，Python 编译检查通过。后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 

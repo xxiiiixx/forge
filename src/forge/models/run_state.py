@@ -293,7 +293,13 @@ class RunState(ImmutableModel):
         default=0,
         ge=0,
         strict=True,
-        description="已消耗的工具调用次数",
+        description="已预留的工具调用次数，模型请求工具后立即计入预算",
+    )
+    tool_result_count: int = Field(
+        default=0,
+        ge=0,
+        strict=True,
+        description="已完成并纳入运行状态的工具结果数量",
     )
     token_usage: TokenUsage = Field(
         default_factory=TokenUsage,
@@ -370,6 +376,9 @@ class RunState(ImmutableModel):
         """拒绝状态与其生命周期字段互相矛盾的快照。"""
         if self.retry_of_run_id == self.run_id:
             raise ValueError("retry_of_run_id 不能指向自身")
+
+        if self.tool_result_count > self.tool_call_count:
+            raise ValueError("tool_result_count 不能超过 tool_call_count")
 
         if self.updated_at < self.created_at:
             raise ValueError("updated_at 不能早于 created_at")
@@ -581,15 +590,24 @@ class RunState(ImmutableModel):
         self,
         usage: TokenUsage | None,
         *,
+        tool_call_count: int = 0,
         at: datetime | None = None,
     ) -> "RunState":
-        """记录一次已完成的模型请求，并累计可确认的 Token 用量。"""
+        """记录模型响应、已请求的工具调用数量和可确认的 Token 用量。"""
         if self.status != RunStatus.RUNNING:
             raise ValueError("只有 running 状态的任务才能记录模型轮数")
         if self.step_count >= self.budget.max_model_steps:
             raise ValueError("模型轮数已达到预算上限")
         if usage is not None and not isinstance(usage, TokenUsage):
             raise TypeError("usage 必须是 TokenUsage 或 None")
+        if (
+            isinstance(tool_call_count, bool)
+            or not isinstance(tool_call_count, int)
+            or tool_call_count < 0
+        ):
+            raise ValueError("tool_call_count 必须是非负整数")
+        if self.tool_call_count + tool_call_count > self.budget.max_tool_calls:
+            raise ValueError("工具调用数量超过预算上限")
 
         # 首轮响应直接作为累计值；后续任一轮未知时，累计值也必须保持未知。
         def accumulate(field_name: str) -> int | None:
@@ -608,6 +626,7 @@ class RunState(ImmutableModel):
         return self._replace(
             at=at,
             step_count=self.step_count + 1,
+            tool_call_count=self.tool_call_count + tool_call_count,
             token_usage=total_usage,
         )
 
@@ -625,6 +644,24 @@ class RunState(ImmutableModel):
         if self.tool_call_count + count > self.budget.max_tool_calls:
             raise ValueError("工具调用数量超过预算上限")
         return self._replace(at=at, tool_call_count=self.tool_call_count + count)
+
+    def record_tool_results(
+        self,
+        count: int,
+        *,
+        at: datetime | None = None,
+    ) -> "RunState":
+        """记录已经与 tool 消息一起提交的结果数量。"""
+        if self.status != RunStatus.RUNNING:
+            raise ValueError("只有 running 状态的任务才能记录工具结果")
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ValueError("工具结果数量必须是正整数")
+        if self.tool_result_count + count > self.tool_call_count:
+            raise ValueError("已持久化工具结果不能超过已预留工具调用数")
+        return self._replace(
+            at=at,
+            tool_result_count=self.tool_result_count + count,
+        )
 
     def record_checkpoint(self, *, at: datetime | None = None) -> "RunState":
         """记录一个已成功持久化的连续检查点序号。"""

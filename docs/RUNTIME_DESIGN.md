@@ -15,10 +15,11 @@
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
 | ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
-| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；running 任务恢复尚未实现 |
+| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用执行日志，running 任务恢复尚未实现 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
-| 检查点协调与进程重启恢复 | 未实现 | 已持久化运行阶段与中断状态，但没有恢复协调器和工具调用对账 |
+| 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
+| 检查点协调与进程重启恢复 | 未实现 | 已持久化工具调用阶段，但没有恢复协调器、未知副作用人工对账和预算重算 |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
@@ -61,7 +62,7 @@ AgentRuntime（智能体运行时）
 | `revision` | 单调递增的状态版本，用于乐观并发控制 |
 | `message_cursor` | 该运行最后关联的会话消息序号；0 表示尚无消息 |
 | `plan` | 可选的不可变结构化计划及步骤状态 |
-| `step_count` / `tool_call_count` | 已消耗的模型轮数和工具调用次数 |
+| `step_count` / `tool_call_count` / `tool_result_count` | 已完成的模型轮数、已预留的工具调用次数和已纳入运行状态的工具结果数 |
 | `token_usage` | 已知的累计输入和输出 Token 用量；未知计数保持为空 |
 | `budget` | 本次运行的明确资源上限 |
 | `pending_approvals` | 当前等待用户决策的 Forge 内部 ToolCall ID |
@@ -106,7 +107,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 `interrupted` 表示执行进程意外消失，不代表任务失败。恢复协调器必须在重新入队前完成三项检查，并通过 `ResumeValidation` 明确报告结果：
 
 1. **检查点有效：** 验证最近检查点的结构版本、完整性和引用的数据；如果尚未创建检查点，必须验证可从初始持久化输入安全重建。
-2. **工具调用已对账：** 对每个未完成调用确认它尚未开始、已经完成且结果已持久化，或具备可靠幂等键可安全重试。结果未知的非幂等修改操作不得自动重放。
+2. **工具调用已对账：** 对每个未完成调用确认它尚未开始、已经完成且结果已持久化，或由工具实现者显式声明 `replay_safe`。结果未知且没有安全重放承诺的调用不得自动重放。
 3. **预算仍有效：** 重新计算已消耗步骤、Token、工具调用及运行时长，确认剩余预算足够继续执行。
 
 三项检查全部通过后，`resume()` 才能将任务转为 `queued`，由正常调度器重新启动；任一检查失败时保持中断状态，或由恢复协调器记录失败原因后转为 `failed`。恢复过程不直接将状态改成 `running`。
@@ -366,8 +367,8 @@ result = await runtime.run(state, messages)
 2. 每次模型请求前由 StopController 检查取消、墙钟时长、模型轮数和 Token 预算。
 3. 从 ToolDispatcher 所持有的同一个 ToolRegistry 导出工具 Schema，交给 ModelAdapter。
 4. 收到响应后记录模型轮数和可确认的累计 Token 用量，并再次检查墙钟预算，避免超时返回的响应继续驱动后续操作。
-5. finish_reason 为 tool_calls 时，将 assistant 工具调用消息加入历史，交给 ToolDispatcher 执行，并将每个 ToolResult 转成关联原始 ToolCall ID 的 tool 消息。
-6. 工具结果追加到消息历史后，回到模型请求步骤。
+5. finish_reason 为 tool_calls 时，先持久化 assistant 调用消息和 prepared 执行记录；ToolDispatcher 在处理函数启动前通过回调原子记录 executing 阶段与 `TOOL_CALL_STARTED` 事件。
+6. 工具结果追加到消息历史后，将调用结果、tool 消息、RunState 结果计数和完成 / 失败事件原子提交，再回到模型请求步骤。
 7. finish_reason 为 end_turn 且最终文本非空时，将运行迁移为 completed；模型错误、无效响应、未知结束原因或预算耗尽则迁移为 failed。
 8. 外部 asyncio 任务取消向上传播，不会被伪装成普通模型或工具错误。
 
@@ -379,13 +380,18 @@ result = await runtime.run(state, messages)
 
 - 启动时先创建 queued 运行，再原子提交 running 状态、本次最新 user 输入和 `RUN_STARTED` 事件。
 - 每次模型响应后，原子保存更新后的模型轮数 / Token 用量状态及 assistant 消息。
-- 模型返回工具调用时，在提交 assistant 工具调用消息的同时记录 `TOOL_CALL_STARTED`；工具执行完成后，将工具调用计数、tool 消息和成功 / 失败事件原子提交。
+- 模型返回工具调用时，在提交 assistant 消息的同一事务中创建 `prepared` 执行记录，保存工具名称、参数 SHA-256 摘要和显式 `replay_safe` 标记；工具调用预算在此时预留。
+- ToolDispatcher 完成参数校验和授权后、调用处理函数之前，通过同步回调将记录从 `prepared` 迁移为 `executing`，并在同一事务中写入 `TOOL_CALL_STARTED` 事件。持久化失败时，处理函数不会启动。
+- 持久化模式逐个调度工具调用，并在启动下一项前原子提交当前结果，缩小批次执行期间的崩溃窗口；内存模式仍可使用只读工具并发。
+- 工具结果返回后，在同一事务中提交 RunState 的 `tool_result_count`、tool 消息、工具结果 JSON、`succeeded / failed` 阶段、完成 / 失败事件和 Outbox。
+- `read_only` 只决定是否允许并发；`replay_safe` 是独立的恢复承诺，默认 `False`，必须由工具实现者明确保证重复调用不会产生额外副作用。
+- 崩溃时 `prepared` 表示处理函数尚未开始；`executing` 表示结果可能未知；`succeeded / failed` 表示结果和 tool 消息已经原子保存。
 - 正常完成、模型错误、无效响应和预算停止会保存对应终态及生命周期事件。
 - 外部 asyncio 任务取消会尝试将运行迁移为 interrupted、写入 `RUN_INTERRUPTED` 事件，然后继续向调用方传播取消异常。
 - 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
 - 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
 
-当前尚未实现 running / interrupted 任务的恢复协调器、未完成工具调用对账、检查点恢复策略、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，但不会自动重启或重放工具。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+当前尚未实现 running / interrupted 任务的恢复协调器、未完成工具调用对账、检查点恢复策略、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。恢复协调器后续只能自动重放 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -546,16 +552,17 @@ Outbox Publisher 的工作流程：
 
 ### 8.4.1 SQLiteRuntimeStore
 
-`SQLiteRuntimeStore` 复用 `SQLiteEventStore` 的数据库连接和写事务，管理 `runtime_runs` 与 `session_messages`：
+`SQLiteRuntimeStore` 复用 `SQLiteEventStore` 的数据库连接和写事务，管理 `runtime_runs`、`session_messages` 与 `tool_invocations`：
 
 - `runtime_runs` 以 `run_id` 为主键保存 RunState JSON、revision、session_id 和状态索引字段。
 - `session_messages` 使用 `(session_id, sequence)` 作为会话内主键，并对全局 `message_id` 建唯一约束；每条消息同时记录所属 run_id。
+- `tool_invocations` 以 `(run_id, tool_call_id)` 为主键，并以 assistant 消息序号和 `call_index` 保留原始调用顺序；外键关联 assistant 请求消息和最终 tool 结果消息，保存参数摘要、重放策略、阶段时间及结构化 ToolResult。
 - `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
 - `append_messages` 在 `BEGIN IMMEDIATE` 事务中分配连续会话序号；可传入 `expected_session_sequence` 拒绝过期写入。相同 message_id 和相同内容的重试返回原记录，不重复插入；内容或归属不同则冲突。
 - `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。任何一步失败都会整体回滚。
 - `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
 
-单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息和事件一致时，应使用 `commit_run_update`。当前 AgentRuntime 尚未自动调用这些持久化接口，后续再接入运行循环和恢复协调器。
+单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
 
 ### 8.5 SSE 断线续传
 

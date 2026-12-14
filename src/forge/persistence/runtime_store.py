@@ -1,16 +1,20 @@
 """共享 SQLite 数据库中的运行状态、会话消息与事件事务。"""
 
+import hashlib
+import json
 import sqlite3
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from enum import StrEnum
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.events import RuntimeEvent
-from forge.models import Message, RunState, RunStatus
+from forge.events import RuntimeEvent, RuntimeEventType, ToolCallStartedData
+from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
+from forge.validation import normalize_utc_timestamp
 
 
 class RuntimeStoreError(RuntimeError):
@@ -33,6 +37,10 @@ class MessageSequenceConflictError(RuntimeStoreError):
     """会话消息游标已变化，拒绝基于过期游标追加消息。"""
 
 
+class ToolInvocationConflictError(RuntimeStoreError):
+    """工具调用记录的生命周期、参数或结果关联发生冲突。"""
+
+
 class StoredMessage(ImmutableModel):
     """带有会话内顺序及运行归属的持久化消息记录。"""
 
@@ -40,6 +48,181 @@ class StoredMessage(ImmutableModel):
     run_id: UUID = Field(description="生成该消息的运行任务标识")
     sequence: int = Field(gt=0, strict=True, description="会话内单调递增的消息序号")
     message: Message = Field(description="标准化且不可变的消息内容")
+
+
+
+
+class ToolInvocationStatus(StrEnum):
+    """单次工具调用的持久化执行阶段。"""
+
+    PREPARED = "prepared"  # 已记录调用请求，但尚未进入处理函数。
+    EXECUTING = "executing"  # 已越过执行边界，崩溃后结果可能未知。
+    SUCCEEDED = "succeeded"  # 成功结果和 tool 消息已原子持久化。
+    FAILED = "failed"  # 失败结果和 tool 消息已原子持久化。
+
+
+def _tool_arguments_sha256(call: ToolCall) -> str:
+    """对规范化 JSON 参数计算摘要，恢复时用于校验调用内容未被替换。"""
+    arguments = call.model_dump(mode="json")["arguments"]
+    payload = json.dumps(
+        arguments,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class ToolInvocationDraft(ImmutableModel):
+    """与 assistant 工具调用消息一起创建的待执行记录。"""
+
+    tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
+    assistant_message_id: UUID = Field(description="包含该调用的 assistant 消息标识")
+    call_index: int = Field(ge=0, strict=True, description="该调用在 assistant 消息中的顺序")
+    name: str = Field(min_length=1, max_length=256, description="工具注册名称")
+    arguments_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="规范化工具参数的 SHA-256 摘要",
+    )
+    replay_safe: bool = Field(
+        strict=True,
+        description="工具实现是否明确保证在结果未知时可以安全重放",
+    )
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="调用记录创建时间",
+    )
+
+    @field_validator("created_at")
+    @classmethod
+    def normalize_created_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "created_at")
+
+    @classmethod
+    def from_call(
+        cls,
+        call: ToolCall,
+        *,
+        assistant_message_id: UUID,
+        call_index: int,
+        replay_safe: bool,
+        created_at: datetime | None = None,
+    ) -> "ToolInvocationDraft":
+        """从已校验的 ToolCall 创建带参数摘要的持久化草稿。"""
+        if not isinstance(call, ToolCall):
+            raise TypeError("call 必须是 ToolCall 实例")
+        return cls(
+            tool_call_id=call.id,
+            assistant_message_id=assistant_message_id,
+            call_index=call_index,
+            name=call.name,
+            arguments_sha256=_tool_arguments_sha256(call),
+            replay_safe=replay_safe,
+            created_at=created_at or datetime.now(UTC),
+        )
+
+
+class ToolInvocationResultDraft(ImmutableModel):
+    """待与 tool 消息、运行状态和完成事件原子提交的工具结果。"""
+
+    tool_call_id: UUID = Field(description="对应的 Forge 内部工具调用标识")
+    result_message_id: UUID = Field(description="本次结果对应的 tool 消息标识")
+    result: ToolResult = Field(description="规范化的成功或失败结果")
+    finished_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="工具结果完成并准备持久化的时间",
+    )
+
+    @field_validator("finished_at")
+    @classmethod
+    def normalize_finished_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "finished_at")
+
+
+class StoredToolInvocation(ImmutableModel):
+    """带有执行阶段和最终结果的持久化工具调用记录。"""
+
+    run_id: UUID = Field(description="所属运行标识")
+    tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
+    assistant_message_id: UUID = Field(description="包含该调用的 assistant 消息标识")
+    call_index: int = Field(ge=0, strict=True, description="该调用在 assistant 消息中的顺序")
+    name: str = Field(min_length=1, max_length=256, description="工具注册名称")
+    arguments_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="规范化参数的 SHA-256 摘要",
+    )
+    replay_safe: bool = Field(strict=True, description="结果未知时是否允许安全重放")
+    status: ToolInvocationStatus = Field(description="持久化执行阶段")
+    created_at: datetime = Field(description="调用记录创建时间")
+    started_at: datetime | None = Field(default=None, description="进入工具处理函数前的持久化时间")
+    finished_at: datetime | None = Field(default=None, description="结果持久化时间")
+    result_message_id: UUID | None = Field(default=None, description="已持久化 tool 消息标识")
+    result: ToolResult | None = Field(default=None, description="已持久化的规范化工具结果")
+
+    @field_validator("created_at", "started_at", "finished_at")
+    @classmethod
+    def normalize_timestamps(
+        cls,
+        value: datetime | None,
+        info: object,
+    ) -> datetime | None:
+        """校验持久化时间戳并统一转换为 UTC。"""
+        if value is None:
+            return None
+        field_name = getattr(info, "field_name", "timestamp")
+        return normalize_utc_timestamp(value, field_name)
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> "StoredToolInvocation":
+        """确保执行阶段与开始时间、完成时间和结果内容一致。"""
+        if self.started_at is not None and self.started_at < self.created_at:
+            raise ValueError("started_at 不能早于 created_at")
+        if self.finished_at is not None:
+            if self.finished_at < self.created_at:
+                raise ValueError("finished_at 不能早于 created_at")
+            if self.started_at is not None and self.finished_at < self.started_at:
+                raise ValueError("finished_at 不能早于 started_at")
+
+        if self.status == ToolInvocationStatus.PREPARED:
+            if any(
+                value is not None
+                for value in (
+                    self.started_at,
+                    self.finished_at,
+                    self.result_message_id,
+                    self.result,
+                )
+            ):
+                raise ValueError("prepared 调用不能包含执行时间或结果")
+        elif self.status == ToolInvocationStatus.EXECUTING:
+            if self.started_at is None:
+                raise ValueError("executing 调用必须包含 started_at")
+            if any(
+                value is not None
+                for value in (self.finished_at, self.result_message_id, self.result)
+            ):
+                raise ValueError("executing 调用不能包含完成时间或结果")
+        elif self.status == ToolInvocationStatus.SUCCEEDED:
+            if (
+                self.started_at is None
+                or self.finished_at is None
+                or self.result_message_id is None
+                or self.result is None
+            ):
+                raise ValueError("succeeded 调用必须包含开始时间、完成时间、结果消息和结果")
+            if self.result.error is not None:
+                raise ValueError("succeeded 调用不能包含错误结果")
+        elif self.status == ToolInvocationStatus.FAILED:
+            if self.finished_at is None or self.result_message_id is None or self.result is None:
+                raise ValueError("failed 调用必须包含完成时间、结果消息和结果")
+            if self.result.error is None:
+                raise ValueError("failed 调用必须包含结构化错误结果")
+        return self
 
 
 class SQLiteRuntimeStore:
@@ -51,7 +234,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 1
+    _SCHEMA_VERSION = 2
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -85,7 +268,7 @@ class SQLiteRuntimeStore:
                     "运行仓储数据库版本高于当前代码支持的版本"
                 )
 
-            if current_version < self._SCHEMA_VERSION:
+            if current_version < 1:
                 connection.execute(
                     """
                     CREATE TABLE runtime_runs (
@@ -128,9 +311,73 @@ class SQLiteRuntimeStore:
                 connection.execute(
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (?, ?)
+                    VALUES (1, ?)
                     """,
-                    (self._SCHEMA_VERSION, datetime.now(UTC).isoformat()),
+                    (datetime.now(UTC).isoformat(),),
+                )
+                current_version = 1
+
+            if current_version < 2:
+                connection.execute(
+                    """
+                    CREATE TABLE tool_invocations (
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        assistant_message_id TEXT NOT NULL,
+                        call_index INTEGER NOT NULL CHECK (call_index >= 0),
+                        name TEXT NOT NULL,
+                        arguments_sha256 TEXT NOT NULL CHECK (length(arguments_sha256) = 64),
+                        replay_safe INTEGER NOT NULL CHECK (replay_safe IN (0, 1)),
+                        status TEXT NOT NULL CHECK (
+                            status IN ('prepared', 'executing', 'succeeded', 'failed')
+                        ),
+                        created_at TEXT NOT NULL,
+                        started_at TEXT,
+                        finished_at TEXT,
+                        result_message_id TEXT,
+                        result_json TEXT,
+                        PRIMARY KEY (run_id, tool_call_id),
+                        UNIQUE (run_id, assistant_message_id, call_index),
+                        FOREIGN KEY (run_id)
+                            REFERENCES runtime_runs (run_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (assistant_message_id)
+                            REFERENCES session_messages (message_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (result_message_id)
+                            REFERENCES session_messages (message_id)
+                            ON DELETE RESTRICT,
+                        CHECK (
+                            (status = 'prepared' AND started_at IS NULL
+                             AND finished_at IS NULL AND result_message_id IS NULL
+                             AND result_json IS NULL)
+                            OR
+                            (status = 'executing' AND started_at IS NOT NULL
+                             AND finished_at IS NULL AND result_message_id IS NULL
+                             AND result_json IS NULL)
+                            OR
+                            (status = 'succeeded' AND started_at IS NOT NULL
+                             AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
+                             AND result_json IS NOT NULL)
+                            OR
+                            (status = 'failed' AND finished_at IS NOT NULL
+                             AND result_message_id IS NOT NULL AND result_json IS NOT NULL)
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_tool_invocations_run_status
+                    ON tool_invocations (run_id, status, created_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (2, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
                 )
 
     def create_run(self, state: RunState) -> RunState:
@@ -241,6 +488,318 @@ class SQLiteRuntimeStore:
                 expected_session_sequence=expected_session_sequence,
             )
 
+
+    def get_tool_invocation(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+    ) -> StoredToolInvocation | None:
+        """读取单次工具调用的持久化执行阶段和结果。"""
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return self._stored_tool_invocation(row) if row is not None else None
+
+    def list_tool_invocations(self, run_id: UUID) -> tuple[StoredToolInvocation, ...]:
+        """按 assistant 消息顺序和消息内调用顺序列出工具调用记录。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            if self._get_run_row(connection, run_id) is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            rows = connection.execute(
+                """
+                SELECT tool_invocations.*
+                FROM tool_invocations
+                JOIN session_messages
+                    ON session_messages.message_id = tool_invocations.assistant_message_id
+                WHERE tool_invocations.run_id = ?
+                ORDER BY session_messages.sequence ASC, tool_invocations.call_index ASC
+                """,
+                (str(run_id),),
+            ).fetchall()
+        return tuple(self._stored_tool_invocation(row) for row in rows)
+
+    def mark_tool_invocation_started(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+        *,
+        event: RuntimeEventDraft,
+        at: datetime | None = None,
+    ) -> StoredToolInvocation:
+        """在工具处理函数启动前，原子记录 executing 阶段和 started 事件。"""
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        if not isinstance(event, RuntimeEventDraft):
+            raise TypeError("event 必须是 RuntimeEventDraft 实例")
+        if event.type != RuntimeEventType.TOOL_CALL_STARTED:
+            raise ValueError("event 必须是 TOOL_CALL_STARTED")
+        if not isinstance(event.data, ToolCallStartedData):
+            raise ValueError("TOOL_CALL_STARTED 必须使用 ToolCallStartedData")
+        if event.run_id != run_id or event.data.tool_call_id != tool_call_id:
+            raise ValueError("started 事件必须关联指定的 run_id 和 tool_call_id")
+
+        timestamp = normalize_utc_timestamp(at or event.created_at, "at")
+        if timestamp != event.created_at:
+            raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
+        with self._event_store.transaction() as connection:
+            run_row = self._get_run_row(connection, run_id)
+            if run_row is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            if run_row["status"] != RunStatus.RUNNING.value:
+                raise RunConflictError("只有 running 状态的任务才能启动工具调用")
+            if event.session_id != UUID(run_row["session_id"]):
+                raise RunConflictError("started 事件必须属于运行任务的会话")
+            if event.state_revision is not None and event.state_revision != int(
+                run_row["revision"]
+            ):
+                raise RunConflictError("started 事件引用了过期的运行状态 revision")
+
+            row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+            if row is None:
+                raise ToolInvocationConflictError(
+                    f"run_id={run_id} 的工具调用 {tool_call_id} 尚未准备"
+                )
+            invocation = self._stored_tool_invocation(row)
+            if invocation.status != ToolInvocationStatus.PREPARED:
+                raise ToolInvocationConflictError(
+                    f"工具调用 {tool_call_id} 不能从 {invocation.status.value} 启动"
+                )
+            if invocation.name != event.data.name:
+                raise ToolInvocationConflictError("started 事件中的工具名称与调用记录不一致")
+            if timestamp < invocation.created_at:
+                raise ValueError("工具开始时间不能早于调用记录创建时间")
+
+            connection.execute(
+                """
+                UPDATE tool_invocations
+                SET status = ?, started_at = ?
+                WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                """,
+                (
+                    ToolInvocationStatus.EXECUTING.value,
+                    timestamp.isoformat(),
+                    str(run_id),
+                    str(tool_call_id),
+                    ToolInvocationStatus.PREPARED.value,
+                ),
+            )
+            self._event_store.append_many_in_transaction(connection, (event,))
+            updated = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return self._stored_tool_invocation(updated)
+
+    def _insert_tool_invocations_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        run_id: UUID,
+        drafts: tuple[ToolInvocationDraft, ...],
+    ) -> None:
+        """验证 assistant 消息中的原始调用，并插入 prepared 记录。"""
+        for draft in drafts:
+            message_row = connection.execute(
+                """
+                SELECT run_id, payload_json FROM session_messages
+                WHERE message_id = ?
+                """,
+                (str(draft.assistant_message_id),),
+            ).fetchone()
+            if message_row is None or message_row["run_id"] != str(run_id):
+                raise ToolInvocationConflictError(
+                    "工具调用记录必须引用同一运行中已持久化的 assistant 消息"
+                )
+            assistant_message = Message.model_validate_json(message_row["payload_json"])
+            if assistant_message.role != MessageRole.ASSISTANT:
+                raise ToolInvocationConflictError("工具调用记录只能引用 assistant 消息")
+            if draft.call_index >= len(assistant_message.tool_calls):
+                raise ToolInvocationConflictError("工具调用顺序超出 assistant 消息的调用数量")
+            call = assistant_message.tool_calls[draft.call_index]
+            if call.id != draft.tool_call_id:
+                raise ToolInvocationConflictError(
+                    "工具调用顺序与 assistant 消息中的 ToolCall 不一致"
+                )
+            if call.name != draft.name or _tool_arguments_sha256(call) != draft.arguments_sha256:
+                raise ToolInvocationConflictError(
+                    "工具调用记录与 assistant 消息中的参数不一致"
+                )
+
+            existing = connection.execute(
+                """
+                SELECT 1 FROM tool_invocations
+                WHERE run_id = ? AND (
+                    tool_call_id = ?
+                    OR (assistant_message_id = ? AND call_index = ?)
+                )
+                """,
+                (
+                    str(run_id),
+                    str(draft.tool_call_id),
+                    str(draft.assistant_message_id),
+                    draft.call_index,
+                ),
+            ).fetchone()
+            if existing is not None:
+                raise ToolInvocationConflictError(
+                    f"工具调用 {draft.tool_call_id} 或其 assistant 消息顺序已存在持久化记录"
+                )
+
+            connection.execute(
+                """
+                INSERT INTO tool_invocations (
+                    run_id, tool_call_id, assistant_message_id, call_index, name,
+                    arguments_sha256, replay_safe, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(run_id),
+                    str(draft.tool_call_id),
+                    str(draft.assistant_message_id),
+                    draft.call_index,
+                    draft.name,
+                    draft.arguments_sha256,
+                    int(draft.replay_safe),
+                    ToolInvocationStatus.PREPARED.value,
+                    draft.created_at.isoformat(),
+                ),
+            )
+
+    def _complete_tool_invocations_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        run_id: UUID,
+        results: tuple[ToolInvocationResultDraft, ...],
+        messages: tuple[Message, ...],
+    ) -> None:
+        """将结果记录与对应 tool 消息在当前事务中一起完成。"""
+        messages_by_id = {message.id: message for message in messages}
+        for draft in results:
+            if draft.result.tool_call_id != draft.tool_call_id:
+                raise ToolInvocationConflictError("ToolResult 的 tool_call_id 与结果记录不一致")
+            result_message = messages_by_id.get(draft.result_message_id)
+            if result_message is None:
+                raise ToolInvocationConflictError(
+                    "工具调用结果必须与同一事务写入的 tool 消息一起提交"
+                )
+            if (
+                result_message.role != MessageRole.TOOL
+                or result_message.tool_call_id != draft.tool_call_id
+                or result_message.name != draft.result.name
+            ):
+                raise ToolInvocationConflictError("工具结果与 tool 消息的调用关联不一致")
+            expected_content = (
+                draft.result.error.message
+                if draft.result.error is not None
+                else draft.result.content
+            )
+            if (
+                result_message.content != expected_content
+                or result_message.is_error != (draft.result.error is not None)
+            ):
+                raise ToolInvocationConflictError("工具结果内容与 tool 消息不一致")
+
+            row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(draft.tool_call_id)),
+            ).fetchone()
+            if row is None:
+                raise ToolInvocationConflictError(
+                    f"工具调用 {draft.tool_call_id} 尚未创建持久化记录"
+                )
+            invocation = self._stored_tool_invocation(row)
+            if invocation.status not in {
+                ToolInvocationStatus.PREPARED,
+                ToolInvocationStatus.EXECUTING,
+            }:
+                raise ToolInvocationConflictError(
+                    f"工具调用 {draft.tool_call_id} 已处于 {invocation.status.value}"
+                )
+            if invocation.name != draft.result.name:
+                raise ToolInvocationConflictError("工具结果名称与调用记录不一致")
+            if draft.finished_at < invocation.created_at:
+                raise ValueError("工具完成时间不能早于调用记录创建时间")
+            if invocation.started_at is not None and draft.finished_at < invocation.started_at:
+                raise ValueError("工具完成时间不能早于实际开始时间")
+
+            if draft.result.error is None and invocation.started_at is None:
+                raise ToolInvocationConflictError(
+                    "成功结果必须来自已进入 executing 阶段的工具调用"
+                )
+            status = (
+                ToolInvocationStatus.FAILED
+                if draft.result.error is not None
+                else ToolInvocationStatus.SUCCEEDED
+            )
+            connection.execute(
+                """
+                UPDATE tool_invocations
+                SET status = ?, finished_at = ?, result_message_id = ?, result_json = ?
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (
+                    status.value,
+                    draft.finished_at.isoformat(),
+                    str(draft.result_message_id),
+                    draft.result.model_dump_json(),
+                    str(run_id),
+                    str(draft.tool_call_id),
+                ),
+            )
+
+    @staticmethod
+    def _stored_tool_invocation(row: sqlite3.Row) -> StoredToolInvocation:
+        """将 SQLite 行转换为经过校验的不可变工具调用记录。"""
+        result_json = row["result_json"]
+        return StoredToolInvocation(
+            run_id=UUID(row["run_id"]),
+            tool_call_id=UUID(row["tool_call_id"]),
+            assistant_message_id=UUID(row["assistant_message_id"]),
+            call_index=int(row["call_index"]),
+            name=row["name"],
+            arguments_sha256=row["arguments_sha256"],
+            replay_safe=bool(row["replay_safe"]),
+            status=ToolInvocationStatus(row["status"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            started_at=(
+                datetime.fromisoformat(row["started_at"])
+                if row["started_at"] is not None
+                else None
+            ),
+            finished_at=(
+                datetime.fromisoformat(row["finished_at"])
+                if row["finished_at"] is not None
+                else None
+            ),
+            result_message_id=(
+                UUID(row["result_message_id"])
+                if row["result_message_id"] is not None
+                else None
+            ),
+            result=ToolResult.model_validate_json(result_json) if result_json else None,
+        )
+
+
     def get_message(self, message_id: UUID) -> StoredMessage | None:
         """按全局唯一消息 ID 读取消息及其会话序号。"""
         if not isinstance(message_id, UUID):
@@ -309,6 +868,8 @@ class SQLiteRuntimeStore:
         expected_revision: int,
         messages: Iterable[Message] = (),
         events: Iterable[RuntimeEventDraft] = (),
+        tool_invocations: Iterable[ToolInvocationDraft] = (),
+        tool_invocation_results: Iterable[ToolInvocationResultDraft] = (),
         expected_session_sequence: int | None = None,
     ) -> tuple[RunState, tuple[StoredMessage, ...], tuple[RuntimeEvent, ...]]:
         """原子提交新状态、消息、事件和 Outbox，适用于运行时检查点。
@@ -319,6 +880,8 @@ class SQLiteRuntimeStore:
         self._validate_next_revision(state, expected_revision)
         message_items = tuple(messages)
         event_items = tuple(events)
+        invocation_items = tuple(tool_invocations)
+        invocation_result_items = tuple(tool_invocation_results)
         if any(not isinstance(message, Message) for message in message_items):
             raise TypeError("messages 中的每一项都必须是 Message")
         self._validate_unique_message_ids(message_items)
@@ -331,12 +894,48 @@ class SQLiteRuntimeStore:
                 raise ValueError("事件必须属于正在提交的 run_id 和 session_id")
             if event.state_revision is not None and event.state_revision != state.revision:
                 raise ValueError("事件 state_revision 必须与本次提交的 RunState revision 一致")
+        if any(not isinstance(item, ToolInvocationDraft) for item in invocation_items):
+            raise TypeError("tool_invocations 中的每一项都必须是 ToolInvocationDraft")
+        if any(
+            not isinstance(item, ToolInvocationResultDraft)
+            for item in invocation_result_items
+        ):
+            raise TypeError(
+                "tool_invocation_results 中的每一项都必须是 ToolInvocationResultDraft"
+            )
+        draft_ids = [item.tool_call_id for item in invocation_items]
+        draft_positions = [
+            (item.assistant_message_id, item.call_index)
+            for item in invocation_items
+        ]
+        result_ids = [item.tool_call_id for item in invocation_result_items]
+        if len(draft_positions) != len(set(draft_positions)):
+            raise ValueError("同一 assistant 消息中的工具调用顺序不能重复")
+        if len(draft_ids) != len(set(draft_ids)) or len(result_ids) != len(set(result_ids)):
+            raise ValueError("同一批工具调用记录不能包含重复 ToolCall ID")
+        if set(draft_ids) & set(result_ids):
+            raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
 
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
             self._check_run_revision(row, state, expected_revision)
+            previous_state = RunState.model_validate_json(row["payload_json"])
+            if (
+                state.tool_call_count - previous_state.tool_call_count
+                != len(invocation_items)
+            ):
+                raise ToolInvocationConflictError(
+                    "tool_call_count 增量必须与本次创建的工具调用记录数量一致"
+                )
+            if (
+                state.tool_result_count - previous_state.tool_result_count
+                != len(invocation_result_items)
+            ):
+                raise ToolInvocationConflictError(
+                    "tool_result_count 增量必须与本次完成的工具调用记录数量一致"
+                )
 
             stored_messages = self._append_messages_in_transaction(
                 connection,
@@ -344,6 +943,17 @@ class SQLiteRuntimeStore:
                 state.run_id,
                 message_items,
                 expected_session_sequence=expected_session_sequence,
+            )
+            self._insert_tool_invocations_in_transaction(
+                connection,
+                state.run_id,
+                invocation_items,
+            )
+            self._complete_tool_invocations_in_transaction(
+                connection,
+                state.run_id,
+                invocation_result_items,
+                message_items,
             )
 
             run_cursor_row = connection.execute(

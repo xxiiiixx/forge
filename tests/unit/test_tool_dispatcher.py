@@ -117,6 +117,60 @@ async def test_dispatch_executes_handler_and_returns_correlated_result() -> None
 
 
 @pytest.mark.asyncio
+async def test_dispatch_persists_execution_boundary_before_calling_handler() -> None:
+    order: list[str] = []
+
+    async def handler(arguments):
+        order.append("handler")
+        return "done"
+
+    def on_started(call):
+        order.append(f"started:{call.id}")
+
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+    )
+    call = make_call()
+
+    result = await dispatcher.dispatch(
+        running_state(),
+        [call],
+        on_execution_started=on_started,
+    )
+
+    assert result[0].content == "done"
+    assert order == [f"started:{call.id}", "handler"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_does_not_call_handler_if_execution_boundary_persistence_fails() -> None:
+    handler_called = False
+
+    async def handler(arguments):
+        nonlocal handler_called
+        handler_called = True
+        return "must not execute"
+
+    def fail_to_persist(call):
+        raise RuntimeError("database unavailable")
+
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await dispatcher.dispatch(
+            running_state(),
+            [make_call()],
+            on_execution_started=fail_to_persist,
+        )
+
+    assert handler_called is False
+
+
+@pytest.mark.asyncio
 async def test_dispatch_returns_empty_tuple_for_empty_batch() -> None:
     dispatcher = make_dispatcher([], {})
 

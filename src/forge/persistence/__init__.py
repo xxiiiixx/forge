@@ -21,6 +21,11 @@ from forge.persistence.runtime_store import (
     RuntimeStoreError,
     SQLiteRuntimeStore,
     StoredMessage,
+    StoredToolInvocation,
+    ToolInvocationConflictError,
+    ToolInvocationDraft,
+    ToolInvocationResultDraft,
+    ToolInvocationStatus,
 )
 
 __all__ = [
@@ -41,5 +46,10 @@ __all__ = [
     "SQLiteEventStore",
     "SQLiteRuntimeStore",
     "StoredMessage",
+    "StoredToolInvocation",
+    "ToolInvocationConflictError",
+    "ToolInvocationDraft",
+    "ToolInvocationResultDraft",
+    "ToolInvocationStatus",
     "UnsupportedSchemaVersionError",
 ]
