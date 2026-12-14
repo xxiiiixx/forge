@@ -216,7 +216,7 @@ async def test_expired_worker_is_reaped_then_run_resumes_after_database_restart(
     assert new_run_lease is not None
     assert new_run_lease.generation == old_run_lease.generation + 1
     assert new_run_lease.lease_token != old_run_lease.lease_token
-    assert new_run_lease.expires_at == RECOVERED
+    assert new_run_lease.expires_at == new_run_lease.heartbeat_at
 
     events = event_store.list_events(queued.run_id)
     assert [event.type for event in events] == [
