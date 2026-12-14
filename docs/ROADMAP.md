@@ -37,7 +37,8 @@
 - [ ] 文件写入、补丁应用与变更审查。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
-- [ ] 在 AgentRuntime / SQLiteRuntimeStore 中持久化审批请求与决策，实现 waiting_for_approval 暂停、用户拒绝反馈和恢复执行。
+- [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；决策只能消费一次。
+- [ ] 将审批账本接入 AgentRuntime：创建请求、进入 waiting_for_approval、处理批准/拒绝、恢复原工具调用批次，并验证审批人身份和策略版本。
 - [ ] Docker 或其他隔离执行后端。
 - [ ] Git 状态、差异、提交和工作树集成。
 - [x] ToolDispatcher 单次工具执行超时、输出字节数限制和 asyncio 取消传播。
@@ -65,7 +66,7 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [x] 为 RuntimeStore 增加 Worker 与 Run 双层租约表及 schema version 3 迁移，并通过 schema version 4 扩展工具调用状态约束以支持人工核对。
+- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）和审批请求账本（schema version 5）。
 - [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
 - [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
