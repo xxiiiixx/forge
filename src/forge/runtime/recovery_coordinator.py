@@ -38,7 +38,14 @@ class RecoveryBlockedError(RuntimeError):
 
 
 ToolReconciliationAuthorizer = Callable[
-    [RunState, StoredToolInvocation, str, ToolCallReconciliationOutcome],
+    [
+        RunState,
+        StoredToolInvocation,
+        str,
+        ToolCallReconciliationOutcome,
+        str,
+        ToolResult | None,
+    ],
     bool,
 ]
 
@@ -144,6 +151,8 @@ class RecoveryCoordinator:
                 invocation,
                 reviewer_id,
                 outcome,
+                evidence_summary,
+                result,
             )
         except Exception:
             raise PermissionError("人工对账授权检查失败，已拒绝操作") from None
