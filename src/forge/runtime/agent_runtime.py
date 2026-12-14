@@ -1157,14 +1157,66 @@ class AgentRuntime:
                 ):
                     raise RunConflictError("安全重放动作对应的工具调用状态或策略已变化")
 
-            try:
-                self._stop_controller.check_runtime(state)
+            approval = self._runtime_store.get_tool_approval_for_call(
+                state.run_id,
+                call.id,
+            )
+            decision = self._dispatcher.evaluate_permission(state, call)
+            approval_id: UUID | None = None
+            approval_binding: PermissionRequestBinding | None = None
+            result: ToolResult | None = None
+            if approval is not None:
+                if (
+                    decision is None
+                    or decision.action != PermissionAction.REQUIRE_APPROVAL
+                    or decision.approval_binding != approval.binding
+                ):
+                    result = ToolResult(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error=ToolError(
+                            code="approval_stale",
+                            message="审批请求与当前权限策略不一致，工具未执行",
+                        ),
+                    )
+                elif approval.status == ToolApprovalStatus.PENDING:
+                    raise ToolApprovalConflictError("恢复时发现尚未处理的审批请求")
+                elif approval.status == ToolApprovalStatus.REJECTED:
+                    result = ToolResult(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error=ToolError(
+                            code="permission_denied",
+                            message="用户拒绝了该工具调用",
+                        ),
+                    )
+                elif approval.status == ToolApprovalStatus.APPROVED:
+                    if approval.consumed_at is not None:
+                        result = ToolResult(
+                            tool_call_id=call.id,
+                            name=call.name,
+                            error=ToolError(
+                                code="approval_already_consumed",
+                                message="审批凭据已经消费，拒绝重复执行",
+                            ),
+                        )
+                    else:
+                        approval_id = approval.approval_id
+                        approval_binding = approval.binding
+            elif decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL:
+                raise ToolApprovalConflictError("恢复时需要审批的调用没有审批记录")
+
+            if result is None:
+                try:
+                    self._stop_controller.check_runtime(state)
 
                 def mark_execution_started(
                     started_call: ToolCall,
                     *,
                     state_snapshot: RunState = state,
                     allow_replay: bool = action.kind == RecoveryActionKind.REPLAY,
+                    approved_id: UUID | None = approval_id,
+                    approved_binding: PermissionRequestBinding | None = approval_binding,
                 ) -> None:
                     """在处理函数启动前原子记录首次执行或重放边界。"""
                     started_event = self._event_draft(
@@ -1181,14 +1233,21 @@ class AgentRuntime:
                         event=started_event,
                         at=started_event.created_at,
                         allow_replay=allow_replay,
+                        approval_id=approved_id,
+                        approval_binding=approved_binding,
                         lease_token=self._run_leases[state_snapshot.run_id].lease_token,
-                                )
+                    )
 
                 results = await self._dispatcher.dispatch(
                     state,
                     (call,),
                     on_execution_started=mark_execution_started,
                     budget_prechecked=True,
+                    approved_permissions=(
+                        {call.id: approval_binding}
+                        if approval_binding is not None
+                        else None
+                    ),
                 )
             except asyncio.CancelledError as error:
                 self._persist_interrupted(state, error)
@@ -1205,6 +1264,8 @@ class AgentRuntime:
                 )
                 state = self._commit_failure(previous_state, failed)
                 return state, transcript, True
+            else:
+                results = (result,)
 
             if (
                 len(results) != 1
