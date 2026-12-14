@@ -90,29 +90,9 @@ class WorkspacePathResolver:
             raise TypeError("workspace 必须是 Workspace 实例")
 
         root = self._resolve_root(workspace)
-        raw_path = self._path_text(relative_path)
-        if not raw_path or not raw_path.strip():
-            raise WorkspacePathError("工作区相对路径不能为空")
-        if "\x00" in raw_path:
-            raise WorkspacePathError("路径不能包含 NUL 字符")
-
-        # 同时识别 POSIX 和 Windows 绝对路径，避免跨平台路径被误判为普通文件名。
-        windows_path = PureWindowsPath(raw_path)
-        if windows_path.drive or windows_path.root:
-            raise WorkspacePathError("只能访问工作区内的相对路径")
-
-        # 统一分隔符后再检查，避免在 POSIX 主机上把反斜杠形式的 .. 当作普通字符。
-        portable_path = PurePosixPath(raw_path.replace("\\", "/"))
-        if portable_path.is_absolute():
-            raise WorkspacePathError("只能访问工作区内的相对路径")
-        if any(part == ".." for part in portable_path.parts):
-            raise WorkspacePathError("路径不能包含 ..")
-        if any(":" in part for part in portable_path.parts):
-            # Windows Alternate Data Stream 使用冒号，不作为可移植工作区路径接受。
-            raise WorkspacePathError("路径组件不能包含冒号")
-
+        parts = self.relative_parts(relative_path)
         try:
-            candidate = root.joinpath(*portable_path.parts).resolve(strict=False)
+            candidate = root.joinpath(*parts).resolve(strict=False)
         except (OSError, RuntimeError) as error:
             raise WorkspacePathError("候选路径无法安全解析") from error
 
@@ -121,6 +101,31 @@ class WorkspacePathResolver:
         except ValueError as error:
             raise WorkspacePathError("解析后的路径超出授权工作区") from error
         return candidate
+
+    @staticmethod
+    def relative_parts(relative_path: str | PathLike[str]) -> tuple[str, ...]:
+        """校验并拆分可移植相对路径，供需要自行安全打开的工具复用。"""
+        raw_path = WorkspacePathResolver._path_text(relative_path)
+        if not raw_path or not raw_path.strip():
+            raise WorkspacePathError("工作区相对路径不能为空")
+        if "\\x00" in raw_path:
+            raise WorkspacePathError("路径不能包含 NUL 字符")
+
+        # 同时识别 POSIX 和 Windows 绝对路径，避免跨平台路径被误判为普通文件名。
+        windows_path = PureWindowsPath(raw_path)
+        if windows_path.drive or windows_path.root:
+            raise WorkspacePathError("只能访问工作区内的相对路径")
+
+        # 统一分隔符后再检查，避免在 POSIX 主机上把反斜杠形式的 .. 当作普通字符。
+        portable_path = PurePosixPath(raw_path.replace("\\\\", "/"))
+        if portable_path.is_absolute():
+            raise WorkspacePathError("只能访问工作区内的相对路径")
+        if any(part == ".." for part in portable_path.parts):
+            raise WorkspacePathError("路径不能包含 ..")
+        if any(":" in part for part in portable_path.parts):
+            # Windows Alternate Data Stream 使用冒号，不作为可移植工作区路径接受。
+            raise WorkspacePathError("路径组件不能包含冒号")
+        return portable_path.parts
 
     @staticmethod
     def _path_text(value: str | PathLike[str]) -> str:
