@@ -1,5 +1,6 @@
 """模拟 Worker 进程消失、租约回收及 AgentRuntime 恢复的集成测试。"""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -16,7 +17,12 @@ from forge.models import (
     RunStatus,
 )
 from forge.persistence import RuntimeEventDraft, SQLiteEventStore, SQLiteRuntimeStore
-from forge.runtime import AgentRuntime, RecoveryCoordinator, StopController
+from forge.runtime import (
+    AgentRuntime,
+    RecoveryCoordinator,
+    StopController,
+    WorkerLeaseReaper,
+)
 from forge.tools import ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 14, 8, 0, tzinfo=UTC)
@@ -52,6 +58,76 @@ def make_state() -> RunState:
         updated_at=CREATED,
     )
 
+
+
+@pytest.mark.asyncio
+async def test_live_worker_heartbeats_prevent_reaper_from_interrupting_long_model_call(
+    tmp_path,
+) -> None:
+    event_store = SQLiteEventStore(tmp_path / "live-worker-heartbeat.db")
+    store = SQLiteRuntimeStore(event_store)
+    now = datetime.now(UTC)
+    state = RunState(
+        session_id=SESSION_ID,
+        budget=RunBudget(
+            max_model_steps=5,
+            max_runtime_seconds=120,
+            max_tool_calls=10,
+            max_concurrent_tools=1,
+            max_tool_output_bytes=1024,
+        ),
+        created_at=now,
+        updated_at=now,
+    )
+
+    class SlowAdapter:
+        async def generate(self, *, messages, tools=()):
+            await asyncio.sleep(0.4)
+            return ModelResponse(
+                message=Message(role=MessageRole.ASSISTANT, content="仍然存活"),
+                finish_reason=FinishReason.END_TURN,
+            )
+
+    controller = StopController(clock=lambda: datetime.now(UTC))
+    dispatcher = ToolDispatcher(
+        ToolRegistry(()),
+        {},
+        authorizer=lambda run, tool, call: False,
+        stop_controller=controller,
+    )
+    runtime = AgentRuntime(
+        SlowAdapter(),
+        dispatcher,
+        stop_controller=controller,
+        runtime_store=store,
+        clock=lambda: datetime.now(UTC),
+        worker_id="live-worker",
+        worker_lease_seconds=0.15,
+        heartbeat_interval_seconds=0.03,
+    )
+    stop_event = asyncio.Event()
+    reaper = WorkerLeaseReaper(
+        store,
+        interval_seconds=0.02,
+        clock=lambda: datetime.now(UTC),
+    )
+    reaper_task = asyncio.create_task(reaper.run(stop_event))
+    try:
+        result = await runtime.run(
+            state,
+            [Message(role=MessageRole.USER, content="保持运行")],
+        )
+    finally:
+        stop_event.set()
+        await reaper_task
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert store.get_run(state.run_id).status == RunStatus.COMPLETED
+    assert all(
+        event.type != RuntimeEventType.RUN_INTERRUPTED
+        for event in event_store.list_events(state.run_id)
+    )
+    event_store.close()
 
 @pytest.mark.asyncio
 async def test_expired_worker_is_reaped_then_run_resumes_after_database_restart(
