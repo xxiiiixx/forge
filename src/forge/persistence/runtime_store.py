@@ -349,7 +349,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 3
+    _SCHEMA_VERSION = 4
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -547,6 +547,100 @@ class SQLiteRuntimeStore:
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
+                current_version = 3
+
+            if current_version < 4:
+                # SQLite 不能直接修改 CHECK 约束；重建调用表并原样迁移既有记录。
+                connection.execute(
+                    """
+                    CREATE TABLE tool_invocations_v4 (
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        assistant_message_id TEXT NOT NULL,
+                        call_index INTEGER NOT NULL CHECK (call_index >= 0),
+                        name TEXT NOT NULL,
+                        arguments_sha256 TEXT NOT NULL CHECK (length(arguments_sha256) = 64),
+                        replay_safe INTEGER NOT NULL CHECK (replay_safe IN (0, 1)),
+                        status TEXT NOT NULL CHECK (
+                            status IN (
+                                'prepared',
+                                'executing',
+                                'reconciled_not_executed',
+                                'succeeded',
+                                'failed'
+                            )
+                        ),
+                        created_at TEXT NOT NULL,
+                        started_at TEXT,
+                        finished_at TEXT,
+                        result_message_id TEXT,
+                        result_json TEXT,
+                        PRIMARY KEY (run_id, tool_call_id),
+                        UNIQUE (run_id, assistant_message_id, call_index),
+                        FOREIGN KEY (run_id)
+                            REFERENCES runtime_runs (run_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (assistant_message_id)
+                            REFERENCES session_messages (message_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (result_message_id)
+                            REFERENCES session_messages (message_id)
+                            ON DELETE RESTRICT,
+                        CHECK (
+                            (status = 'prepared' AND started_at IS NULL
+                             AND finished_at IS NULL AND result_message_id IS NULL
+                             AND result_json IS NULL)
+                            OR
+                            (status = 'executing' AND started_at IS NOT NULL
+                             AND finished_at IS NULL AND result_message_id IS NULL
+                             AND result_json IS NULL)
+                            OR
+                            (status = 'reconciled_not_executed' AND replay_safe = 0
+                             AND started_at IS NULL AND finished_at IS NULL
+                             AND result_message_id IS NULL AND result_json IS NULL)
+                            OR
+                            (status = 'succeeded' AND started_at IS NOT NULL
+                             AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
+                             AND result_json IS NOT NULL)
+                            OR
+                            (status = 'failed' AND finished_at IS NOT NULL
+                             AND result_message_id IS NOT NULL AND result_json IS NOT NULL)
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO tool_invocations_v4 (
+                        run_id, tool_call_id, assistant_message_id, call_index, name,
+                        arguments_sha256, replay_safe, status, created_at, started_at,
+                        finished_at, result_message_id, result_json
+                    )
+                    SELECT
+                        run_id, tool_call_id, assistant_message_id, call_index, name,
+                        arguments_sha256, replay_safe, status, created_at, started_at,
+                        finished_at, result_message_id, result_json
+                    FROM tool_invocations
+                    """
+                )
+                connection.execute("DROP TABLE tool_invocations")
+                connection.execute(
+                    "ALTER TABLE tool_invocations_v4 RENAME TO tool_invocations"
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_tool_invocations_run_status
+                    ON tool_invocations (run_id, status, created_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (4, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+                current_version = 4
 
     def register_worker(
         self,
