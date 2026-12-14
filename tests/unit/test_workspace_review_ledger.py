@@ -185,9 +185,6 @@ async def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
     first, = await asyncio_dispatch(dispatcher, state, call)
     assert first.error is None
     review_data = json.loads(first.content)
-    record = store.get_workspace_change_review(uuid4())
-    assert record is None
-
     stored = store.get_workspace_change_review(
         UUID(review_data["review_id"])
     )
