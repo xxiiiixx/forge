@@ -12,7 +12,16 @@ from uuid import UUID, uuid4
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.events import RunInterruptedData, RuntimeEvent, RuntimeEventType, ToolCallStartedData
+from forge.events import (
+    RunInterruptedData,
+    RuntimeEvent,
+    RuntimeEventType,
+    ToolCallCompletedData,
+    ToolCallFailedData,
+    ToolCallReconciledData,
+    ToolCallReconciliationOutcome,
+    ToolCallStartedData,
+)
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.validation import normalize_utc_timestamp
@@ -137,6 +146,7 @@ class ToolInvocationStatus(StrEnum):
 
     PREPARED = "prepared"  # 已记录调用请求，但尚未进入处理函数。
     EXECUTING = "executing"  # 已越过执行边界，崩溃后结果可能未知。
+    NOT_EXECUTED = "not_executed"  # 人工确认没有产生副作用，可在恢复时首次执行。
     SUCCEEDED = "succeeded"  # 成功结果和 tool 消息已原子持久化。
     FAILED = "failed"  # 失败结果和 tool 消息已原子持久化。
 
@@ -287,6 +297,11 @@ class StoredToolInvocation(ImmutableModel):
                 for value in (self.finished_at, self.result_message_id, self.result)
             ):
                 raise ValueError("executing 调用不能包含完成时间或结果")
+        elif self.status == ToolInvocationStatus.NOT_EXECUTED:
+            if self.started_at is None or self.finished_at is None:
+                raise ValueError("not_executed 调用必须包含开始时间和人工核对时间")
+            if self.result_message_id is not None or self.result is not None:
+                raise ValueError("not_executed 调用不能包含工具结果")
         elif self.status == ToolInvocationStatus.SUCCEEDED:
             if (
                 self.started_at is None
