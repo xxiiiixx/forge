@@ -374,10 +374,11 @@ def test_approval_requires_matching_resolution_event(stores) -> None:
     assert runtime_store.get_run(waiting.run_id) == waiting
 
 
-def test_approval_requests_survive_runtime_store_reopen(stores, tmp_path) -> None:
-    runtime_store, event_store = stores
-    state, _, _, draft, _ = create_pending_approval(runtime_store)
+def test_approval_requests_survive_runtime_store_reopen(tmp_path) -> None:
     database = tmp_path / "tool-approvals.db"
+    event_store = SQLiteEventStore(database)
+    runtime_store = SQLiteRuntimeStore(event_store)
+    state, _, _, draft, _ = create_pending_approval(runtime_store)
     event_store.close()
 
     reopened_event_store = SQLiteEventStore(database)
@@ -387,5 +388,7 @@ def test_approval_requests_survive_runtime_store_reopen(stores, tmp_path) -> Non
     assert stored is not None
     assert stored.status == ToolApprovalStatus.PENDING
     assert stored.binding == draft.binding
-    assert reopened_runtime_store.get_run(state.run_id).status == RunStatus.WAITING_FOR_APPROVAL
+    resumed_state = reopened_runtime_store.get_run(state.run_id)
+    assert resumed_state is not None
+    assert resumed_state.status == RunStatus.WAITING_FOR_APPROVAL
     reopened_event_store.close()
