@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、PermissionEngine 与 ToolDispatcher 集成、SQLite EventStore / RuntimeStore 及审批持久化原语、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析；WorkspaceFileReader 已使用 dirfd/O_NOFOLLOW 提供有字节数限制的只读普通文件访问；`workspace.read_file` 已接入 ToolDispatcher，执行仍受注入的授权策略和工具输出上限约束。受限只读代码搜索已通过 `workspace.search` 接入；`WorkspaceFileWriter` 已通过 dirfd/no-follow 和原子发布实现 `workspace.write_file`，执行必须获得明确权限。工作区持久化和补丁应用尚未实现。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、审批 UI/API、真实模型供应商、上下文引擎、完整工作区管理、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、PermissionEngine 与 ToolDispatcher 集成、SQLite EventStore / RuntimeStore 及审批持久化原语、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析；WorkspaceFileReader 已使用 dirfd/O_NOFOLLOW 提供有字节数限制的只读普通文件访问；`workspace.read_file` 已接入 ToolDispatcher，执行仍受注入的授权策略和工具输出上限约束。受限只读代码搜索已通过 `workspace.search` 接入；`WorkspaceFileWriter` 已通过 dirfd/no-follow 和原子发布实现 `workspace.write_file`，执行必须获得明确权限。工作区持久化和补丁应用尚未实现。会话/运行任务 API、SSE、人工对账 UI、内置宿主身份认证、Host/Origin 防护、审批 UI、真实模型供应商、上下文引擎、完整工作区管理、执行沙箱和 Web 前端尚未实现。审批查询/决策 API 已实现，但必须由宿主注入身份解析、运行访问授权和 AgentRuntime 提供器。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
@@ -103,7 +103,7 @@ Python 核心模块负责：
 | AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；已接入审批暂停、批准/拒绝及原始工具调用批次恢复 | SSE 发布和宿主审批身份认证/API/UI 尚未实现 |
 | RecoveryCoordinator | 安全恢复校验与原子重新入队；提供默认拒绝、可注入授权策略的工具结果人工对账 | 人工对账 UI/API 和宿主身份认证尚未实现 |
 | WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter | 进程内登记授权目录；通过 dirfd/O_NOFOLLOW 安全读取、搜索和原子写入；`workspace.read_file`、`workspace.search`、`workspace.write_file` 已通过 ToolDispatcher 暴露 | 尚无持久化和补丁应用；并发目录重命名仍需更强防护 |
-| FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE 和身份认证 |
+| FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查、审批查询/决策路由，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE、内置身份认证和 Host/Origin 防护；审批 API 依赖宿主注入认证/授权 |
 | WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 由 FastAPI lifespan 启动与停止；只回收 running 任务 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
@@ -124,7 +124,7 @@ stateDiagram-v2
     queued --> cancelled: 开始前取消
 
     running --> waiting_for_approval: 等待审批
-    waiting_for_approval --> running: 全部审批已处理
+    waiting_for_approval --> queued: 全部审批已处理，等待 Worker 重新认领
     waiting_for_approval --> cancelled: 用户取消
 
     running --> waiting_for_input: 等待用户补充信息
