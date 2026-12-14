@@ -412,7 +412,7 @@ def test_pending_call_cannot_be_removed_without_persisting_a_decision(stores) ->
 
 def test_waiting_state_cannot_add_call_without_approval_record(stores) -> None:
     runtime_store, _ = stores
-    state, call, _, _, _ = prepare_invocation(runtime_store)
+    state, call, _, _ = prepare_invocation(runtime_store)
     waiting = state.transition(
         RunStatus.WAITING_FOR_APPROVAL,
         at=STARTED + timedelta(seconds=2),
