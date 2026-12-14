@@ -114,12 +114,12 @@
 
 ## 最近一次验证
 
-- 对应合并提交：`37a5794`（PR #27：工作区登记与路径边界解析）
-- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳测试稳定性）、PR #24（最终回答原子提交）、PR #25（工具结果人工对账）、PR #26（FastAPI 与 Worker 生命周期）
-- GitHub Actions：main Push #49282607765
-- pytest：`473 passed`
+- 对应合并提交：`7240754`（PR #28：安全只读工作区文件读取器）
+- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳测试稳定性）、PR #24（最终回答原子提交）、PR #25（工具结果人工对账）、PR #26（FastAPI 与 Worker 生命周期）、PR #27（工作区登记与路径边界）
+- GitHub Actions：main Push #49286102874
+- pytest：`484 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次验证覆盖 WorkspaceRegistry 登记/注销、POSIX 与 Windows 路径拒绝、路径遍历、符号链接逃逸、根目录替换检测，以及 FastAPI lifespan、人工对账、SQLite 迁移、最终回答崩溃恢复和 Worker fencing 链路。
+- 本次验证覆盖 WorkspaceFileReader 的 dirfd/O_NOFOLLOW、根目录及路径组件 inode 核对、符号链接/特殊文件拒绝、读取字节数限制和平台 fail-closed，以及 WorkspaceRegistry、FastAPI lifespan、人工对账、SQLite 迁移、最终回答崩溃恢复和 Worker fencing 链路。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
