@@ -750,6 +750,56 @@ async def test_dispatch_rejects_invalid_tool_timeout_configuration() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dispatch_injects_trusted_run_and_tool_call_context() -> None:
+    observed = []
+    tool = make_tool(
+        "context.inspect",
+        parameters={"type": "object"},
+    )
+    state = running_state()
+    call = ToolCall(name=tool.name, arguments={})
+
+    async def handler(arguments, context):
+        observed.append(context)
+        return f"{context.run_id}:{context.tool_call_id}:{context.tool_name}"
+
+    dispatcher = ToolDispatcher(
+        ToolRegistry((tool,)),
+        {},
+        contextual_handlers={tool.name: handler},
+        authorizer=allow_all,
+        stop_controller=fixed_stop_controller(),
+    )
+
+    result, = await dispatcher.dispatch(state, (call,))
+
+    assert result.error is None
+    assert result.content == f"{state.run_id}:{call.id}:{tool.name}"
+    assert len(observed) == 1
+    assert observed[0].run_id == state.run_id
+    assert observed[0].tool_call_id == call.id
+    assert observed[0].tool_name == tool.name
+
+
+def test_dispatch_rejects_duplicate_normal_and_contextual_handlers() -> None:
+    tool = make_tool("context.inspect", parameters={"type": "object"})
+
+    async def handler(arguments):
+        return "normal"
+
+    async def contextual_handler(arguments, context):
+        return "contextual"
+
+    with pytest.raises(ValueError, match="不能同时"):
+        ToolDispatcher(
+            ToolRegistry((tool,)),
+            {tool.name: handler},
+            contextual_handlers={tool.name: contextual_handler},
+            authorizer=allow_all,
+        )
+
+
+@pytest.mark.asyncio
 async def test_dispatch_runs_read_only_tools_with_bounded_concurrency() -> None:
     active = 0
     maximum_active = 0
