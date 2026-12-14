@@ -2037,9 +2037,9 @@ class SQLiteRuntimeStore:
             )
         if drafts and state.status not in {
             RunStatus.WAITING_FOR_APPROVAL,
-            RunStatus.RUNNING,
+            RunStatus.QUEUED,
         }:
-            raise ToolApprovalConflictError("处理审批后运行必须继续等待其他审批或恢复 running")
+            raise ToolApprovalConflictError("处理审批后运行必须继续等待其他审批或重新排队")
         if not drafts and removed_call_ids:
             raise ToolApprovalConflictError("移除待审批调用必须同时持久化审批决策")
 
