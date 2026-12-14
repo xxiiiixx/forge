@@ -1,10 +1,14 @@
 """基于目录文件描述符的只读工作区文件访问。"""
 
 import os
+import re
 import stat
 from os import PathLike
 from uuid import UUID
 
+from pydantic import Field
+
+from forge.base import ImmutableModel
 from forge.workspaces.registry import (
     Workspace,
     WorkspaceError,
@@ -27,6 +31,26 @@ class WorkspaceSpecialFileError(WorkspacePathError):
 
 class WorkspaceFileDecodeError(WorkspaceError, UnicodeError):
     """文件内容不能按指定字符编码解码。"""
+
+
+class WorkspaceSearchMatch(ImmutableModel):
+    """一次字面文本匹配；路径始终相对于已授权工作区根目录。"""
+
+    path: str = Field(min_length=1, description="工作区内相对文件路径")
+    line_number: int = Field(ge=1, strict=True, description="从 1 开始的行号")
+    column_number: int = Field(ge=1, strict=True, description="从 1 开始的字符列号")
+    text: str = Field(max_length=242, description="最多 240 个字符的匹配行片段")
+
+
+class WorkspaceSearchResult(ImmutableModel):
+    """有明确资源上限的工作区搜索结果。"""
+
+    matches: tuple[WorkspaceSearchMatch, ...] = Field(description="按路径和行号排序的匹配项")
+    files_scanned: int = Field(ge=0, strict=True, description="成功解码并搜索的文本文件数")
+    skipped_files: int = Field(ge=0, strict=True, description="因大小、编码或文件状态跳过的文件数")
+    bytes_scanned: int = Field(ge=0, strict=True, description="实际读取的文件字节数")
+    truncated: bool = Field(description="是否因资源上限或访问错误而提前结束/跳过内容")
+    truncation_reasons: tuple[str, ...] = Field(description="触发的限制或不完整扫描原因")
 
 
 class WorkspaceFileReader:
@@ -274,3 +298,401 @@ class WorkspaceFileReader:
             raise WorkspaceRootUnavailableError(
                 "工作区根目录组件不可访问或已被符号链接替换"
             ) from error
+
+class WorkspaceCodeSearcher:
+    """通过目录文件描述符递归搜索已登记工作区中的 UTF-8 文本文件。
+
+    遍历和打开文件时均不跟随符号链接。搜索默认排除常见依赖/构建目录、
+    VCS 元数据及常见凭据文件；所有扫描限制由实例配置和每次调用的
+    max_results 共同约束。当前可移植 dirfd 方案仍要求工作区不被不可信
+    进程并发重命名或修改。
+    """
+
+    _DEFAULT_MAX_FILE_BYTES = 1 * 1_048_576
+    _MAX_CONFIGURED_FILE_BYTES = 16 * 1_048_576
+    _DEFAULT_MAX_TOTAL_BYTES = 16 * 1_048_576
+    _MAX_CONFIGURED_TOTAL_BYTES = 64 * 1_048_576
+    _DEFAULT_MAX_FILES = 500
+    _MAX_CONFIGURED_FILES = 5_000
+    _DEFAULT_MAX_DEPTH = 16
+    _MAX_CONFIGURED_DEPTH = 32
+    _DEFAULT_MAX_RESULTS = 20
+    _MAX_RESULTS = 50
+    _READ_CHUNK_BYTES = 64 * 1_024
+    _MAX_SNIPPET_CHARS = 240
+    _MAX_DIRECTORY_ENTRIES = 10_000
+    _MAX_TOTAL_DIRECTORY_ENTRIES = 50_000
+
+    _IGNORED_DIRECTORIES = frozenset(
+        {
+            ".git",
+            ".hg",
+            ".svn",
+            ".venv",
+            "venv",
+            "node_modules",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".tox",
+            ".nox",
+            ".next",
+            ".turbo",
+            "dist",
+            "build",
+            "coverage",
+            ".idea",
+            ".vscode",
+            ".ssh",
+            ".aws",
+            ".azure",
+            ".gnupg",
+            ".kube",
+        }
+    )
+    _IGNORED_FILENAMES = frozenset(
+        {
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            "id_rsa",
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "credentials",
+            "credentials.json",
+            "credentials.yml",
+            "credentials.yaml",
+            "secrets",
+            "secrets.json",
+            "secrets.yml",
+            "secrets.yaml",
+            "service-account.json",
+            "service_account.json",
+        }
+    )
+    _IGNORED_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+
+    def __init__(
+        self,
+        registry: WorkspaceRegistry,
+        *,
+        max_file_bytes: int = _DEFAULT_MAX_FILE_BYTES,
+        max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+        max_files: int = _DEFAULT_MAX_FILES,
+        max_depth: int = _DEFAULT_MAX_DEPTH,
+    ) -> None:
+        if not isinstance(registry, WorkspaceRegistry):
+            raise TypeError("registry 必须是 WorkspaceRegistry 实例")
+        self._validate_limit("max_file_bytes", max_file_bytes, 1, self._MAX_CONFIGURED_FILE_BYTES)
+        self._validate_limit(
+            "max_total_bytes",
+            max_total_bytes,
+            1,
+            self._MAX_CONFIGURED_TOTAL_BYTES,
+        )
+        self._validate_limit("max_files", max_files, 1, self._MAX_CONFIGURED_FILES)
+        self._validate_limit("max_depth", max_depth, 1, self._MAX_CONFIGURED_DEPTH)
+        self._registry = registry
+        self._max_file_bytes = max_file_bytes
+        self._max_total_bytes = max_total_bytes
+        self._max_files = max_files
+        self._max_depth = max_depth
+
+    def search(
+        self,
+        workspace_id: UUID,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        max_results: int = _DEFAULT_MAX_RESULTS,
+    ) -> WorkspaceSearchResult:
+        """执行大小写可选的字面文本搜索，不解释正则表达式。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        if not isinstance(query, str) or not query or query.isspace():
+            raise ValueError("query 必须是非空且非纯空白文本")
+        if len(query) > 256 or "\x00" in query or "\n" in query or "\r" in query:
+            raise ValueError("query 最长为 256 个字符，且不能包含 NUL 或换行")
+        if not isinstance(case_sensitive, bool):
+            raise TypeError("case_sensitive 必须是布尔值")
+        self._validate_limit("max_results", max_results, 1, self._MAX_RESULTS)
+
+        pattern = re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+        matches: list[WorkspaceSearchMatch] = []
+        reasons: set[str] = set()
+        state = {
+            "files_considered": 0,
+            "entries_seen": 0,
+            "files_scanned": 0,
+            "skipped_files": 0,
+            "bytes_scanned": 0,
+            "stop": False,
+        }
+        directory_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | os.O_NOFOLLOW
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        file_flags = (
+            os.O_RDONLY
+            | os.O_NOFOLLOW
+            | os.O_NONBLOCK
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+
+        with self._registry.access(workspace_id) as workspace:
+            WorkspaceFileReader._require_secure_open_support()
+            if os.scandir not in getattr(os, "supports_fd", set()):
+                raise WorkspaceSecureOpenUnavailableError(
+                    "当前平台不支持通过目录文件描述符扫描目录，已拒绝代码搜索"
+                )
+            root_fd = WorkspaceFileReader._open_root_directory(workspace, directory_flags)
+            try:
+                self._walk_directory(
+                    root_fd,
+                    (),
+                    0,
+                    directory_flags,
+                    file_flags,
+                    pattern,
+                    max_results,
+                    matches,
+                    reasons,
+                    state,
+                )
+            finally:
+                os.close(root_fd)
+
+        return WorkspaceSearchResult(
+            matches=tuple(matches),
+            files_scanned=state["files_scanned"],
+            skipped_files=state["skipped_files"],
+            bytes_scanned=state["bytes_scanned"],
+            truncated=bool(reasons),
+            truncation_reasons=tuple(sorted(reasons)),
+        )
+
+    def _walk_directory(
+        self,
+        directory_fd: int,
+        parent_parts: tuple[str, ...],
+        depth: int,
+        directory_flags: int,
+        file_flags: int,
+        pattern: re.Pattern[str],
+        max_results: int,
+        matches: list[WorkspaceSearchMatch],
+        reasons: set[str],
+        state: dict[str, int | bool],
+    ) -> None:
+        """只通过已打开的目录描述符递归；任何目录项都先以 no-follow 检查。"""
+        names: list[str] = []
+        directory_limit_reached = False
+        try:
+            with os.scandir(directory_fd) as entries:
+                for entry in entries:
+                    if (
+                        len(names) >= self._MAX_DIRECTORY_ENTRIES
+                        or int(state["entries_seen"]) >= self._MAX_TOTAL_DIRECTORY_ENTRIES
+                    ):
+                        reasons.add("directory_entry_limit")
+                        directory_limit_reached = True
+                        break
+                    names.append(entry.name)
+                    state["entries_seen"] = int(state["entries_seen"]) + 1
+        except OSError:
+            reasons.add("directory_unavailable")
+            return
+        names.sort()
+
+        for name in names:
+            if state["stop"]:
+                return
+            try:
+                entry = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except OSError:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                reasons.add("entry_unavailable")
+                continue
+
+            # 链接和特殊文件不会被打开，也不会被递归跟随。
+            if stat.S_ISLNK(entry.st_mode):
+                continue
+
+            if stat.S_ISDIR(entry.st_mode):
+                if self._is_ignored_directory(name):
+                    continue
+                if depth >= self._max_depth:
+                    reasons.add("depth_limit")
+                    continue
+                try:
+                    child_fd = os.open(name, directory_flags, dir_fd=directory_fd)
+                except OSError:
+                    reasons.add("directory_open_failed")
+                    continue
+                try:
+                    opened = os.fstat(child_fd)
+                    if (
+                        not stat.S_ISDIR(opened.st_mode)
+                        or opened.st_dev != entry.st_dev
+                        or opened.st_ino != entry.st_ino
+                    ):
+                        reasons.add("directory_changed")
+                        continue
+                    self._walk_directory(
+                        child_fd,
+                        parent_parts + (name,),
+                        depth + 1,
+                        directory_flags,
+                        file_flags,
+                        pattern,
+                        max_results,
+                        matches,
+                        reasons,
+                        state,
+                    )
+                finally:
+                    os.close(child_fd)
+                continue
+
+            if not stat.S_ISREG(entry.st_mode) or self._is_ignored_file(name):
+                continue
+
+            if int(state["files_considered"]) >= self._max_files:
+                reasons.add("file_count_limit")
+                state["stop"] = True
+                return
+            state["files_considered"] = int(state["files_considered"]) + 1
+
+            remaining = self._max_total_bytes - int(state["bytes_scanned"])
+            if remaining <= 0:
+                reasons.add("total_byte_limit")
+                state["stop"] = True
+                return
+            if entry.st_size > self._max_file_bytes:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                reasons.add("file_size_limit")
+                continue
+            if entry.st_size > remaining:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                reasons.add("total_byte_limit")
+                continue
+
+            try:
+                file_fd = os.open(name, file_flags, dir_fd=directory_fd)
+            except OSError:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                reasons.add("file_open_failed")
+                continue
+            try:
+                opened = os.fstat(file_fd)
+                if (
+                    not stat.S_ISREG(opened.st_mode)
+                    or opened.st_dev != entry.st_dev
+                    or opened.st_ino != entry.st_ino
+                ):
+                    state["skipped_files"] = int(state["skipped_files"]) + 1
+                    reasons.add("file_changed")
+                    continue
+                remaining = self._max_total_bytes - int(state["bytes_scanned"])
+                if opened.st_size > self._max_file_bytes:
+                    state["skipped_files"] = int(state["skipped_files"]) + 1
+                    reasons.add("file_size_limit")
+                    continue
+                if opened.st_size > remaining:
+                    state["skipped_files"] = int(state["skipped_files"]) + 1
+                    reasons.add("total_byte_limit")
+                    continue
+
+                content = bytearray()
+                while len(content) < opened.st_size:
+                    chunk = os.read(
+                        file_fd,
+                        min(self._READ_CHUNK_BYTES, opened.st_size - len(content)),
+                    )
+                    if not chunk:
+                        break
+                    content.extend(chunk)
+                state["bytes_scanned"] = int(state["bytes_scanned"]) + len(content)
+                after = os.fstat(file_fd)
+                if len(content) != opened.st_size or after.st_size != opened.st_size:
+                    state["skipped_files"] = int(state["skipped_files"]) + 1
+                    reasons.add("file_changed_during_read")
+                    continue
+            finally:
+                os.close(file_fd)
+
+            if b"\x00" in content:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                continue
+            try:
+                text = bytes(content).decode("utf-8")
+            except UnicodeDecodeError:
+                state["skipped_files"] = int(state["skipped_files"]) + 1
+                continue
+
+            state["files_scanned"] = int(state["files_scanned"]) + 1
+            relative_path = "/".join(parent_parts + (name,))
+            for line_number, line in enumerate(text.splitlines(), start=1):
+                match = pattern.search(line)
+                if match is None:
+                    continue
+                matches.append(
+                    WorkspaceSearchMatch(
+                        path=relative_path,
+                        line_number=line_number,
+                        column_number=match.start() + 1,
+                        text=self._line_snippet(line, match.start()),
+                    )
+                )
+                if len(matches) >= max_results:
+                    reasons.add("result_limit")
+                    state["stop"] = True
+                    return
+
+        if directory_limit_reached:
+            state["stop"] = True
+
+    @classmethod
+    def _line_snippet(cls, line: str, match_start: int) -> str:
+        """保留匹配位置附近的上下文，避免单行超长内容撑大工具输出。"""
+        if len(line) <= cls._MAX_SNIPPET_CHARS:
+            return line
+        start = max(0, match_start - 80)
+        end = min(len(line), start + cls._MAX_SNIPPET_CHARS)
+        if end - start < cls._MAX_SNIPPET_CHARS:
+            start = max(0, end - cls._MAX_SNIPPET_CHARS)
+        snippet = line[start:end]
+        if start:
+            snippet = "…" + snippet
+        if end < len(line):
+            snippet += "…"
+        return snippet
+
+    @staticmethod
+    def _is_ignored_directory(name: str) -> bool:
+        return name.casefold() in WorkspaceCodeSearcher._IGNORED_DIRECTORIES
+
+    @classmethod
+    def _is_ignored_file(cls, name: str) -> bool:
+        normalized = name.casefold()
+        return (
+            normalized == ".env"
+            or normalized.startswith(".env.")
+            or normalized in cls._IGNORED_FILENAMES
+            or normalized.endswith(cls._IGNORED_SUFFIXES)
+        )
+
+    @staticmethod
+    def _validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not minimum <= value <= maximum
+        ):
+            raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
+

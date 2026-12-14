@@ -32,7 +32,7 @@
 - [x] 实现 WorkspacePathResolver：拒绝 POSIX/Windows 绝对路径、路径遍历、Windows ADS 冒号和符号链接越界。
 - [x] 实现 WorkspaceFileReader：通过目录文件描述符逐级打开路径，使用 O_NOFOLLOW、lstat/fstat 身份核对，拒绝符号链接和特殊文件，并限制读取字节数；不支持安全打开的平台直接拒绝。
 - [x] 将 WorkspaceFileReader 接入 ToolDispatcher，提供 `workspace.read_file` UTF-8 只读工具；工作区 ID 与相对路径均经 JSON Schema 和读取器双重校验，授权仍由 ToolDispatcher 策略回调决定。
-- [ ] 增加基于安全目录遍历的代码搜索工具，并为搜索结果设置数量、单文件与总输出上限。
+- [x] 增加基于目录文件描述符的只读字面文本搜索工具；限制目录深度、目录项数量、文件数量、单文件/总扫描字节数和结果数，并排除常见凭据与生成目录。
 - [ ] 加强并发目录重命名防护（例如 Linux openat2 RESOLVE_BENEATH）；当前可移植 dirfd 方案仍要求工作区目录不被不可信进程并发修改。
 - [ ] 文件写入、补丁应用与变更审查。
 - [ ] 完整 PermissionEngine、审批绑定和暂停/恢复审批流程（当前只有 allow/deny 授权回调，默认拒绝）。

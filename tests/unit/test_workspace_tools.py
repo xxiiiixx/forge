@@ -1,5 +1,6 @@
-"""工作区只读文件工具与 ToolDispatcher 的集成测试。"""
+"""工作区只读工具与 ToolDispatcher 的集成测试。"""
 
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -11,9 +12,13 @@ from forge.tools import ToolDispatcher, ToolRegistry
 from forge.workspaces import (
     WORKSPACE_READ_FILE,
     WORKSPACE_READ_FILE_DEFINITION,
+    WORKSPACE_SEARCH,
+    WORKSPACE_SEARCH_DEFINITION,
+    WorkspaceCodeSearcher,
     WorkspaceFileReader,
     WorkspaceRegistry,
     create_workspace_read_handlers,
+    create_workspace_search_handlers,
 )
 
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
@@ -47,6 +52,93 @@ def make_dispatcher(reader: WorkspaceFileReader, *, allow: bool = True):
         stop_controller=StopController(clock=lambda: NOW),
     )
     return dispatcher
+
+
+def make_search_dispatcher(searcher: WorkspaceCodeSearcher, *, allow: bool = True):
+    """将工作区搜索器装配进真实 ToolDispatcher。"""
+    registry = ToolRegistry((WORKSPACE_SEARCH_DEFINITION,))
+    return ToolDispatcher(
+        registry,
+        create_workspace_search_handlers(searcher),
+        authorizer=lambda state, tool, call: allow,
+        stop_controller=StopController(clock=lambda: NOW),
+    )
+
+
+@pytest.mark.asyncio
+async def test_workspace_search_is_exposed_through_tool_dispatcher(tmp_path) -> None:
+    root = tmp_path / "project"
+    src = root / "src"
+    src.mkdir(parents=True)
+    (src / "main.py").write_text("print('Forge')\n", encoding="utf-8")
+    workspace_registry = WorkspaceRegistry()
+    workspace = workspace_registry.register(root, name="project")
+    searcher = WorkspaceCodeSearcher(workspace_registry)
+    dispatcher = make_search_dispatcher(searcher)
+    call = ToolCall(
+        name=WORKSPACE_SEARCH,
+        arguments={
+            "workspace_id": str(workspace.workspace_id),
+            "query": "forge",
+        },
+    )
+
+    result, = await dispatcher.dispatch(make_running_state(), (call,))
+
+    assert result.error is None
+    payload = json.loads(result.content)
+    assert payload["matches"][0]["path"] == "src/main.py"
+    assert payload["matches"][0]["line_number"] == 1
+    definition = dispatcher.registry.get(WORKSPACE_SEARCH)
+    assert definition.read_only is True
+    assert definition.replay_safe is True
+    assert WORKSPACE_SEARCH in {
+        schema["name"] for schema in dispatcher.registry.schemas()
+    }
+
+
+@pytest.mark.asyncio
+async def test_workspace_search_obeys_dispatcher_authorization(tmp_path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "source.py").write_text("needle", encoding="utf-8")
+    registry = WorkspaceRegistry()
+    workspace = registry.register(root)
+    dispatcher = make_search_dispatcher(WorkspaceCodeSearcher(registry), allow=False)
+    call = ToolCall(
+        name=WORKSPACE_SEARCH,
+        arguments={
+            "workspace_id": str(workspace.workspace_id),
+            "query": "needle",
+        },
+    )
+
+    result, = await dispatcher.dispatch(make_running_state(), (call,))
+
+    assert result.error is not None
+    assert result.error.code == "permission_denied"
+
+
+@pytest.mark.asyncio
+async def test_workspace_search_rejects_invalid_workspace_id(tmp_path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    registry = WorkspaceRegistry()
+    dispatcher = make_search_dispatcher(WorkspaceCodeSearcher(registry))
+    call = ToolCall(
+        name=WORKSPACE_SEARCH,
+        arguments={"workspace_id": "not-a-uuid", "query": "needle"},
+    )
+
+    result, = await dispatcher.dispatch(make_running_state(), (call,))
+
+    assert result.error is not None
+    assert result.error.code == "invalid_tool_arguments"
+
+
+def test_workspace_search_handler_factory_requires_secure_searcher() -> None:
+    with pytest.raises(TypeError):
+        create_workspace_search_handlers(object())  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
