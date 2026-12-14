@@ -304,9 +304,16 @@ class StoredToolInvocation(ImmutableModel):
             ):
                 raise ValueError("executing 调用不能包含完成时间或结果")
         elif self.status == ToolInvocationStatus.RECONCILED_NOT_EXECUTED:
+            if self.replay_safe:
+                raise ValueError("replay_safe 调用不能进入 reconciled_not_executed")
             if any(
                 value is not None
-                for value in (self.started_at, self.finished_at, self.result_message_id, self.result)
+                for value in (
+                    self.started_at,
+                    self.finished_at,
+                    self.result_message_id,
+                    self.result,
+                )
             ):
                 raise ValueError("reconciled_not_executed 调用不能包含执行时间或结果")
         elif self.status == ToolInvocationStatus.SUCCEEDED:
@@ -1410,7 +1417,7 @@ class SQLiteRuntimeStore:
         run_id: UUID,
         drafts: tuple[ToolInvocationReconciliationDraft, ...],
     ) -> None:
-        """将人工确认未执行的调用标记为可重新执行，并保留原开始时间。"""
+        """将人工确认未执行的调用标记为可重新执行；原始开始记录保留在事件流。"""
         if not drafts:
             return
         run_row = SQLiteRuntimeStore._get_run_row(connection, run_id)
