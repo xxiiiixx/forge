@@ -96,7 +96,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与心跳实现提交 `04cb7bfd` 的 GitHub Actions Push #49268695017 已通过：`438 passed`，Ruff 与 Python compileall 均通过。后续提交仍以各自对应的 CI 结果为准。
+Worker 租约与心跳实现 PR #22 的最新 GitHub Actions run #49269673582 已通过：`439 passed`，Ruff 与 Python compileall 均通过。后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 
