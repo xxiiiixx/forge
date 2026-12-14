@@ -12,6 +12,7 @@ from forge.events import (
     RunStartedData,
     RuntimeEventType,
     ToolCallCompletedData,
+    ToolCallReconciledData,
     ToolCallStartedData,
 )
 from forge.models import (
@@ -23,6 +24,7 @@ from forge.models import (
     RunState,
     RunStatus,
     ToolCall,
+    ToolError,
     ToolResult,
 )
 from forge.persistence import (
@@ -33,7 +35,13 @@ from forge.persistence import (
     ToolInvocationResultDraft,
     ToolInvocationStatus,
 )
-from forge.runtime import AgentRuntime, RecoveryBlockedError, StopController
+from forge.runtime import (
+    AgentRuntime,
+    RecoveryBlockedError,
+    RecoveryCoordinator,
+    StopController,
+    ToolReconciliationResolution,
+)
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
@@ -466,6 +474,269 @@ async def test_resume_blocks_unknown_non_replay_safe_call_without_side_effects(t
     assert error.value.plan.requires_manual_review is True
     assert store.get_run(interrupted.run_id).status == RunStatus.INTERRUPTED
     assert handler_calls == []
+    assert event_store.list_events(interrupted.run_id)[-1].type == RuntimeEventType.RUN_INTERRUPTED
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_reconciliation_confirmed_not_executed_allows_safe_retry(tmp_path) -> None:
+    database = tmp_path / "manual-not-executed-reconciliation.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    event_store.close()
+
+    event_store, store = reopen_store(database)
+    coordinator = RecoveryCoordinator(store, clock=lambda: NOW + timedelta(seconds=1))
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        resolution=ToolReconciliationResolution.NOT_EXECUTED,
+        note="已核对外部系统，没有发生写入。",
+    )
+
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    assert reconciled.status == RunStatus.INTERRUPTED
+    assert reconciled.tool_result_count == 0
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.RECONCILED_NOT_EXECUTED
+    assert invocation.started_at == NOW
+    plan = coordinator.inspect(interrupted.run_id)
+    assert plan.can_resume is True
+    assert plan.actions[0].kind.value == "execute"
+
+    handler_calls: list[str] = []
+
+    async def read_file(arguments):
+        handler_calls.append(arguments["path"])
+        return "重新执行后读取的内容"
+
+    runtime, adapter = make_runtime(
+        store,
+        make_response(content="任务完成"),
+        replay_safe=False,
+        handler=read_file,
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+    result = await runtime.resume(interrupted.run_id)
+
+    updated_invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    events = event_store.list_events(interrupted.run_id)
+    reconciled_events = [
+        event for event in events if event.type == RuntimeEventType.TOOL_CALL_RECONCILED
+    ]
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.state.tool_result_count == 1
+    assert updated_invocation is not None
+    assert updated_invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert handler_calls == ["README.md"]
+    assert len(reconciled_events) == 1
+    assert isinstance(reconciled_events[0].data, ToolCallReconciledData)
+    assert reconciled_events[0].data.resolution == "not_executed"
+    assert sum(event.type == RuntimeEventType.TOOL_CALL_STARTED for event in events) == 2
+    assert adapter.requests[0][-1].content == "重新执行后读取的内容"
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_reconciliation_records_confirmed_result_without_reexecution(
+    tmp_path,
+) -> None:
+    database = tmp_path / "manual-result-reconciliation.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    event_store.close()
+
+    event_store, store = reopen_store(database)
+    coordinator = RecoveryCoordinator(store, clock=lambda: NOW + timedelta(seconds=1))
+    external_result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        content="人工核实：外部操作已经成功，结果已存在。",
+    )
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        resolution=ToolReconciliationResolution.SUCCEEDED,
+        result=external_result,
+        note="通过外部系统状态确认操作已经完成。",
+    )
+
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    messages = store.list_messages(SESSION_ID, run_id=interrupted.run_id)
+    assert reconciled.status == RunStatus.INTERRUPTED
+    assert reconciled.tool_result_count == 1
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert invocation.result == external_result
+    assert messages[-1].message.role == MessageRole.TOOL
+    assert messages[-1].message.content == external_result.content
+    plan = coordinator.inspect(interrupted.run_id)
+    assert plan.can_resume is True
+    assert plan.actions[0].kind.value == "reuse_result"
+
+    handler_calls: list[str] = []
+
+    async def read_file(arguments):
+        handler_calls.append(arguments["path"])
+        return "不应重复执行"
+
+    runtime, adapter = make_runtime(
+        store,
+        make_response(content="已根据核对结果继续完成"),
+        replay_safe=False,
+        handler=read_file,
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+    result = await runtime.resume(interrupted.run_id)
+
+    events = event_store.list_events(interrupted.run_id)
+    reconciled_events = [
+        event for event in events if event.type == RuntimeEventType.TOOL_CALL_RECONCILED
+    ]
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.state.tool_result_count == 1
+    assert handler_calls == []
+    assert len(reconciled_events) == 1
+    assert reconciled_events[0].data.resolution == "succeeded"
+    assert reconciled_events[0].data.result_message_id == messages[-1].message.id
+    assert adapter.requests[0][-1].content == external_result.content
+    assert sum(event.type == RuntimeEventType.TOOL_CALL_COMPLETED for event in events) == 0
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_reconciliation_can_record_confirmed_failure(tmp_path) -> None:
+    database = tmp_path / "manual-failed-reconciliation.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    event_store.close()
+
+    event_store, store = reopen_store(database)
+    coordinator = RecoveryCoordinator(store, clock=lambda: NOW + timedelta(seconds=1))
+    failed_result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        error=ToolError(code="external_operation_failed", message="外部系统确认操作失败"),
+    )
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        resolution=ToolReconciliationResolution.FAILED,
+        result=failed_result,
+    )
+
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    assert reconciled.tool_result_count == 1
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.FAILED
+    assert invocation.result == failed_result
+    assert coordinator.inspect(interrupted.run_id).can_resume is True
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_reconciliation_rejects_mismatched_or_unsafe_results(tmp_path) -> None:
+    database = tmp_path / "manual-invalid-reconciliation.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    wrong_result = ToolResult(
+        tool_call_id=UUID("00000000-0000-0000-0000-000000000099"),
+        name=call.name,
+        content="不匹配的结果",
+    )
+
+    coordinator = RecoveryCoordinator(store, clock=lambda: NOW + timedelta(seconds=1))
+    with pytest.raises(ValueError, match="必须匹配"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            resolution=ToolReconciliationResolution.SUCCEEDED,
+            result=wrong_result,
+        )
+    with pytest.raises(ValueError, match="必须提供 ToolResult"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            resolution=ToolReconciliationResolution.SUCCEEDED,
+        )
+
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.EXECUTING
+    assert store.get_run(interrupted.run_id).revision == interrupted.revision
+    assert event_store.list_events(interrupted.run_id)[-1].type == RuntimeEventType.RUN_INTERRUPTED
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_reconciliation_rolls_back_result_and_event_together(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    database = tmp_path / "manual-reconciliation-rollback.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    append_events = event_store.append_many_in_transaction
+
+    def fail_reconciliation_event(connection, drafts):
+        items = tuple(drafts)
+        if any(item.type == RuntimeEventType.TOOL_CALL_RECONCILED for item in items):
+            raise RuntimeError("模拟人工对账事务提交失败")
+        return append_events(connection, items)
+
+    monkeypatch.setattr(event_store, "append_many_in_transaction", fail_reconciliation_event)
+    coordinator = RecoveryCoordinator(store, clock=lambda: NOW + timedelta(seconds=1))
+    result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        content="不应留下的人工补录结果",
+    )
+
+    with pytest.raises(RuntimeError, match="模拟人工对账事务提交失败"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            resolution=ToolReconciliationResolution.SUCCEEDED,
+            result=result,
+        )
+
+    stored_state = store.get_run(interrupted.run_id)
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    messages = store.list_messages(SESSION_ID, run_id=interrupted.run_id)
+    assert stored_state == interrupted
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.EXECUTING
+    assert [item.message.role for item in messages] == [MessageRole.USER, MessageRole.ASSISTANT]
     assert event_store.list_events(interrupted.run_id)[-1].type == RuntimeEventType.RUN_INTERRUPTED
     event_store.close()
 
