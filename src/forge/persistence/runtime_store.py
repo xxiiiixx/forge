@@ -298,6 +298,8 @@ class StoredToolInvocation(ImmutableModel):
             ):
                 raise ValueError("executing 调用不能包含完成时间或结果")
         elif self.status == ToolInvocationStatus.NOT_EXECUTED:
+            if self.replay_safe:
+                raise ValueError("replay_safe 调用不需要人工确认 not_executed")
             if self.started_at is None or self.finished_at is None:
                 raise ValueError("not_executed 调用必须包含开始时间和人工核对时间")
             if self.result_message_id is not None or self.result is not None:
