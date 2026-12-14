@@ -28,9 +28,15 @@ from forge.models import (
     RunFailure,
     RunState,
     RunStatus,
+    ToolCall,
     ToolResult,
 )
-from forge.persistence import RuntimeEventDraft, SQLiteRuntimeStore
+from forge.persistence import (
+    RuntimeEventDraft,
+    SQLiteRuntimeStore,
+    ToolInvocationDraft,
+    ToolInvocationResultDraft,
+)
 from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
 from forge.tools.dispatcher import ToolDispatcher
@@ -223,31 +229,47 @@ class AgentRuntime:
                         tool_stop = error
 
             previous_state = state
-            state = state.record_model_step(response.usage, at=self._now())
+            reserve_tool_calls = (
+                len(response.message.tool_calls)
+                if (
+                    response.finish_reason == FinishReason.TOOL_CALLS
+                    and response_stop is None
+                    and tool_stop is None
+                    and not invalid_tool_calls
+                )
+                else 0
+            )
+            state = state.record_model_step(
+                response.usage,
+                tool_call_count=reserve_tool_calls,
+                at=self._now(),
+            )
             transcript.append(response.message)
 
-            started_events: tuple[RuntimeEventDraft, ...] = ()
-            if (
-                self._runtime_store is not None
-                and response.finish_reason == FinishReason.TOOL_CALLS
-                and response_stop is None
-                and tool_stop is None
-                and not invalid_tool_calls
-            ):
-                started_events = tuple(
-                    self._event_draft(
-                        state,
-                        RuntimeEventType.TOOL_CALL_STARTED,
-                        ToolCallStartedData(tool_call_id=call.id, name=call.name),
+            invocation_drafts: tuple[ToolInvocationDraft, ...] = ()
+            if self._runtime_store is not None and reserve_tool_calls:
+                prepared: list[ToolInvocationDraft] = []
+                for call_index, call in enumerate(response.message.tool_calls):
+                    try:
+                        replay_safe = self._dispatcher.registry.get(call.name).replay_safe
+                    except LookupError:
+                        replay_safe = False
+                    prepared.append(
+                        ToolInvocationDraft.from_call(
+                            call,
+                            assistant_message_id=response.message.id,
+                            call_index=call_index,
+                            replay_safe=replay_safe,
+                            created_at=self._now(),
+                        )
                     )
-                    for call in response.message.tool_calls
-                )
+                invocation_drafts = tuple(prepared)
 
             state = self._commit_update(
                 previous_state,
                 state,
                 messages=(response.message,),
-                events=started_events,
+                tool_invocations=invocation_drafts,
             )
 
             if response_stop is not None:
@@ -299,97 +321,180 @@ class AgentRuntime:
                     break
 
                 calls = response.message.tool_calls
-                try:
-                    results = await self._dispatcher.dispatch(state, calls)
-                except asyncio.CancelledError as error:
-                    self._persist_interrupted(state, error)
-                    raise
-                except StopRequested as error:
-                    state = self._finish_for_stop_persisted(state, error)
-                    break
-                except (TypeError, ValueError):
-                    previous_state = state
-                    state = self._fail(
-                        state,
-                        "invalid_tool_calls",
-                        "模型返回的工具调用无效，未执行该批操作",
-                    )
-                    state = self._commit_failure(previous_state, state)
-                    break
-                except Exception:
-                    previous_state = state
-                    state = self._fail(
-                        state,
-                        "tool_dispatch_failed",
-                        "工具调度发生未预期错误",
-                    )
-                    state = self._commit_failure(previous_state, state)
-                    break
 
-                # 调度器已处理整批调用；先记账，再检查返回结果关联是否完整。
-                previous_state = state
-                state = state.record_tool_calls(len(calls), at=self._now())
-                if len(results) != len(calls) or any(
-                    not isinstance(result, ToolResult)
-                    or result.tool_call_id != call.id
-                    or result.name != call.name
-                    for call, result in zip(calls, results, strict=True)
-                ):
-                    state = self._commit_update(previous_state, state)
-                    previous_state = state
-                    state = self._fail(
+                def mark_execution_started(call: ToolCall) -> None:
+                    """在处理函数启动前原子记录执行边界和生命周期事件。"""
+                    if self._runtime_store is None:
+                        return
+                    started_event = self._event_draft(
                         state,
-                        "tool_result_mismatch",
-                        "工具调度结果与原始调用无法正确关联",
+                        RuntimeEventType.TOOL_CALL_STARTED,
+                        ToolCallStartedData(tool_call_id=call.id, name=call.name),
                     )
-                    state = self._commit_failure(previous_state, state)
-                    break
+                    self._runtime_store.mark_tool_invocation_started(
+                        state.run_id,
+                        call.id,
+                        event=started_event,
+                        at=started_event.created_at,
+                    )
 
-                tool_messages = tuple(self._tool_message(result) for result in results)
-                tool_events: tuple[RuntimeEventDraft, ...] = ()
-                if self._runtime_store is not None:
-                    event_drafts: list[RuntimeEventDraft] = []
-                    for call, result, tool_message in zip(
-                        calls,
-                        results,
-                        tool_messages,
-                        strict=True,
-                    ):
+                execution_failed = False
+                if self._runtime_store is None:
+                    # 内存模式保留只读工具并发；没有进程恢复账本需要逐个提交。
+                    try:
+                        self._stop_controller.check_runtime(state)
+                        results = await self._dispatcher.dispatch(
+                            state,
+                            calls,
+                            budget_prechecked=True,
+                        )
+                    except asyncio.CancelledError as error:
+                        self._persist_interrupted(state, error)
+                        raise
+                    except StopRequested as error:
+                        state = self._finish_for_stop_persisted(state, error)
+                        execution_failed = True
+                    except (TypeError, ValueError):
+                        previous_state = state
+                        state = self._fail(
+                            state,
+                            "invalid_tool_calls",
+                            "模型返回的工具调用无效，未执行该批操作",
+                        )
+                        state = self._commit_failure(previous_state, state)
+                        execution_failed = True
+                    except Exception:
+                        previous_state = state
+                        state = self._fail(
+                            state,
+                            "tool_dispatch_failed",
+                            "工具调度发生未预期错误",
+                        )
+                        state = self._commit_failure(previous_state, state)
+                        execution_failed = True
+
+                    if not execution_failed:
+                        if len(results) != len(calls) or any(
+                            not isinstance(result, ToolResult)
+                            or result.tool_call_id != call.id
+                            or result.name != call.name
+                            for call, result in zip(calls, results, strict=True)
+                        ):
+                            previous_state = state
+                            state = self._fail(
+                                state,
+                                "tool_result_mismatch",
+                                "工具调度结果与原始调用无法正确关联",
+                            )
+                            state = self._commit_failure(previous_state, state)
+                            execution_failed = True
+                        else:
+                            state = state.record_tool_results(len(calls), at=self._now())
+                            tool_messages = tuple(
+                                self._tool_message(result) for result in results
+                            )
+                            transcript.extend(tool_messages)
+                else:
+                    # 持久化模式逐个执行并提交结果，避免批次前半部分已产生副作用、
+                    # 后半部分崩溃时，前半部分的已知结果仍被误标为未知。
+                    for call in calls:
+                        try:
+                            self._stop_controller.check_runtime(state)
+                            call_results = await self._dispatcher.dispatch(
+                                state,
+                                (call,),
+                                on_execution_started=mark_execution_started,
+                                budget_prechecked=True,
+                            )
+                        except asyncio.CancelledError as error:
+                            self._persist_interrupted(state, error)
+                            raise
+                        except StopRequested as error:
+                            state = self._finish_for_stop_persisted(state, error)
+                            execution_failed = True
+                            break
+                        except (TypeError, ValueError):
+                            previous_state = state
+                            state = self._fail(
+                                state,
+                                "invalid_tool_calls",
+                                "模型返回的工具调用无效，未执行该批操作",
+                            )
+                            state = self._commit_failure(previous_state, state)
+                            execution_failed = True
+                            break
+                        except Exception:
+                            previous_state = state
+                            state = self._fail(
+                                state,
+                                "tool_dispatch_failed",
+                                "工具调度发生未预期错误",
+                            )
+                            state = self._commit_failure(previous_state, state)
+                            execution_failed = True
+                            break
+
+                        if (
+                            len(call_results) != 1
+                            or not isinstance(call_results[0], ToolResult)
+                            or call_results[0].tool_call_id != call.id
+                            or call_results[0].name != call.name
+                        ):
+                            previous_state = state
+                            state = self._fail(
+                                state,
+                                "tool_result_mismatch",
+                                "工具调度结果与原始调用无法正确关联",
+                            )
+                            state = self._commit_failure(previous_state, state)
+                            execution_failed = True
+                            break
+
+                        result = call_results[0]
+                        previous_state = state
+                        state = state.record_tool_results(1, at=self._now())
+                        tool_message = self._tool_message(result)
                         if result.error is None:
-                            event_drafts.append(
-                                self._event_draft(
-                                    state,
-                                    RuntimeEventType.TOOL_CALL_COMPLETED,
-                                    ToolCallCompletedData(
-                                        tool_call_id=call.id,
-                                        result_message_id=tool_message.id,
-                                        name=call.name,
-                                    ),
-                                )
+                            result_event = self._event_draft(
+                                state,
+                                RuntimeEventType.TOOL_CALL_COMPLETED,
+                                ToolCallCompletedData(
+                                    tool_call_id=call.id,
+                                    result_message_id=tool_message.id,
+                                    name=call.name,
+                                ),
                             )
                         else:
-                            event_drafts.append(
-                                self._event_draft(
-                                    state,
-                                    RuntimeEventType.TOOL_CALL_FAILED,
-                                    ToolCallFailedData(
-                                        tool_call_id=call.id,
-                                        name=call.name,
-                                        error_code=result.error.code,
-                                        message=result.error.message,
-                                    ),
-                                )
+                            result_event = self._event_draft(
+                                state,
+                                RuntimeEventType.TOOL_CALL_FAILED,
+                                ToolCallFailedData(
+                                    tool_call_id=call.id,
+                                    name=call.name,
+                                    error_code=result.error.code,
+                                    message=result.error.message,
+                                ),
                             )
-                    tool_events = tuple(event_drafts)
+                        result_draft = ToolInvocationResultDraft(
+                            tool_call_id=call.id,
+                            result_message_id=tool_message.id,
+                            result=result,
+                            finished_at=self._now(),
+                        )
+                        # 如果这笔事务失败，异常直接向上传播；不得把结果当成已保存。
+                        state = self._commit_update(
+                            previous_state,
+                            state,
+                            messages=(tool_message,),
+                            events=(result_event,),
+                            tool_invocation_results=(result_draft,),
+                        )
+                        transcript.append(tool_message)
 
-                state = self._commit_update(
-                    previous_state,
-                    state,
-                    messages=tool_messages,
-                    events=tool_events,
-                )
-                transcript.extend(tool_messages)
+                if execution_failed:
+                    break
                 continue
+
 
             failure_details = {
                 FinishReason.MAX_TOKENS: (
@@ -444,6 +549,8 @@ class AgentRuntime:
         *,
         messages: Sequence[Message] = (),
         events: Sequence[RuntimeEventDraft] = (),
+        tool_invocations: Sequence[ToolInvocationDraft] = (),
+        tool_invocation_results: Sequence[ToolInvocationResultDraft] = (),
     ) -> RunState:
         """在持久化模式下原子提交状态、消息和事件；内存模式直接返回状态。"""
         if self._runtime_store is None:
@@ -460,6 +567,8 @@ class AgentRuntime:
             expected_revision=previous_state.revision,
             messages=message_items,
             events=tuple(events),
+            tool_invocations=tuple(tool_invocations),
+            tool_invocation_results=tuple(tool_invocation_results),
             expected_session_sequence=expected_session_sequence,
         )
         return committed_state

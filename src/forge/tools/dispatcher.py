@@ -17,6 +17,8 @@ from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
 ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[str]]
 # 授权回调只回答是否允许；需要用户审批的流程由后续 AgentRuntime 协调。
 ToolAuthorizer = Callable[[RunState, ToolDefinition, ToolCall], bool]
+# 在处理函数即将启动前同步持久化执行边界；回调失败时绝不调用处理函数。
+ToolExecutionStarted = Callable[[ToolCall], None]
 
 
 def _reject_remote_references(value: object) -> None:
@@ -37,7 +39,8 @@ class ToolDispatcher:
     """按注册定义执行工具，并将所有结果规范化为 ToolResult。
 
     默认拒绝未配置授权策略的调用。工具输出只作为不可信数据返回，不会被解释为指令。
-    调度器不修改 RunState、不持久化结果，也不发布生命周期事件。
+    调度器不修改 RunState，也不保存工具结果；可在处理函数启动前调用
+    on_execution_started 钩子，由运行时协调器持久化执行边界。
     """
 
     def __init__(
@@ -90,9 +93,14 @@ class ToolDispatcher:
         self,
         state: RunState,
         tool_calls: Sequence[ToolCall],
+        *,
+        on_execution_started: ToolExecutionStarted | None = None,
+        budget_prechecked: bool = False,
     ) -> tuple[ToolResult, ...]:
-        """执行一批工具调用，预检整批预算，并按原始调用顺序返回结果。
+        """执行一批工具调用，并按原始调用顺序返回规范化结果。
 
+        on_execution_started 在处理函数启动前同步执行；回调异常会阻止处理函数启动。
+        budget_prechecked 仅供已完成整批预算预检和调用数量预留的上层运行时使用。
         只有批次内所有工具都明确标记为 read_only 且存在处理函数时，才允许
         在 max_concurrent_tools 限制内并发执行。只要包含写操作或未知工具，
         整批就按原顺序串行执行，避免读写竞争和修改操作之间的竞态。
@@ -105,6 +113,10 @@ class ToolDispatcher:
         calls = tuple(tool_calls)
         if any(not isinstance(call, ToolCall) for call in calls):
             raise TypeError("tool_calls 中的每一项都必须是 ToolCall")
+        if on_execution_started is not None and not callable(on_execution_started):
+            raise TypeError("on_execution_started 必须可调用")
+        if not isinstance(budget_prechecked, bool):
+            raise TypeError("budget_prechecked 必须是布尔值")
         if not calls:
             return ()
 
@@ -113,23 +125,34 @@ class ToolDispatcher:
             raise ValueError("同一批工具调用不能包含重复的 ToolCall ID")
 
         # 在启动任何工具前一次性预检整批次数，超限时不会产生部分副作用。
-        self._stop_controller.check_before_tool_call(
-            state,
-            requested_count=len(calls),
-        )
+        if not budget_prechecked:
+            self._stop_controller.check_before_tool_call(
+                state,
+                requested_count=len(calls),
+            )
 
         parallel_safe = all(self._can_run_in_parallel(call) for call in calls)
         if not parallel_safe or state.budget.max_concurrent_tools == 1:
             results = []
             for call in calls:
-                results.append(await self._dispatch_one(state, call))
+                results.append(
+                    await self._dispatch_one(
+                        state,
+                        call,
+                        on_execution_started=on_execution_started,
+                    )
+                )
             return tuple(results)
 
         semaphore = asyncio.Semaphore(state.budget.max_concurrent_tools)
 
         async def dispatch_limited(call: ToolCall) -> ToolResult:
             async with semaphore:
-                return await self._dispatch_one(state, call)
+                return await self._dispatch_one(
+                    state,
+                    call,
+                    on_execution_started=on_execution_started,
+                )
 
         # gather 按输入顺序返回结果，即使只读工具完成顺序不同也不会打乱对话关联。
         return tuple(await asyncio.gather(*(dispatch_limited(call) for call in calls)))
@@ -142,7 +165,13 @@ class ToolDispatcher:
             return False
         return tool.read_only and call.name in self._handlers
 
-    async def _dispatch_one(self, state: RunState, call: ToolCall) -> ToolResult:
+    async def _dispatch_one(
+        self,
+        state: RunState,
+        call: ToolCall,
+        *,
+        on_execution_started: ToolExecutionStarted | None = None,
+    ) -> ToolResult:
         """执行单次调用；预期的工具错误转换为稳定机器码，不泄露内部异常。"""
         try:
             tool = self._registry.get(call.name)
@@ -175,6 +204,11 @@ class ToolDispatcher:
         except Exception:
             # 无效 Schema、无法解析的引用或校验器错误都必须 fail closed。
             return self._error(call, "invalid_tool_schema", "工具参数 Schema 无效或无法安全解析")
+
+        # 必须先将执行边界写入持久化日志，再调用可能产生外部副作用的处理函数。
+        # 回调异常向上传播，确保数据库不可用时不会继续执行工具。
+        if on_execution_started is not None:
+            on_execution_started(call)
 
         try:
             async with asyncio.timeout(self._tool_timeout_seconds):

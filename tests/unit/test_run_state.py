@@ -505,3 +505,52 @@ def test_retry_run_must_have_a_distinct_run_id() -> None:
 
     with pytest.raises(ValidationError, match="不能指向自身"):
         make_state(run_id=run_id, retry_of_run_id=run_id)
+
+
+def test_record_model_step_reserves_requested_tool_call_budget() -> None:
+    running = start_state()
+    updated = running.record_model_step(
+        TokenUsage(input_tokens=10, output_tokens=4),
+        tool_call_count=3,
+        at=LATER,
+    )
+
+    assert updated.step_count == 1
+    assert updated.tool_call_count == 3
+    assert updated.token_usage == TokenUsage(input_tokens=10, output_tokens=4)
+
+
+def test_record_model_step_rejects_tool_call_budget_overrun() -> None:
+    running = start_state()
+    limited = running.model_copy(
+        update={"budget": make_budget(max_tool_calls=2)}
+    )
+
+    with pytest.raises(ValueError, match="工具调用数量超过预算上限"):
+        limited.record_model_step(None, tool_call_count=3, at=LATER)
+
+
+def test_record_model_step_rejects_boolean_tool_call_count() -> None:
+    with pytest.raises(ValueError, match="非负整数"):
+        start_state().record_model_step(None, tool_call_count=True, at=LATER)
+
+
+def test_record_tool_results_advances_only_after_calls_are_reserved() -> None:
+    running = start_state().record_model_step(None, tool_call_count=2, at=LATER)
+    updated = running.record_tool_results(1, at=LATER + timedelta(seconds=1))
+
+    assert updated.tool_call_count == 2
+    assert updated.tool_result_count == 1
+    assert updated.revision == running.revision + 1
+
+
+def test_record_tool_results_cannot_exceed_reserved_calls() -> None:
+    running = start_state().record_model_step(None, tool_call_count=1, at=LATER)
+
+    with pytest.raises(ValueError, match="不能超过已预留"):
+        running.record_tool_results(2, at=LATER + timedelta(seconds=1))
+
+
+def test_run_state_rejects_more_results_than_reserved_tool_calls() -> None:
+    with pytest.raises(ValidationError, match="不能超过 tool_call_count"):
+        make_state(tool_call_count=1, tool_result_count=2)

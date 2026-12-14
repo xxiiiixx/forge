@@ -49,6 +49,11 @@
 - [x] 在同一 SQLite 事务中原子提交 RunState、消息、RuntimeEvent 和 Outbox。
 - [x] 将 SQLiteRuntimeStore 接入 AgentRuntime：原子保存本次用户输入、模型响应、工具结果、运行状态和生命周期事件。
 - [x] 外部 asyncio 取消时将运行标记为 interrupted 并持久化中断事件。
+- [x] 为每次工具调用持久化 prepared / executing / succeeded / failed 执行阶段、原始调用顺序及参数摘要。
+- [x] 在处理函数启动前原子提交 executing 标记和 TOOL_CALL_STARTED 事件。
+- [x] 将工具结果、tool 消息、RunState 计数、完成事件和 Outbox 原子提交。
+- [x] 持久化模式逐个执行并提交工具结果，避免同批后续工具中断时丢失前序已知结果。
+- [x] 为工具增加显式 replay_safe 声明，默认禁止结果未知时自动重放。
 - [ ] 检查点恢复协调、未完成工具调用对账和进程重启恢复。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
@@ -56,7 +61,7 @@
 - [ ] FastAPI 项目、会话和运行任务接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化 queued 任务的执行过程和终态；running 任务恢复、审批协调、SSE 与 API 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化 queued 任务的执行过程、工具调用阶段和终态；工具执行恢复对账、审批协调、SSE 与 API 尚未实现。
 
 ## 阶段 4：Web 应用
 

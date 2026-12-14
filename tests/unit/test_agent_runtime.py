@@ -19,7 +19,12 @@ from forge.models import (
     TokenUsage,
     ToolCall,
 )
-from forge.persistence import RunConflictError, SQLiteEventStore, SQLiteRuntimeStore
+from forge.persistence import (
+    RunConflictError,
+    SQLiteEventStore,
+    SQLiteRuntimeStore,
+    ToolInvocationStatus,
+)
 from forge.runtime import AgentRuntime, ModelAdapterError, StopController
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
@@ -99,7 +104,11 @@ def assistant_response(
     )
 
 
-def make_tool(name: str = "filesystem.read_file") -> ToolDefinition:
+def make_tool(
+    name: str = "filesystem.read_file",
+    *,
+    replay_safe: bool = False,
+) -> ToolDefinition:
     """创建参数必须包含 path 的只读测试工具。"""
     return ToolDefinition(
         name=name,
@@ -111,6 +120,7 @@ def make_tool(name: str = "filesystem.read_file") -> ToolDefinition:
             "additionalProperties": False,
         },
         read_only=True,
+        replay_safe=replay_safe,
     )
 
 
@@ -196,6 +206,7 @@ async def test_run_executes_tool_then_returns_to_model() -> None:
     assert result.state.status == RunStatus.COMPLETED
     assert result.state.step_count == 2
     assert result.state.tool_call_count == 1
+    assert result.state.tool_result_count == 1
     assert invoked == ["README.md"]
     assert [message.role for message in result.messages] == [
         MessageRole.USER,
@@ -664,7 +675,7 @@ async def test_persistent_tool_cycle_saves_call_result_and_events(persistent_sto
             assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
             assistant_response("任务完成"),
         ],
-        tools=(make_tool(),),
+        tools=(make_tool(replay_safe=True),),
         handlers={"filesystem.read_file": read_file},
         runtime_store=runtime_store,
     )
@@ -678,6 +689,7 @@ async def test_persistent_tool_cycle_saves_call_result_and_events(persistent_sto
 
     assert result.state.status == RunStatus.COMPLETED
     assert result.state.tool_call_count == 1
+    assert result.state.tool_result_count == 1
     assert [item.message.role for item in stored] == [
         MessageRole.USER,
         MessageRole.ASSISTANT,
@@ -692,6 +704,11 @@ async def test_persistent_tool_cycle_saves_call_result_and_events(persistent_sto
         RuntimeEventType.RUN_COMPLETED,
     ]
     assert events[2].data.result_message_id == stored[2].message.id
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert invocation.replay_safe is True
+    assert invocation.result_message_id == stored[2].message.id
     assert runtime_store.get_run(state.run_id) == result.state
 
 
@@ -816,10 +833,157 @@ async def test_persistent_tool_error_saves_failed_tool_event(persistent_stores) 
 
     assert result.state.status == RunStatus.COMPLETED
     assert stored[2].message.is_error is True
+    assert result.state.tool_result_count == 1
     assert [event.type for event in events] == [
         RuntimeEventType.RUN_STARTED,
-        RuntimeEventType.TOOL_CALL_STARTED,
         RuntimeEventType.TOOL_CALL_FAILED,
         RuntimeEventType.RUN_COMPLETED,
     ]
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.FAILED
+    assert invocation.started_at is None
     assert events[2].data.error_code == "tool_not_found"
+
+
+@pytest.mark.asyncio
+async def test_persistent_cancellation_during_tool_keeps_ambiguous_invocation_executing(
+    persistent_stores,
+) -> None:
+    runtime_store, event_store = persistent_stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    started = asyncio.Event()
+    side_effects: list[str] = []
+
+    async def write_file(arguments):
+        side_effects.append("write_started")
+        started.set()
+        await asyncio.Event().wait()
+        return "写入完成"
+
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(
+                None,
+                finish_reason=FinishReason.TOOL_CALLS,
+                tool_calls=(call,),
+            ),
+        ],
+        tools=(make_tool("filesystem.write_file"),),
+        handlers={"filesystem.write_file": write_file},
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+    task = asyncio.create_task(runtime.run(state, [user_message()]))
+
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stored_state = runtime_store.get_run(state.run_id)
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    events = event_store.list_events(state.run_id)
+
+    assert side_effects == ["write_started"]
+    assert stored_state.status == RunStatus.INTERRUPTED
+    assert stored_state.tool_call_count == 1
+    assert stored_state.tool_result_count == 0
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.EXECUTING
+    assert invocation.replay_safe is False
+    assert invocation.result is None
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.RUN_INTERRUPTED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_persistent_batch_commits_each_result_before_starting_next_tool(
+    persistent_stores,
+) -> None:
+    runtime_store, event_store = persistent_stores
+    first_call = ToolCall(
+        name="filesystem.read_file",
+        arguments={"path": "first.txt"},
+    )
+    second_call = ToolCall(
+        name="filesystem.read_file",
+        arguments={"path": "second.txt"},
+    )
+    second_started = asyncio.Event()
+    calls_seen: list[str] = []
+
+    async def read_file(arguments):
+        path = arguments["path"]
+        calls_seen.append(path)
+        if path == "second.txt":
+            second_started.set()
+            await asyncio.Event().wait()
+        return "first result"
+
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(
+                None,
+                finish_reason=FinishReason.TOOL_CALLS,
+                tool_calls=(first_call, second_call),
+            ),
+        ],
+        tools=(make_tool(),),
+        handlers={"filesystem.read_file": read_file},
+        runtime_store=runtime_store,
+    )
+    state = make_state()
+    task = asyncio.create_task(runtime.run(state, [user_message()]))
+
+    await second_started.wait()
+    first_invocation = runtime_store.get_tool_invocation(state.run_id, first_call.id)
+    second_invocation = runtime_store.get_tool_invocation(state.run_id, second_call.id)
+    stored_before_cancel = runtime_store.list_messages(
+        state.session_id,
+        run_id=state.run_id,
+    )
+    invocation_order = runtime_store.list_tool_invocations(state.run_id)
+    assert [item.tool_call_id for item in invocation_order] == [
+        first_call.id,
+        second_call.id,
+    ]
+    assert [item.call_index for item in invocation_order] == [0, 1]
+    assert first_invocation is not None
+    assert first_invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert second_invocation is not None
+    assert second_invocation.status == ToolInvocationStatus.EXECUTING
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    stored_state = runtime_store.get_run(state.run_id)
+    events = event_store.list_events(state.run_id)
+    first_invocation = runtime_store.get_tool_invocation(state.run_id, first_call.id)
+    second_invocation = runtime_store.get_tool_invocation(state.run_id, second_call.id)
+
+    assert first_invocation is not None
+    assert second_invocation is not None
+    assert calls_seen == ["first.txt", "second.txt"]
+    assert stored_state.status == RunStatus.INTERRUPTED
+    assert stored_state.tool_call_count == 2
+    assert stored_state.tool_result_count == 1
+    assert [item.message.role for item in stored_before_cancel] == [
+        MessageRole.USER,
+        MessageRole.ASSISTANT,
+        MessageRole.TOOL,
+    ]
+    assert first_invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert first_invocation.result.content == "first result"
+    assert second_invocation.status == ToolInvocationStatus.EXECUTING
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.RUN_INTERRUPTED,
+    ]

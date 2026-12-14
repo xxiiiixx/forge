@@ -299,3 +299,41 @@ def test_registry_schemas_are_compatible_with_model_adapter_tool_input() -> None
     schemas: tuple[ToolSchema, ...] = ToolRegistry([make_tool()]).schemas()
 
     assert schemas[0]["name"] == "filesystem.read_file"
+
+
+def test_tool_definition_replay_safe_defaults_to_false() -> None:
+    assert make_tool(read_only=True).replay_safe is False
+
+
+def test_tool_definition_can_explicitly_declare_replay_safe() -> None:
+    tool = ToolDefinition(
+        name="filesystem.read_file",
+        description="读取工作区文件",
+        parameters={"type": "object"},
+        replay_safe=True,
+    )
+
+    assert tool.replay_safe is True
+
+
+def test_tool_definition_requires_boolean_replay_safe() -> None:
+    with pytest.raises(ValidationError):
+        ToolDefinition(
+            name="example.tool",
+            description="示例工具",
+            parameters={"type": "object"},
+            replay_safe=1,
+        )
+
+
+def test_registry_does_not_expose_replay_policy_to_model() -> None:
+    tool = ToolDefinition(
+        name="filesystem.read_file",
+        description="读取工作区文件",
+        parameters={"type": "object"},
+        replay_safe=True,
+    )
+    schema = ToolRegistry([tool]).schemas()[0]
+
+    assert "replay_safe" not in schema
+    assert "read_only" not in schema
