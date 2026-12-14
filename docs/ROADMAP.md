@@ -28,7 +28,7 @@
 
 ## 阶段 2：编程工具与权限策略
 
-- [x] 实现进程内 WorkspaceRegistry：用户显式登记已存在目录，保存规范化根路径并拒绝重复根目录/名称。
+- [x] 实现 WorkspaceRegistry：支持进程内登记及按可信 owner_id 持久化登记，用户显式授权已存在目录，保存规范化根路径并拒绝重复根目录/名称。
 - [x] 实现 WorkspacePathResolver：拒绝 POSIX/Windows 绝对路径、路径遍历、Windows ADS 冒号和符号链接越界。
 - [x] 实现 WorkspaceFileReader：通过目录文件描述符逐级打开路径，使用 O_NOFOLLOW、lstat/fstat 身份核对，拒绝符号链接和特殊文件，并限制读取字节数；不支持安全打开的平台直接拒绝。
 - [x] 将 WorkspaceFileReader 接入 ToolDispatcher，提供 `workspace.read_file` UTF-8 只读工具；工作区 ID 与相对路径均经 JSON Schema 和读取器双重校验，授权仍由 ToolDispatcher 策略回调决定。
@@ -37,7 +37,7 @@
 - [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
 - [x] 实现严格单文件 Unified Diff 补丁应用：要求目标路径、原文件 SHA-256 和逐行上下文完全匹配；拒绝模糊应用、新增/删除/重命名/二进制/模式变更；通过 WorkspaceFileWriter 原子发布，并经 ToolDispatcher 权限策略控制。
 - [x] 为 `workspace.read_file` 增加可选元数据输出，提供补丁应用所需的原文件 SHA-256，同时保持默认纯文本返回兼容。
-- [x] 为 WorkspaceRegistry 增加可选 SQLite 持久化：以可信 owner_id 隔离工作区，重启后恢复登记；注销采用软删除并保留历史，旧 Registry 在访问时重新检查活动状态。\n- [ ] 多文件补丁事务。
+- [ ] 多文件补丁事务。
 - [x] 增加 `workspace.review_changes`：生成不可变内存快照，汇总 Git 状态、暂存/未暂存行数、Git blob OID、工作区文件 SHA-256 和确定性风险标记。
 - [x] 增加 `workspace.verify_changes`：重新审查并比较快照摘要；敏感文件、冲突、submodule、超大或不可安全读取文件均 fail closed。
 - [x] 将变更审查快照写入 SQLiteRuntimeStore schema v6 追加式审计账本，并与 executing 工具调用的 run_id/tool_call_id 关联；验证结果独立追加，更新/删除由 SQLite 触发器拒绝，崩溃重放返回原记录。
@@ -62,6 +62,7 @@
 
 - [x] SQLiteEventStore 数据表、独立 schema 迁移和事件顺序持久化。
 - [x] SQLiteRuntimeStore 数据表和独立 schema 迁移。
+- [x] 将 WorkspaceRegistry 的 owner-scoped 持久化登记接入 RuntimeStore schema v7：重启后恢复当前主体的登记，软注销保留历史，旧 Registry 在 get/access 时重新验证活动状态。
 - [x] RunState 持久化及 revision compare-and-swap 并发保护。
 - [x] 会话消息顺序分配、游标分页和幂等追加。
 - [x] 在同一 SQLite 事务中原子提交 RunState、消息、RuntimeEvent 和 Outbox。
