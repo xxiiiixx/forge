@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
@@ -631,6 +632,8 @@ class WorkspaceRegistrationRecord(ImmutableModel):
         """拒绝空路径和 NUL；根路径由 WorkspaceRegistry 预先规范化。"""
         if not value.strip() or "\\x00" in value:
             raise ValueError("root_path 必须是非空且不含 NUL 的路径")
+        if not Path(value).is_absolute():
+            raise ValueError("root_path 必须是绝对路径")
         return value
 
     @field_validator("registered_at", "unregistered_at")
@@ -1882,6 +1885,9 @@ class SQLiteRuntimeStore:
         """追加工作区登记；唯一约束按 owner_id 隔离名称和根路径。"""
         if not isinstance(record, WorkspaceRegistrationRecord):
             raise TypeError("record 必须是 WorkspaceRegistrationRecord 实例")
+        # 即使调用方通过 model_construct 创建实例，也必须在仓储边界重新校验。
+        record = WorkspaceRegistrationRecord.model_validate(record.model_dump())
+        self._validate_workspace_owner_id(record.owner_id)
         if record.unregistered_at is not None:
             raise ValueError("新工作区登记不能带有 unregistered_at")
 
