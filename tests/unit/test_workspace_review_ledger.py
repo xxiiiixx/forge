@@ -202,8 +202,8 @@ async def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
 
     (root / "README.md").write_text("changed after first review\n", encoding="utf-8")
     changed_replay, = await asyncio_dispatch(dispatcher, state, call)
-    assert changed_replay.error is not None
-    assert changed_replay.error.code == "tool_execution_failed"
+    assert changed_replay.error is None
+    assert changed_replay.content == first.content
     assert store.get_workspace_change_review(stored.review_id) == stored
 
     with event_store.transaction() as connection:
@@ -271,8 +271,8 @@ async def test_verification_tool_persists_result_and_replay_is_idempotent(
 
     (root / "README.md").write_text("changed again after verification\n", encoding="utf-8")
     changed_replay, = await asyncio_dispatch(dispatcher, verify_state, verify_call)
-    assert changed_replay.error is not None
-    assert changed_replay.error.code == "tool_execution_failed"
+    assert changed_replay.error is None
+    assert changed_replay.content == first.content
     assert store.list_workspace_change_review_verifications(
         UUID(review_data["review_id"])
     )[0] == verifications[0]
