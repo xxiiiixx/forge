@@ -25,9 +25,9 @@ from forge.events import (
     ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
+from forge.models.approval import PermissionRequestBinding
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
-from forge.models.approval import PermissionRequestBinding
 from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
 
@@ -1766,7 +1766,9 @@ class SQLiteRuntimeStore:
                     raise ToolApprovalConflictError("当前工具调用没有可消费的审批请求")
             else:
                 if approval_id is None or approval_binding is None:
-                    raise ToolApprovalConflictError("该工具调用存在审批请求，执行前必须提供审批凭据")
+                    raise ToolApprovalConflictError(
+                        "该工具调用存在审批请求，执行前必须提供审批凭据"
+                    )
                 approval = self._stored_tool_approval(approval_row)
                 if approval.approval_id != approval_id:
                     raise ToolApprovalConflictError("审批 ID 与当前工具调用的审批请求不一致")
@@ -2346,12 +2348,16 @@ class SQLiteRuntimeStore:
             len(approval_required_events) != len(approval_items)
             or set(approval_required_events) != set(approval_ids)
         ):
-            raise ToolApprovalConflictError("审批请求草稿必须与 tool.approval_required 事件一一对应")
+            raise ToolApprovalConflictError(
+                "审批请求草稿必须与 tool.approval_required 事件一一对应"
+            )
         if (
             len(approval_resolved_events) != len(approval_resolution_items)
             or set(approval_resolved_events) != set(resolution_ids)
         ):
-            raise ToolApprovalConflictError("审批决策草稿必须与 tool.approval_resolved 事件一一对应")
+            raise ToolApprovalConflictError(
+                "审批决策草稿必须与 tool.approval_resolved 事件一一对应"
+            )
         for draft in approval_items:
             event_data = approval_required_events[draft.approval_id]
             if (
