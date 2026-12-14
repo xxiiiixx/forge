@@ -103,7 +103,7 @@ Python 核心模块负责：
 | 模块 | 当前实现与目标职责 | 当前未覆盖的边界 |
 |---|---|---|
 | AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing | 需要宿主应用启动 WorkerLeaseReaper；未实现人工对账、审批和 SSE 发布 |
-| WorkerLeaseReaper | 已实现 | `src/forge/runtime/worker.py`；周期检测租约过期并原子回收 running 任务 | 后台循环需由宿主应用启动与停止 |
+| WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 后台循环需由宿主应用启动与停止 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
 | ToolDispatcher | 已实现参数 Schema 校验、allow/deny 授权回调、超时、输出限制、只读工具并发及执行开始钩子 | 无内置工具、审批暂停流程或隔离执行后端；重放安全由工具实现者显式声明 |
