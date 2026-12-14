@@ -227,7 +227,7 @@ class RecoveryPlanner:
                 )
             if any(
                 current.sequence != previous.sequence + 1
-                for previous, current in zip(ordered_session, ordered_session[1:])
+                for previous, current in zip(ordered_session, ordered_session[1:], strict=False)
             ):
                 checkpoint_issue(
                     "session_message_sequence_gap",
