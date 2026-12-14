@@ -651,8 +651,7 @@ def test_manual_reconciliation_can_record_confirmed_failure(tmp_path) -> None:
     event_store.close()
 
 
-@pytest.mark.asyncio
-async def test_manual_reconciliation_rejects_mismatched_or_unsafe_results(tmp_path) -> None:
+def test_manual_reconciliation_rejects_mismatched_or_unsafe_results(tmp_path) -> None:
     database = tmp_path / "manual-invalid-reconciliation.db"
     event_store, store = reopen_store(database)
     call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
@@ -676,7 +675,7 @@ async def test_manual_reconciliation_rejects_mismatched_or_unsafe_results(tmp_pa
             resolution=ToolReconciliationResolution.SUCCEEDED,
             result=wrong_result,
         )
-    with pytest.raises(ValueError, match="必须提供 ToolResult"):
+    with pytest.raises(TypeError, match="必须提供 ToolResult"):
         coordinator.reconcile_tool_call(
             interrupted.run_id,
             call.id,
