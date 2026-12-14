@@ -231,3 +231,11 @@ def test_sandbox_import_without_cli():
         check=True,
         timeout=15,
     )
+
+
+async def test_benchmark_acceptance(image):
+    from forge.benchmark import evaluate
+
+    report = await evaluate(20000, docker=True)
+    assert report["summary"]["test_rate"] == 1, report["cases"]
+    assert report["summary"]["task_rate"] == 1

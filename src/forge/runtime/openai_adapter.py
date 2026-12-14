@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 
 import httpx
 
+from forge.context.budget import ContextOverflow, ContextStats, build_request
 from forge.models import FinishReason, Message, ModelResponse, TokenUsage, ToolCall
 from forge.runtime.model_adapter import ModelAdapterError, ToolSchema
 
@@ -83,10 +84,16 @@ class OpenAIAdapter:
         *,
         system: str = "",
         retries: int = 2,
+        context_tokens: int = 65536,
+        retrieve: Callable[[str], str] | None = None,
+        on_context: Callable[[ContextStats], None] | None = None,
         on_call: Callable[[ToolCall], None] | None = None,
     ):
         if not 0 <= retries <= 5 or not model.strip():
             raise ValueError("模型名称或重试次数无效")
+        self.context_tokens = context_tokens
+        self.retrieve = retrieve
+        self.on_context = on_context
         self.client = client
         self.model = model
         self.system = system
@@ -109,6 +116,13 @@ class OpenAIAdapter:
                     {"type": "function", "function": {**tool, "name": name}}
                     for name, tool in zip(names, tools, strict=True)
                 ]
+            project = ""
+            if self.retrieve:
+                query = next(m.content for m in reversed(messages) if m.role == "user")
+                project = await asyncio.to_thread(self.retrieve, query)
+            body, stats = build_request(body, self.context_tokens, project)
+            if self.on_context:
+                self.on_context(stats)
             for attempt in range(self.retries + 1):
                 try:
                     response = await self.client.post("chat/completions", json=body)
@@ -123,6 +137,10 @@ class OpenAIAdapter:
                         raise
                 await asyncio.sleep(0.5 * 2**attempt)
             parsed = _parse(response.json(), names)
+        except ContextOverflow as exc:
+            raise ModelAdapterError(str(exc)) from None
+        except (OSError, RuntimeError, StopIteration):
+            raise ModelAdapterError("项目上下文不可用") from None
         except httpx.HTTPStatusError as exc:
             raise ModelAdapterError(f"模型 HTTP {exc.response.status_code}") from None
         except httpx.HTTPError:
