@@ -285,6 +285,29 @@ def test_review_verification_fails_closed_for_incomplete_evidence(review_workspa
     assert current_incomplete.reason == "current_review_not_verifiable"
 
 
+def test_review_coalesces_staged_delete_and_untracked_recreation(review_workspace) -> None:
+    root, registry, workspace, inspector, git = review_workspace
+    (root / "replace-me.txt").unlink()
+    git("add", "-u", "replace-me.txt")
+    (root / "replace-me.txt").write_text("replacement content\n", encoding="utf-8")
+
+    result = make_reviewer(registry, inspector).review(workspace.workspace_id)
+
+    replacements = [item for item in result.files if item.path == "replace-me.txt"]
+    assert len(replacements) == 1
+    replacement = replacements[0]
+    assert replacement.change_type == "replaced"
+    assert replacement.staged is True
+    assert replacement.unstaged is True
+    assert replacement.hash_state == "hashed"
+    assert replacement.head_blob_oid is not None
+    assert replacement.index_blob_oid is None
+    assert "deleted_file" in replacement.risk_flags
+    assert "untracked_file" in replacement.risk_flags
+    assert result.untracked_files == 1
+    assert result.verification_ready is True
+
+
 def test_review_marks_merge_conflicts_unverifiable(review_workspace) -> None:
     root, registry, workspace, inspector, git = review_workspace
     (root / "conflict.txt").write_text("base\n", encoding="utf-8")
