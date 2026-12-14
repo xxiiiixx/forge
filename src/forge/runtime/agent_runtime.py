@@ -211,7 +211,11 @@ class AgentRuntime:
             raise
         else:
             if result.state.status != RunStatus.RUNNING:
-                self._runtime_store.release_run_lease(state.run_id, run_lease.lease_token)
+                self._runtime_store.release_run_lease(
+                    state.run_id,
+                    run_lease.lease_token,
+                    now=self._now(),
+                )
             return result
         finally:
             heartbeat_task.cancel()
@@ -276,7 +280,11 @@ class AgentRuntime:
         try:
             state = self._runtime_store.get_run(run_id)
             if state is not None and state.status != RunStatus.RUNNING:
-                self._runtime_store.release_run_lease(run_id, lease_token)
+                self._runtime_store.release_run_lease(
+                    run_id,
+                    lease_token,
+                    now=self._now(),
+                )
         except Exception:
             # 数据库不可用或租约已被回收时，保留现状并允许租约自然过期。
             return
