@@ -1,9 +1,12 @@
 """已授权工作区登记与路径边界工具。"""
 
 from forge.workspaces.file_access import (
+    WorkspaceCodeSearcher,
     WorkspaceFileDecodeError,
     WorkspaceFileReader,
     WorkspaceFileTooLargeError,
+    WorkspaceSearchMatch,
+    WorkspaceSearchResult,
     WorkspaceSpecialFileError,
 )
 from forge.workspaces.registry import (
@@ -20,12 +23,20 @@ from forge.workspaces.registry import (
     WorkspaceSecureOpenUnavailableError,
 )
 from forge.workspaces.tools import (
+    WORKSPACE_SEARCH,
+    WORKSPACE_SEARCH_DEFINITION,
     WORKSPACE_READ_FILE,
     WORKSPACE_READ_FILE_DEFINITION,
     create_workspace_read_handlers,
+    create_workspace_search_handlers,
 )
 
 __all__ = [
+    "WORKSPACE_SEARCH",
+    "WORKSPACE_SEARCH_DEFINITION",
+    "WorkspaceCodeSearcher",
+    "WorkspaceSearchMatch",
+    "WorkspaceSearchResult",
     "WORKSPACE_READ_FILE",
     "WORKSPACE_READ_FILE_DEFINITION",
     "Workspace",
@@ -44,4 +55,5 @@ __all__ = [
     "WorkspaceSecureOpenUnavailableError",
     "WorkspaceSpecialFileError",
     "create_workspace_read_handlers",
+    "create_workspace_search_handlers",
 ]
