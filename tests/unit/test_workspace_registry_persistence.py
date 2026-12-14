@@ -8,7 +8,6 @@ from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
 from forge.workspaces import (
     WorkspaceConflictError,
     WorkspaceNotFoundError,
-    WorkspaceRegistrationError,
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
 )
@@ -103,7 +102,7 @@ def test_unregister_is_persisted_and_revokes_other_registry_instances(tmp_path) 
         with pytest.raises(WorkspaceNotFoundError):
             second.resolve_path(workspace.workspace_id, "README.md")
 
-        records = first._runtime_store.list_workspace_registrations(
+        records = SQLiteRuntimeStore(first_event_store).list_workspace_registrations(
             "alice",
             include_unregistered=True,
         )
