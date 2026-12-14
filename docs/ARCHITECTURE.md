@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、PermissionEngine 与 ToolDispatcher 集成、SQLite EventStore / RuntimeStore 及审批持久化原语、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析；WorkspaceFileReader 已使用 dirfd/O_NOFOLLOW 提供有字节数限制的只读普通文件访问；`workspace.read_file` 已接入 ToolDispatcher，执行仍受注入的授权策略和工具输出上限约束。受限只读代码搜索已通过 `workspace.search` 接入；工作区持久化和文件写入尚未实现。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、真实模型供应商、上下文引擎、完整工作区管理、宿主审批身份认证、审批 UI/API、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、PermissionEngine 与 ToolDispatcher 集成、SQLite EventStore / RuntimeStore 及审批持久化原语、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析；WorkspaceFileReader 已使用 dirfd/O_NOFOLLOW 提供有字节数限制的只读普通文件访问；`workspace.read_file` 已接入 ToolDispatcher，执行仍受注入的授权策略和工具输出上限约束。受限只读代码搜索已通过 `workspace.search` 接入；工作区持久化和文件写入尚未实现。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、审批 UI/API、真实模型供应商、上下文引擎、完整工作区管理、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
