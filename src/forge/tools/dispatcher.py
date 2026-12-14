@@ -249,11 +249,15 @@ class ToolDispatcher:
                         "approval_binding_mismatch",
                         "审批绑定与当前工具调用或权限策略不一致",
                     )
-            elif approved_binding is not None:
+            elif approved_binding is not None and (
+                approved_binding.run_id != state.run_id
+                or approved_binding.tool_call_id != call.id
+                or approved_binding.tool_name != call.name
+            ):
                 return self._error(
                     call,
-                    "approval_binding_unexpected",
-                    "当前工具调用不需要审批，拒绝使用额外审批凭据",
+                    "approval_binding_mismatch",
+                    "审批凭据与当前工具调用不匹配",
                 )
         elif approved_binding is not None:
             return self._error(
