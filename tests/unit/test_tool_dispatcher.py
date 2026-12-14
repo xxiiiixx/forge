@@ -8,6 +8,7 @@ import pytest
 
 from forge.models import RunBudget, RunState, RunStatus, ToolCall
 from forge.runtime import StopController, StopRequested
+from forge.security import PermissionAction, PermissionEngine, PermissionPolicy, PermissionRule
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
@@ -86,14 +87,199 @@ def make_dispatcher(
     *,
     authorizer=allow_all,
     timeout: float = 1.0,
+    permission_engine: PermissionEngine | None = None,
 ) -> ToolDispatcher:
     return ToolDispatcher(
         ToolRegistry(tools),
         handlers,
         authorizer=authorizer,
+        permission_engine=permission_engine,
         stop_controller=fixed_stop_controller(),
         tool_timeout_seconds=timeout,
     )
+
+
+def make_permission_engine(action: PermissionAction) -> PermissionEngine:
+    """创建只针对测试工具名的显式权限策略。"""
+    return PermissionEngine(
+        PermissionPolicy(
+            rules=(
+                PermissionRule(
+                    tool_name="filesystem.read_file",
+                    action=action,
+                    reason=f"测试策略：{action.value}",
+                ),
+            )
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_allows_execution_without_legacy_authorizer() -> None:
+    async def handler(arguments):
+        return "allowed"
+
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=make_permission_engine(PermissionAction.ALLOW),
+    )
+
+    result, = await dispatcher.dispatch(running_state(), [make_call()])
+
+    assert result.error is None
+    assert result.content == "allowed"
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_deny_prevents_handler_execution() -> None:
+    handler_called = False
+
+    async def handler(arguments):
+        nonlocal handler_called
+        handler_called = True
+        return "must not execute"
+
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=make_permission_engine(PermissionAction.DENY),
+    )
+
+    result, = await dispatcher.dispatch(running_state(), [make_call()])
+
+    assert result.error is not None
+    assert result.error.code == "permission_denied"
+    assert result.error.message == "测试策略：deny"
+    assert handler_called is False
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_requires_approval_before_handler_execution() -> None:
+    handler_called = False
+
+    async def handler(arguments):
+        nonlocal handler_called
+        handler_called = True
+        return "must wait"
+
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=make_permission_engine(PermissionAction.REQUIRE_APPROVAL),
+    )
+
+    result, = await dispatcher.dispatch(running_state(), [make_call()])
+
+    assert result.error is not None
+    assert result.error.code == "approval_required"
+    assert handler_called is False
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_accepts_only_matching_approval_binding() -> None:
+    async def handler(arguments):
+        return "approved"
+
+    state = running_state()
+    call = make_call()
+    engine = make_permission_engine(PermissionAction.REQUIRE_APPROVAL)
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=engine,
+    )
+    decision = dispatcher.evaluate_permission(state, call)
+    assert decision is not None
+    assert decision.approval_binding is not None
+
+    result, = await dispatcher.dispatch(
+        state,
+        [call],
+        approved_permissions={call.id: decision.approval_binding},
+    )
+
+    assert result.error is None
+    assert result.content == "approved"
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_rejects_approval_binding_for_changed_arguments() -> None:
+    handler_called = False
+
+    async def handler(arguments):
+        nonlocal handler_called
+        handler_called = True
+        return "must not execute"
+
+    state = running_state()
+    original_call = make_call(arguments={"path": "README.md"})
+    changed_call = make_call(arguments={"path": "secrets.txt"})
+    engine = make_permission_engine(PermissionAction.REQUIRE_APPROVAL)
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=engine,
+    )
+    original_decision = dispatcher.evaluate_permission(state, original_call)
+    assert original_decision is not None
+    assert original_decision.approval_binding is not None
+
+    result, = await dispatcher.dispatch(
+        state,
+        [changed_call],
+        approved_permissions={changed_call.id: original_decision.approval_binding},
+    )
+
+    assert result.error is not None
+    assert result.error.code == "approval_binding_mismatch"
+    assert handler_called is False
+
+
+@pytest.mark.asyncio
+async def test_permission_engine_rejects_approval_binding_when_policy_allows() -> None:
+    async def handler(arguments):
+        return "must not use approval"
+
+    state = running_state()
+    call = make_call()
+    engine = make_permission_engine(PermissionAction.ALLOW)
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {"filesystem.read_file": handler},
+        authorizer=None,
+        permission_engine=engine,
+    )
+    require_engine = make_permission_engine(PermissionAction.REQUIRE_APPROVAL)
+    binding = require_engine.evaluate(state, make_tool(), call).approval_binding
+    assert binding is not None
+
+    result, = await dispatcher.dispatch(
+        state,
+        [call],
+        approved_permissions={call.id: binding},
+    )
+
+    assert result.error is not None
+    assert result.error.code == "approval_binding_unexpected"
+
+
+def test_dispatcher_exposes_permission_engine_for_runtime_coordination() -> None:
+    engine = make_permission_engine(PermissionAction.ALLOW)
+    dispatcher = make_dispatcher(
+        [make_tool()],
+        {},
+        authorizer=None,
+        permission_engine=engine,
+    )
+
+    assert dispatcher.permission_engine is engine
+    assert dispatcher.evaluate_permission(running_state(), make_call()).action == PermissionAction.ALLOW
 
 
 @pytest.mark.asyncio
