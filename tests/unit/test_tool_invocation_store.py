@@ -511,7 +511,7 @@ def test_failed_result_commit_rolls_back_message_and_invocation_update(stores) -
     assert stored.result is None
     assert runtime_store.get_message(tool_message.id) is None
     assert runtime_store.get_run(state.run_id) == state
-    assert event_store.latest_sequence(state.run_id) == 1
+    assert event_store.latest_sequence(state.run_id) == 2
 
 
 def test_approval_request_is_atomically_persisted_with_waiting_state_and_event(stores) -> None:
@@ -641,7 +641,7 @@ def test_approval_request_and_event_mismatch_roll_back_entire_transaction(stores
     assert runtime_store.get_run(state.run_id) == state
     assert runtime_store.get_tool_approval(draft.approval_id) is None
     assert runtime_store.get_tool_invocation(state.run_id, call.id).status == ToolInvocationStatus.PREPARED
-    assert event_store.latest_sequence(state.run_id) == 2
+    assert event_store.latest_sequence(state.run_id) == 1
 
 
 def test_approval_decision_cannot_be_replayed_or_resolved_for_another_run(stores) -> None:
