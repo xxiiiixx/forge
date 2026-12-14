@@ -1,0 +1,136 @@
+"""安全工作区文件读取器测试。"""
+
+import os
+
+import pytest
+
+from forge.workspaces import (
+    WorkspaceFileDecodeError,
+    WorkspaceFileNotFoundError,
+    WorkspaceFileReader,
+    WorkspaceFileTooLargeError,
+    WorkspacePathError,
+    WorkspaceRegistry,
+    WorkspaceRootUnavailableError,
+    WorkspaceSpecialFileError,
+)
+
+
+def make_reader(root, *, max_read_bytes: int = 1024):
+    root.mkdir()
+    registry = WorkspaceRegistry()
+    workspace = registry.register(root, name="reader-test")
+    return registry, workspace, WorkspaceFileReader(
+        registry,
+        max_read_bytes=max_read_bytes,
+    )
+
+
+def test_reader_reads_bytes_and_utf8_text_from_registered_workspace(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry, workspace, reader = make_reader(root)
+    (root / "hello.txt").write_text("你好，Forge", encoding="utf-8")
+    (root / "binary.bin").write_bytes(b"\x00\x01\xff")
+
+    assert reader.read_text(workspace.workspace_id, "hello.txt") == "你好，Forge"
+    assert reader.read_bytes(workspace.workspace_id, "binary.bin") == b"\x00\x01\xff"
+    assert reader.max_read_bytes == 1024
+    assert registry.get(workspace.workspace_id) == workspace
+
+
+def test_reader_rejects_symlink_files_and_directories(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry, workspace, reader = make_reader(root)
+    target = root / "real"
+    target.mkdir()
+    (target / "file.txt").write_text("content", encoding="utf-8")
+    file_link = root / "file-link"
+    directory_link = root / "directory-link"
+    try:
+        file_link.symlink_to(target / "file.txt")
+        directory_link.symlink_to(target, target_is_directory=True)
+    except (NotImplementedError, OSError) as error:
+        pytest.skip(f"当前环境不支持符号链接：{error}")
+
+    with pytest.raises(WorkspacePathError):
+        reader.read_bytes(workspace.workspace_id, "file-link")
+    with pytest.raises(WorkspacePathError):
+        reader.read_bytes(workspace.workspace_id, "directory-link/file.txt")
+    assert registry.get(workspace.workspace_id) == workspace
+
+
+def test_reader_rejects_fifo_without_blocking(tmp_path) -> None:
+    root = tmp_path / "project"
+    _, workspace, reader = make_reader(root)
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("当前平台不支持 FIFO")
+
+    os.mkfifo(root / "named-pipe")
+
+    with pytest.raises(WorkspaceSpecialFileError):
+        reader.read_bytes(workspace.workspace_id, "named-pipe")
+
+
+def test_reader_rejects_directories_and_missing_files(tmp_path) -> None:
+    root = tmp_path / "project"
+    _, workspace, reader = make_reader(root)
+    (root / "folder").mkdir()
+
+    with pytest.raises(WorkspaceSpecialFileError):
+        reader.read_bytes(workspace.workspace_id, "folder")
+    with pytest.raises(WorkspaceFileNotFoundError):
+        reader.read_bytes(workspace.workspace_id, "missing.txt")
+
+
+def test_reader_enforces_byte_limit_before_and_during_read(tmp_path) -> None:
+    root = tmp_path / "project"
+    _, workspace, reader = make_reader(root, max_read_bytes=4)
+    (root / "large.txt").write_bytes(b"12345")
+    (root / "small.txt").write_bytes(b"1234")
+
+    with pytest.raises(WorkspaceFileTooLargeError):
+        reader.read_bytes(workspace.workspace_id, "large.txt")
+    assert reader.read_bytes(workspace.workspace_id, "small.txt") == b"1234"
+
+
+def test_reader_rejects_invalid_text_encoding(tmp_path) -> None:
+    root = tmp_path / "project"
+    _, workspace, reader = make_reader(root)
+    (root / "invalid.txt").write_bytes(b"\xff\xfe")
+
+    with pytest.raises(WorkspaceFileDecodeError):
+        reader.read_text(workspace.workspace_id, "invalid.txt")
+    with pytest.raises(ValueError, match="不支持"):
+        reader.read_text(workspace.workspace_id, "invalid.txt", encoding="not-a-codec")
+
+
+def test_reader_rejects_workspace_root_replaced_after_registration(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry, workspace, reader = make_reader(root)
+    (root / "authorized.txt").write_text("old", encoding="utf-8")
+    original = tmp_path / "original-project"
+    root.rename(original)
+    root.mkdir()
+    (root / "unauthorized.txt").write_text("new", encoding="utf-8")
+
+    with pytest.raises(WorkspaceRootUnavailableError):
+        reader.read_bytes(workspace.workspace_id, "unauthorized.txt")
+    assert registry.get(workspace.workspace_id) == workspace
+
+
+def test_reader_requires_registered_workspace_and_valid_configuration(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry, workspace, _ = make_reader(root)
+
+    with pytest.raises(ValueError):
+        WorkspaceFileReader(registry, max_read_bytes=0)
+    with pytest.raises(ValueError):
+        WorkspaceFileReader(registry, max_read_bytes=True)
+    with pytest.raises(Exception):
+        WorkspaceFileReader(registry).read_bytes(
+            workspace.workspace_id,
+            "../outside.txt",
+        )
+    registry.unregister(workspace.workspace_id)
+    with pytest.raises(Exception):
+        WorkspaceFileReader(registry).read_bytes(workspace.workspace_id, "file.txt")
