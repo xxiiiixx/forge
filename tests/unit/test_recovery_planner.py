@@ -197,6 +197,20 @@ def test_prepared_invocation_can_be_executed_after_recovery() -> None:
     assert plan.issues == ()
 
 
+def test_reconciled_not_executed_invocation_can_be_executed_after_recovery() -> None:
+    state, messages, invocation = make_snapshot(
+        ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
+        replay_safe=False,
+    )
+
+    plan = make_planner().plan(state, messages, (invocation,))
+
+    assert plan.can_resume is True
+    assert plan.requires_manual_review is False
+    assert plan.actions[0].kind == RecoveryActionKind.EXECUTE
+    assert "人工核实" in plan.actions[0].reason
+
+
 def test_replay_safe_executing_invocation_can_be_replayed() -> None:
     state, messages, invocation = make_snapshot(
         ToolInvocationStatus.EXECUTING,
