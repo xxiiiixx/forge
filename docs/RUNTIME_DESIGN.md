@@ -128,7 +128,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 - 调用方必须注入 `reconciliation_authorizer`；未配置授权策略时默认拒绝。宿主应用必须把 reviewer_id 绑定到已认证操作者，不能信任用户自行填写的身份。
 - `confirmed_not_executed` 将调用标记为 `not_executed`，保留开始/核对时间与审计事件；恢复计划随后允许首次执行。
 - `confirmed_succeeded` / `confirmed_failed` 必须提供与原始 ToolCall 匹配的 ToolResult；工具结果消息、调用终态、RunState 计数、审计事件和 Outbox 在同一事务中提交，恢复时复用结果而不再次执行工具。
-- `TOOL_CALL_RECONCILED` 事件记录 reviewer_id、evidence_summary、核对结论及结果消息引用。当前只提供 Runtime 服务与持久化原语，尚无人工对账 UI、API 身份认证或 PermissionEngine。
+- `TOOL_CALL_RECONCILED` 事件记录 reviewer_id、evidence_summary、核对结论及结果消息引用。当前只提供 Runtime 服务与持久化原语，尚无人工对账 UI 或 API 身份认证；独立 PermissionEngine 已有第一版策略评估器，但尚未接入审批执行链。
 
 第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
 
@@ -686,4 +686,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务和 Worker 租约 fencing。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 尚未接入 ToolDispatcher/AgentRuntime，审批持久化与暂停/恢复、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
