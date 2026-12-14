@@ -616,8 +616,7 @@ async def test_manual_reconciliation_records_confirmed_result_without_reexecutio
     event_store.close()
 
 
-@pytest.mark.asyncio
-async def test_manual_reconciliation_can_record_confirmed_failure(tmp_path) -> None:
+def test_manual_reconciliation_can_record_confirmed_failure(tmp_path) -> None:
     database = tmp_path / "manual-failed-reconciliation.db"
     event_store, store = reopen_store(database)
     call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
