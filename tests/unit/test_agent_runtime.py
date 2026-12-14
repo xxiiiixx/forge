@@ -1201,7 +1201,7 @@ async def test_multiple_approvals_hold_the_whole_batch_until_every_decision(
     # 对同一审批重复提交相同决定是幂等的，不会移除第二个待审批项。
     repeated = await runtime.resolve_tool_approval(
         state.run_id,
-        approvals[0].approval_id,
+        approvals_by_call[calls[0].id].approval_id,
         approved=True,
         reviewer_id="authenticated-user-1",
     )
