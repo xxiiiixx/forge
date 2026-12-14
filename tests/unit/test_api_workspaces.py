@@ -6,6 +6,7 @@ from uuid import UUID
 import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
+from pydantic import ValidationError
 
 from forge.api import (
     ForgeApiSettings,
@@ -13,7 +14,7 @@ from forge.api import (
     create_app,
 )
 from forge.api.workspaces import create_workspace_router
-from forge.persistence import SQLiteRuntimeStore
+from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
 from forge.workspaces import WorkspaceRegistry
 
 
@@ -109,6 +110,36 @@ async def test_workspace_provider_must_bind_registry_to_authenticated_owner_and_
             await route.endpoint(request=make_request(app, "/workspaces"))
 
     assert error.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_workspace_provider_must_use_the_application_runtime_store(tmp_path) -> None:
+    other_stores: list[SQLiteEventStore] = []
+
+    def wrong_store(principal: str, store: SQLiteRuntimeStore) -> WorkspaceRegistry:
+        event_store = SQLiteEventStore(tmp_path / "other.db")
+        other_stores.append(event_store)
+        other_runtime_store = SQLiteRuntimeStore(event_store)
+        return WorkspaceRegistry(
+            runtime_store=other_runtime_store,
+            owner_id=principal,
+        )
+
+    app = make_app(
+        tmp_path / "app.db",
+        registry_provider=wrong_store,
+        access_authorizer=lambda principal, workspace, store: True,
+    )
+    route = get_route(app, "/workspaces")
+
+    try:
+        async with app.router.lifespan_context(app):
+            with pytest.raises(HTTPException) as error:
+                await route.endpoint(request=make_request(app, "/workspaces"))
+        assert error.value.status_code == 503
+    finally:
+        for event_store in other_stores:
+            event_store.close()
 
 
 @pytest.mark.asyncio
@@ -218,7 +249,10 @@ async def test_workspace_registration_list_and_unregistration_use_owner_scoped_r
             include_unregistered=True,
         )
         assert len(records) == 2
-        assert records[0].unregistered_at is not None
+        removed_record = next(
+            record for record in records if record.workspace_id == created.workspace_id
+        )
+        assert removed_record.unregistered_at is not None
 
     assert isinstance(created.workspace_id, UUID)
 
@@ -260,6 +294,11 @@ async def test_registration_rejects_directory_replacement_between_authorization_
         )
         assert len(records) == 1
         assert records[0].unregistered_at is not None
+
+
+def test_workspace_registration_request_rejects_relative_paths() -> None:
+    with pytest.raises(ValidationError):
+        WorkspaceRegistrationRequest(root_path="relative/project")
 
 
 def test_workspace_router_requires_callable_dependencies() -> None:
