@@ -53,9 +53,9 @@ from forge.workspaces.review import (
     WorkspaceChangeFile,
     WorkspaceChangeReview,
     WorkspaceChangeReviewError,
+    WorkspaceChangeReviewer,
     WorkspaceChangeReviewLimitError,
     WorkspaceChangeReviewVerification,
-    WorkspaceChangeReviewer,
 )
 from forge.workspaces.tools import (
     WORKSPACE_APPLY_PATCH,
