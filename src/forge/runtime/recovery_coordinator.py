@@ -4,16 +4,26 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
-from forge.events import RunStatusChangedData, RuntimeEventType
-from forge.models import RunState, RunStatus
+from forge.events import (
+    RunStatusChangedData,
+    RuntimeEventType,
+    ToolCallReconciliationOutcome,
+)
+from forge.models import RunState, RunStatus, ToolResult
 from forge.persistence import (
     RunConflictError,
     RunNotFoundError,
     RuntimeEventDraft,
     SQLiteRuntimeStore,
     StoredMessage,
+    StoredToolInvocation,
+    ToolInvocationConflictError,
 )
-from forge.runtime.recovery_planner import RecoveryPlan, RecoveryPlanner
+from forge.runtime.recovery_planner import (
+    RecoveryActionKind,
+    RecoveryPlan,
+    RecoveryPlanner,
+)
 from forge.validation import normalize_utc_timestamp
 
 
@@ -24,6 +34,12 @@ class RecoveryBlockedError(RuntimeError):
         self.plan = plan
         details = "；".join(issue.message for issue in plan.issues)
         super().__init__(details or "恢复安全检查未通过，任务保持 interrupted 状态")
+
+
+ToolReconciliationAuthorizer = Callable[
+    [RunState, StoredToolInvocation, str, ToolCallReconciliationOutcome],
+    bool,
+]
 
 
 class RecoveryCoordinator:
@@ -41,6 +57,7 @@ class RecoveryCoordinator:
         *,
         planner: RecoveryPlanner | None = None,
         clock: Callable[[], datetime] | None = None,
+        reconciliation_authorizer: ToolReconciliationAuthorizer | None = None,
     ) -> None:
         if not isinstance(runtime_store, SQLiteRuntimeStore):
             raise TypeError("runtime_store 必须是 SQLiteRuntimeStore 实例")
@@ -48,15 +65,100 @@ class RecoveryCoordinator:
             raise TypeError("planner 必须是 RecoveryPlanner 实例")
         if clock is not None and not callable(clock):
             raise TypeError("clock 必须可调用")
+        if reconciliation_authorizer is not None and not callable(
+            reconciliation_authorizer
+        ):
+            raise TypeError("reconciliation_authorizer 必须可调用")
 
         self._runtime_store = runtime_store
         self._clock = clock or (lambda: datetime.now(UTC))
         self._planner = planner or RecoveryPlanner(clock=self._clock)
+        self._reconciliation_authorizer = reconciliation_authorizer
 
     def inspect(self, run_id: UUID) -> RecoveryPlan:
         """检查中断运行或此前已安全重新入队的运行，不修改数据库。"""
         state = self._get_recoverable_run(run_id)
         return self._build_plan(state)
+
+    def reconcile_tool_call(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+        *,
+        outcome: ToolCallReconciliationOutcome,
+        reviewer_id: str,
+        evidence_summary: str,
+        result: ToolResult | None = None,
+    ) -> RunState:
+        """经授权后人工核对未知工具结果，并保留不可变审计事件。
+
+        未配置授权回调时默认拒绝。宿主应用必须将 reviewer_id 绑定到已认证
+        操作者，并在回调中执行相应权限策略；本协调器不信任调用方自行声明身份。
+        """
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        try:
+            outcome = ToolCallReconciliationOutcome(outcome)
+        except (TypeError, ValueError) as error:
+            raise ValueError("outcome 不是支持的人工对账结果") from error
+        if (
+            not isinstance(reviewer_id, str)
+            or not reviewer_id
+            or reviewer_id != reviewer_id.strip()
+        ):
+            raise ValueError("reviewer_id 必须是非空且无首尾空白的操作者标识")
+
+        state = self._get_recoverable_run(run_id)
+        if state.status != RunStatus.INTERRUPTED:
+            raise RunConflictError("人工工具对账只允许用于 interrupted 任务")
+        invocation = self._runtime_store.get_tool_invocation(run_id, tool_call_id)
+        if invocation is None:
+            raise ToolInvocationConflictError("待人工核对的工具调用记录不存在")
+        if (
+            invocation.status.value != "executing"
+            or invocation.replay_safe
+        ):
+            raise ToolInvocationConflictError(
+                "只有结果未知且未声明 replay_safe 的 executing 调用才能人工核对"
+            )
+
+        plan = self._build_plan(state)
+        manual_action = next(
+            (
+                action
+                for action in plan.actions
+                if action.tool_call_id == tool_call_id
+                and action.kind == RecoveryActionKind.MANUAL_REVIEW
+            ),
+            None,
+        )
+        if manual_action is None:
+            raise RecoveryBlockedError(plan)
+
+        if self._reconciliation_authorizer is None:
+            raise PermissionError("未配置人工对账授权策略，默认拒绝")
+        try:
+            allowed = self._reconciliation_authorizer(
+                state,
+                invocation,
+                reviewer_id,
+                outcome,
+            )
+        except Exception:
+            raise PermissionError("人工对账授权检查失败，已拒绝操作") from None
+        if allowed is not True:
+            raise PermissionError("当前操作者未获准核对该工具调用")
+
+        return self._runtime_store.reconcile_tool_invocation(
+            run_id,
+            tool_call_id,
+            expected_revision=state.revision,
+            outcome=outcome,
+            reviewer_id=reviewer_id,
+            evidence_summary=evidence_summary,
+            result=result,
+            at=self._now(),
+        )
 
     def resume(self, run_id: UUID) -> RunState:
         """安全校验后重新入队；已重新入队的任务可幂等接管。"""
