@@ -59,13 +59,14 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [x] 为 RuntimeStore 增加 Worker 与 Run 双层租约表及 schema version 3 迁移。
+- [x] 为 RuntimeStore 增加 Worker 与 Run 双层租约表及 schema version 3 迁移，并通过 schema version 4 扩展工具调用状态约束以支持人工核对。
 - [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
 - [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
 - [x] 增加 Worker 心跳、租约冲突、fencing、过期回收和 SQLite 重启后完整恢复集成测试。
 - [ ] 将 WorkerLeaseReaper 接入未来 FastAPI/Worker 应用的启动与关闭生命周期。
-- [ ] 为未知且不可重放的工具实现人工对账与审批工作流。
+- [x] 实现默认拒绝、可注入授权策略的工具结果人工对账服务，支持确认未执行/成功/失败，并原子持久化 ToolResult、tool 消息、RunState、审计事件和 Outbox。
+- [ ] 将人工对账服务接入宿主身份认证、人工操作 UI/API 与完整审批工作流。
 - [x] 将最终回答消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交，并增加事务中断回滚、进程提交后崩溃及 SQLite 重启恢复集成测试。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
