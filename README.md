@@ -90,7 +90,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-截至 main 分支提交 `9ce6992`，GitHub Actions #120 已完成：359 项测试通过，Ruff 检查通过，Python 编译检查通过。提交新改动后仍应以对应提交的 CI 结果为准。
+本次 AgentRuntime 持久化集成提交 `e4ca52e` 的 GitHub Actions Push #126 与 PR #127 均已完成：366 项测试通过，Ruff 检查通过，Python 编译检查通过。后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 

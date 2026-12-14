@@ -92,9 +92,9 @@
 
 ## 最近一次验证
 
-- 对应 main 提交：`9ce69925`
-- GitHub Actions：`#120`
-- pytest：`359 passed`
+- 对应提交：`e4ca52e`（AgentRuntime 持久化集成 PR #16）
+- GitHub Actions：Push #126、Pull Request #127
+- pytest：`366 passed`
 - Ruff：通过
 - Python compileall：通过
 
