@@ -1,8 +1,6 @@
 """本地 API 的 Bearer Token 认证与请求来源防护。"""
 
 import hmac
-from collections.abc import Awaitable, Callable
-from ipaddress import ip_address
 from secrets import token_urlsafe
 from urllib.parse import urlsplit
 
@@ -12,7 +10,6 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 from forge.persistence import SQLiteRuntimeStore
-from forge.validation import validate_trimmed_name
 
 
 def generate_api_token() -> str:
@@ -83,6 +80,7 @@ class LocalApiSecurityMiddleware:
 
         headers = Headers(scope=scope)
         host_header = headers.get("host", "")
+        parsed_host = None
         try:
             parsed_host = urlsplit(f"//{host_header}")
             hostname = parsed_host.hostname
@@ -92,6 +90,7 @@ class LocalApiSecurityMiddleware:
         origin = headers.get("origin")
         host_allowed = (
             hostname is not None
+            and parsed_host is not None
             and not parsed_host.username
             and not parsed_host.password
             and hostname.casefold().rstrip(".") in self.allowed_hosts
