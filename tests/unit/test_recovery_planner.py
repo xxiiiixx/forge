@@ -108,7 +108,11 @@ def make_snapshot(
     result_message_id = None
     started_at = None
     finished_at = None
-    if status != ToolInvocationStatus.PREPARED:
+    if status in {
+        ToolInvocationStatus.EXECUTING,
+        ToolInvocationStatus.SUCCEEDED,
+        ToolInvocationStatus.FAILED,
+    }:
         started_at = STARTED
     if status in {ToolInvocationStatus.SUCCEEDED, ToolInvocationStatus.FAILED}:
         finished_at = INTERRUPTED - timedelta(milliseconds=1)
