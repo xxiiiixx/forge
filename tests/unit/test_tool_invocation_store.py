@@ -607,6 +607,6 @@ def test_runtime_store_v4_migration_preserves_existing_tool_invocations(tmp_path
         row = connection.execute(
             "SELECT MAX(version) AS version FROM runtime_store_schema_migrations"
         ).fetchone()
-    assert row["version"] == 4
+    assert row["version"] == 5
     reopened_event_store.close()
 
