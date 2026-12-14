@@ -27,6 +27,7 @@
 | WorkspaceFileReader | 已实现第一版 | `src/forge/workspaces/file_access.py`；通过 dirfd/O_NOFOLLOW 读取普通文件，拒绝符号链接/特殊文件并限制读取字节数 |
 | Workspace read tool | 已实现第一版 | `src/forge/workspaces/tools.py`；注册 `workspace.read_file`，通过 ToolDispatcher 授权、参数校验、超时与输出限制执行 |
 | Workspace search tool | 已实现第一版 | `src/forge/workspaces/file_access.py` 与 `tools.py`；目录文件描述符安全遍历、字面文本匹配、凭据/生成目录排除及多维扫描上限 |
+| Workspace write tool | 已实现第一版 | `src/forge/workspaces/file_access.py` 与 `tools.py`；dirfd/no-follow、安全临时文件、fsync 和原子发布；工具声明非只读且非 replay-safe，需显式权限策略 |
 | FastAPI 应用入口 | 已实现第一版 | `src/forge/api/app.py`；应用 lifespan 打开/关闭 SQLite 仓储并管理 WorkerLeaseReaper；提供宿主注入认证/授权的审批查询与决策 API |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
@@ -424,12 +425,12 @@ result = await runtime.run(state, messages)
 
 AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次执行，replay_safe executing 调用在重新验证当前注册策略后安全重放，succeeded / failed 调用复用已持久化结果。重放开始会再次写入 TOOL_CALL_STARTED 事件；结果、tool 消息、计数和完成事件仍原子提交。manual_review 会阻止自动恢复，运行保持 interrupted。
 AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
-WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API；审批查询/决策 API 已实现，但认证和资源授权由宿主注入。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
-ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 已接通自动审批创建、暂停、批准/拒绝决策、原始工具批次恢复和崩溃后重新入队。宿主内置身份认证、Host/Origin 防护、审批 UI、上下文压缩、流式生成和运行中外部取消 API 暂不实现；审批 HTTP API 已提供宿主注入点。
+ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 已接通自动审批创建、暂停、批准/拒绝决策、原始工具批次恢复和崩溃后重新入队。审批查询/决策 HTTP API 已实现，身份解析与运行访问授权由宿主注入；宿主内置身份认证、Host/Origin 防护、审批 UI、上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
-## 5. 工具调度生命周期（已实现审批协调；审批 HTTP API 已提供，宿主认证/UI 尚未实现）
+## 5. 工具调度生命周期（已实现审批协调；宿主 API/UI 尚未实现）
 
 每次工具调用都必须遵循确定性的步骤：
 
@@ -688,4 +689,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher 和 AgentRuntime 审批暂停/恢复；审批持久化与一次性消费已实现。宿主身份认证、审批 UI、上下文选择、真实执行后端和端到端代码修改流程仍未实现；审批 HTTP API 已提供宿主注入点。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher 和 AgentRuntime 审批暂停/恢复；审批持久化与一次性消费已实现。宿主身份认证、审批 UI/API、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
