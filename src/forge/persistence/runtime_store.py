@@ -391,8 +391,21 @@ class StoredToolApproval(ImmutableModel):
     status: ToolApprovalStatus = Field(description="审批请求当前状态")
     created_at: datetime = Field(description="审批请求创建时间")
     resolved_at: datetime | None = Field(default=None, description="审批决策时间")
-    reviewer_id: str | None = Field(default=None, description="已认证的审批操作者标识")
+    reviewer_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="已认证的审批操作者标识",
+    )
     consumed_at: datetime | None = Field(default=None, description="审批凭据首次越过执行边界的时间")
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def validate_optional_reviewer_id(cls, value: str | None) -> str | None:
+        """已决策审批必须引用规范化的操作者标识。"""
+        if value is None:
+            return None
+        return validate_trimmed_name(value, "reviewer_id")
 
     @field_validator("created_at", "resolved_at", "consumed_at")
     @classmethod
@@ -1922,6 +1935,8 @@ class SQLiteRuntimeStore:
             invocation = self._stored_tool_invocation(invocation_row)
             if invocation.status != ToolInvocationStatus.PREPARED:
                 raise ToolApprovalConflictError("只有尚未执行的 prepared 工具调用才能等待审批")
+            if draft.created_at < invocation.created_at:
+                raise ToolApprovalConflictError("审批请求创建时间不能早于原始工具调用")
             if (
                 invocation.name != binding.tool_name
                 or invocation.arguments_sha256 != binding.arguments_sha256
