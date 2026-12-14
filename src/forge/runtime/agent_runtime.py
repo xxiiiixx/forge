@@ -227,17 +227,12 @@ class AgentRuntime:
             raise RuntimeError("Worker 租约需要 SQLiteRuntimeStore")
         if self._worker_lease is not None:
             try:
-                renewed = self._runtime_store.heartbeat_worker(
+                self._worker_lease = self._runtime_store.heartbeat_worker(
                     self._worker_id,
-                    worker_lease.lease_token,
+                    self._worker_lease.lease_token,
                     lease_seconds=self._worker_lease_seconds,
                     now=self._now(),
                 )
-                if (
-                    self._worker_lease is not None
-                    and self._worker_lease.lease_token == worker_lease.lease_token
-                ):
-                    self._worker_lease = renewed
                 return self._worker_lease
             except WorkerLeaseLostError:
                 self._worker_lease = None
@@ -259,12 +254,17 @@ class AgentRuntime:
         while True:
             await asyncio.sleep(self._heartbeat_interval_seconds)
             try:
-                self._worker_lease = self._runtime_store.heartbeat_worker(
+                renewed = self._runtime_store.heartbeat_worker(
                     self._worker_id,
-                    self._worker_lease.lease_token,
+                    worker_lease.lease_token,
                     lease_seconds=self._worker_lease_seconds,
                     now=self._now(),
                 )
+                if (
+                    self._worker_lease is not None
+                    and self._worker_lease.lease_token == worker_lease.lease_token
+                ):
+                    self._worker_lease = renewed
             except Exception:
                 run_task.cancel()
                 return
