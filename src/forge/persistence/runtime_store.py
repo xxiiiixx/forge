@@ -523,10 +523,10 @@ class SQLiteRuntimeStore:
         """注册 Worker；仅允许创建新租约或接管已过期的同名 Worker。"""
         worker_id = self._validate_worker_id(worker_id)
         duration = self._validate_lease_seconds(lease_seconds)
-        timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
-        expires_at = timestamp + timedelta(seconds=duration)
         token = uuid4()
         with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            expires_at = timestamp + timedelta(seconds=duration)
             row = connection.execute(
                 "SELECT lease_token, lease_expires_at FROM runtime_workers WHERE worker_id = ?",
                 (worker_id,),
@@ -594,11 +594,11 @@ class SQLiteRuntimeStore:
         ):
             raise TypeError("run_id 和 run_lease_token 必须是 UUID")
         duration = self._validate_lease_seconds(lease_seconds)
-        timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
-        expires_at = timestamp + timedelta(seconds=duration)
-        timestamp_text = self._encode_lease_timestamp(timestamp)
-        expires_text = self._encode_lease_timestamp(expires_at)
         with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            expires_at = timestamp + timedelta(seconds=duration)
+            timestamp_text = self._encode_lease_timestamp(timestamp)
+            expires_text = self._encode_lease_timestamp(expires_at)
             cursor = connection.execute(
                 """
                 UPDATE runtime_workers
@@ -658,9 +658,9 @@ class SQLiteRuntimeStore:
         worker_id = self._validate_worker_id(worker_id)
         if not isinstance(worker_lease_token, UUID):
             raise TypeError("worker_lease_token 必须是 UUID")
-        timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
-        timestamp_text = self._encode_lease_timestamp(timestamp)
         with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            timestamp_text = self._encode_lease_timestamp(timestamp)
             worker = connection.execute(
                 """
                 SELECT lease_token, lease_expires_at
@@ -804,9 +804,9 @@ class SQLiteRuntimeStore:
     ) -> tuple[RunState, ...]:
         """将心跳或运行租约过期的 running 任务原子标记为 interrupted。"""
         self._validate_page_size(limit)
-        timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
-        timestamp_text = self._encode_lease_timestamp(timestamp)
         with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            timestamp_text = self._encode_lease_timestamp(timestamp)
             rows = connection.execute(
                 """
                 SELECT r.run_id, r.payload_json, l.lease_token
