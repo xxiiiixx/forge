@@ -249,6 +249,7 @@ def test_workspace_read_handler_factory_requires_secure_reader() -> None:
 @pytest.mark.asyncio
 async def test_workspace_write_file_is_exposed_as_side_effecting_tool(tmp_path) -> None:
     root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
     registry = WorkspaceRegistry()
     workspace = registry.register(root, name="writer")
     writer = WorkspaceFileWriter(registry)
@@ -277,6 +278,7 @@ async def test_workspace_write_file_is_exposed_as_side_effecting_tool(tmp_path) 
 @pytest.mark.asyncio
 async def test_workspace_write_file_obeys_dispatcher_authorization(tmp_path) -> None:
     root = tmp_path / "project"
+    root.mkdir()
     registry = WorkspaceRegistry()
     workspace = registry.register(root)
     dispatcher = make_write_dispatcher(WorkspaceFileWriter(registry), allow=False)
