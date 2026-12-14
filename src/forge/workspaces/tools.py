@@ -347,7 +347,8 @@ WORKSPACE_VERIFY_CHANGES = "workspace.verify_changes"
 WORKSPACE_VERIFY_CHANGES_DEFINITION = ToolDefinition(
     name=WORKSPACE_VERIFY_CHANGES,
     description=(
-        "根据 workspace.review_changes 返回的 review_id 重新审查同一工作区，并验证原始快照是否仍匹配。"
+        "根据 workspace.review_changes 返回的 review_id 重新审查同一工作区，"
+        "并验证原始快照是否仍匹配。"
         "原始摘要和 verification_ready 从 SQLite 审查账本读取，不接受模型自行替换。"
         "若原审查或当前审查包含无法安全读取的文件，结果会明确标记 verifiable=false。"
         "验证结果也会绑定当前 run_id/tool_call_id 持久化；同一工具调用重放不会覆盖既有结果。"
