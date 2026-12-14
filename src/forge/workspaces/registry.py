@@ -277,6 +277,11 @@ class WorkspaceRegistry:
         return self._owner_id
 
     @property
+    def runtime_store(self) -> SQLiteRuntimeStore | None:
+        """返回持久化登记所使用的仓储，供宿主验证运行时依赖是否一致。"""
+        return self._runtime_store
+
+    @property
     def is_persistent(self) -> bool:
         """指示登记表是否会在 SQLite 重启后恢复。"""
         return self._runtime_store is not None
