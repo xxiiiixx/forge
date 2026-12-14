@@ -42,6 +42,7 @@ from forge.persistence import (
     ToolApprovalResolutionDraft,
     ToolApprovalStatus,
     ToolApprovalConflictError,
+    RunConflictError,
 )
 from forge.security.permissions import PermissionRequestBinding
 
@@ -648,7 +649,7 @@ def test_approval_decision_cannot_be_replayed_or_resolved_for_another_run(stores
     state, call, draft = prepare_approval(runtime_store)
     approved_state = resolve_approval(runtime_store, state, call, draft)
 
-    with pytest.raises(ToolApprovalConflictError, match="已经处理"):
+    with pytest.raises(RunConflictError, match="revision"):
         resolve_approval(runtime_store, state, call, draft)
 
     assert runtime_store.get_run(state.run_id) == approved_state
@@ -671,6 +672,7 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             "UPDATE runtime_runs SET payload_json = ? WHERE run_id = ?",
             (json.dumps(legacy_payload), str(state.run_id)),
         )
+        connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_invocations")
         connection.execute("DROP TABLE runtime_run_leases")
@@ -770,6 +772,7 @@ def test_runtime_store_v5_migration_preserves_existing_tool_invocations(tmp_path
 
     # 删除 v5 审批表，并将调用表降为真实 v3 约束，模拟旧版 SQLite 数据库。
     with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_approvals")
         connection.execute("ALTER TABLE tool_invocations RENAME TO tool_invocations_v4")
         connection.execute(
