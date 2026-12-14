@@ -90,7 +90,7 @@
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
 - [ ] SSE endpoint、Last-Event-ID 断线续传和客户端重放。
-- [x] FastAPI 项目骨架、应用工厂、lifespan 和健康检查。
+- [x] FastAPI 项目骨架、应用工厂、lifespan 和健康检查。\n- [x] 提供 `GET/POST/DELETE /workspaces`：宿主注入主体解析、owner-scoped 持久化 Registry、目录登记授权和工作区访问授权；路由验证 Registry.owner_id 与应用 RuntimeStore 一致，缺少安全依赖时 fail closed。
 - [ ] 会话与运行任务 API 接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制；当前审批 API 仅提供宿主注入认证/授权接口。
 
