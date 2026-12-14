@@ -636,6 +636,14 @@ class AgentRuntime:
 
                 calls = response.message.tool_calls
 
+                if self._runtime_store is not None:
+                    waiting_state = self._create_tool_approval_requests(state, calls)
+                    if waiting_state is not None:
+                        return AgentRunResult(
+                            state=waiting_state,
+                            messages=tuple(transcript),
+                        )
+
                 execution_failed = False
                 if self._runtime_store is None:
                     # 内存模式保留只读工具并发；没有进程恢复账本需要逐个提交。
