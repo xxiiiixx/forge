@@ -22,14 +22,19 @@ from forge.models import (
 )
 from forge.persistence import (
     RunConflictError,
-    ToolApprovalConflictError,
-    ToolApprovalStatus,
     SQLiteEventStore,
     SQLiteRuntimeStore,
+    ToolApprovalConflictError,
+    ToolApprovalStatus,
     ToolInvocationStatus,
 )
 from forge.runtime import AgentRuntime, ModelAdapterError, StopController
-from forge.security import PermissionAction, PermissionEngine, PermissionPolicy, PermissionRule
+from forge.security import (
+    PermissionAction,
+    PermissionEngine,
+    PermissionPolicy,
+    PermissionRule,
+)
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
@@ -114,7 +119,7 @@ def make_tool(
     replay_safe: bool = False,
     read_only: bool = True,
 ) -> ToolDefinition:
-    """创建参数必须包含 path 的只读测试工具。"""
+    """创建参数必须包含 path 的测试工具。"""
     return ToolDefinition(
         name=name,
         description="读取测试文件",
@@ -142,6 +147,7 @@ def build_runtime(
     authorizer=allow_all,
     controller: StopController | None = None,
     runtime_store: SQLiteRuntimeStore | None = None,
+    permission_engine: PermissionEngine | None = None,
 ):
     """创建共享注册表与停止控制器的 AgentRuntime 测试装置。"""
     stop_controller = controller or StopController(clock=lambda: NOW)
