@@ -375,7 +375,9 @@ def test_reconcile_confirmed_not_executed_allows_first_execution(stores) -> None
     coordinator = RecoveryCoordinator(
         runtime_store,
         clock=lambda: NOW + timedelta(seconds=1),
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
     )
 
     reconciled = coordinator.reconcile_tool_call(
@@ -421,7 +423,9 @@ def test_reconcile_confirmed_success_persists_result_and_reuses_it(stores) -> No
     coordinator = RecoveryCoordinator(
         runtime_store,
         clock=lambda: NOW + timedelta(seconds=1),
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
     )
 
     reconciled = coordinator.reconcile_tool_call(
@@ -470,7 +474,9 @@ def test_reconcile_confirmed_failure_persists_structured_error(stores) -> None:
     coordinator = RecoveryCoordinator(
         runtime_store,
         clock=lambda: NOW + timedelta(seconds=1),
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
     )
 
     reconciled = coordinator.reconcile_tool_call(
@@ -510,7 +516,9 @@ def test_reconciliation_rejects_replay_safe_or_non_executing_calls(stores) -> No
     coordinator = RecoveryCoordinator(
         runtime_store,
         clock=lambda: NOW + timedelta(seconds=1),
-        reconciliation_authorizer=lambda state, invocation, reviewer, outcome, evidence, result: True,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
     )
 
     with pytest.raises(ToolInvocationConflictError, match="replay_safe"):
