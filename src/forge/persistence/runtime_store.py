@@ -1224,7 +1224,7 @@ class SQLiteRuntimeStore:
             ).fetchall()
         return tuple(self._stored_tool_invocation(row) for row in rows)
 
-    def reconcile_tool_invocation(
+    def _reconcile_tool_invocation(
         self,
         run_id: UUID,
         tool_call_id: UUID,
