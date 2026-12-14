@@ -8,8 +8,9 @@ from uuid import UUID
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
+from forge.base import ImmutableModel
 from forge.models import (
     PermissionRequestBinding,
     RunState,
@@ -28,6 +29,20 @@ from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
 
 # 工具必须显式提供异步处理函数；同步阻塞工作应由工具后端自行移入线程或子进程。
 ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[str]]
+
+
+class ToolExecutionContext(ImmutableModel):
+    """由调度器注入的可信调用上下文；不得从模型参数中构造。"""
+
+    run_id: UUID = Field(description="当前运行任务标识")
+    tool_call_id: UUID = Field(description="当前 Forge 工具调用标识")
+    tool_name: str = Field(min_length=1, max_length=256, description="当前工具注册名称")
+
+
+ContextualToolHandler = Callable[
+    [Mapping[str, JsonValue], ToolExecutionContext],
+    Awaitable[str],
+]
 # 旧式授权回调只回答是否允许；新项目应优先使用 PermissionEngine。
 ToolAuthorizer = Callable[[RunState, ToolDefinition, ToolCall], bool]
 # 在处理函数即将启动前同步持久化执行边界；回调失败时绝不调用处理函数。
@@ -61,6 +76,7 @@ class ToolDispatcher:
         registry: ToolRegistry,
         handlers: Mapping[str, ToolHandler],
         *,
+        contextual_handlers: Mapping[str, ContextualToolHandler] | None = None,
         authorizer: ToolAuthorizer | None = None,
         permission_engine: PermissionEngine | None = None,
         stop_controller: StopController | None = None,
@@ -84,6 +100,16 @@ class ToolDispatcher:
                 raise TypeError(f"工具 {name!r} 的处理函数必须可调用")
             copied_handlers[name] = handler
 
+        copied_contextual_handlers: dict[str, ContextualToolHandler] = {}
+        for name, handler in (contextual_handlers or {}).items():
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError("上下文处理函数映射中的工具名称不能为空或包含首尾空白")
+            if not callable(handler):
+                raise TypeError(f"上下文工具 {name!r} 的处理函数必须可调用")
+            if name in copied_handlers:
+                raise ValueError(f"工具 {name!r} 不能同时使用普通和上下文处理函数")
+            copied_contextual_handlers[name] = handler
+
         if authorizer is not None and not callable(authorizer):
             raise TypeError("authorizer 必须可调用")
         if permission_engine is not None and not isinstance(permission_engine, PermissionEngine):
@@ -91,6 +117,7 @@ class ToolDispatcher:
 
         self._registry = registry
         self._handlers = copied_handlers
+        self._contextual_handlers = copied_contextual_handlers
         self._authorizer = authorizer
         self._permission_engine = permission_engine
         self._stop_controller = stop_controller or StopController()
@@ -212,7 +239,9 @@ class ToolDispatcher:
             tool = self._registry.get(call.name)
         except ToolNotFoundError:
             return False
-        return tool.read_only and call.name in self._handlers
+        return tool.read_only and (
+            call.name in self._handlers or call.name in self._contextual_handlers
+        )
 
     async def _dispatch_one(
         self,
@@ -229,7 +258,8 @@ class ToolDispatcher:
             return self._error(call, "tool_not_found", "请求的工具未注册")
 
         handler = self._handlers.get(call.name)
-        if handler is None:
+        contextual_handler = self._contextual_handlers.get(call.name)
+        if handler is None and contextual_handler is None:
             return self._error(call, "tool_unavailable", "工具已注册，但没有可用的执行处理函数")
 
         if self._permission_engine is not None:
@@ -293,7 +323,15 @@ class ToolDispatcher:
 
         try:
             async with asyncio.timeout(self._tool_timeout_seconds):
-                output = await handler(arguments)
+                if contextual_handler is not None:
+                    context = ToolExecutionContext(
+                        run_id=state.run_id,
+                        tool_call_id=call.id,
+                        tool_name=call.name,
+                    )
+                    output = await contextual_handler(arguments, context)
+                else:
+                    output = await handler(arguments)
         except TimeoutError:
             return self._error(call, "tool_timeout", "工具执行超过允许的时间")
         except asyncio.CancelledError:

@@ -385,7 +385,7 @@ def test_review_rejects_mismatched_registry_and_invalid_limits(review_workspace)
 
 
 @pytest.mark.asyncio
-async def test_review_tools_are_read_only_replay_safe_and_verifiable(review_workspace) -> None:
+async def test_review_tools_are_replay_safe_and_verifiable(review_workspace) -> None:
     root, registry, workspace, inspector, git = review_workspace
     (root / "README.md").write_text("reviewed by tool\n", encoding="utf-8")
     reviewer = make_reviewer(registry, inspector)
@@ -405,6 +405,7 @@ async def test_review_tools_are_read_only_replay_safe_and_verifiable(review_work
     verify_call = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": review_data["review_id"],
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": review_data["snapshot_sha256"],
             "verification_ready": review_data["verification_ready"],
@@ -416,7 +417,7 @@ async def test_review_tools_are_read_only_replay_safe_and_verifiable(review_work
 
     for name in (WORKSPACE_REVIEW_CHANGES, WORKSPACE_VERIFY_CHANGES):
         definition = dispatcher.registry.get(name)
-        assert definition.read_only is True
+        assert definition.read_only is False
         assert definition.replay_safe is True
         assert name in {schema["name"] for schema in dispatcher.registry.schemas()}
 
@@ -447,6 +448,7 @@ async def test_review_tool_handlers_validate_arguments(review_workspace) -> None
     invalid_digest = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": str(uuid4()),
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": "invalid",
             "verification_ready": True,
@@ -455,6 +457,7 @@ async def test_review_tool_handlers_validate_arguments(review_workspace) -> None
     invalid_ready = ToolCall(
         name=WORKSPACE_VERIFY_CHANGES,
         arguments={
+            "review_id": str(uuid4()),
             "workspace_id": str(workspace.workspace_id),
             "snapshot_sha256": "0" * 64,
             "verification_ready": "yes",

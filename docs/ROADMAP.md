@@ -1,7 +1,7 @@
 # 开发路线图
 
 - 文档状态：**持续维护的实现进度**
-- 最后更新：2026-12-14
+- 最后更新：2026-12-15
 - 进度口径：只有代码已落地并有自动化测试覆盖的能力才标记为完成；只有设计文档或空目录不算实现。
 
 ## 阶段 0：仓库与设计基线
@@ -40,7 +40,7 @@
 - [ ] 多文件补丁事务与工作区持久化登记。
 - [x] 增加 `workspace.review_changes`：生成不可变内存快照，汇总 Git 状态、暂存/未暂存行数、Git blob OID、工作区文件 SHA-256 和确定性风险标记。
 - [x] 增加 `workspace.verify_changes`：重新审查并比较快照摘要；敏感文件、冲突、submodule、超大或不可安全读取文件均 fail closed。
-- [ ] 将变更审查快照写入持久化审计账本，并与审批/工具执行生命周期关联。
+- [x] 将变更审查快照写入 SQLiteRuntimeStore schema v6 追加式审计账本，并与 executing 工具调用的 run_id/tool_call_id 关联；验证结果独立追加，更新/删除由 SQLite 触发器拒绝，崩溃重放返回原记录。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
 - [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
@@ -76,7 +76,7 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）和审批请求账本（schema version 5）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
+- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）、审批请求账本（schema version 5）和工作区审查/验证账本（schema version 6）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
 - [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
 - [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。

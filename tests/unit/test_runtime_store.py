@@ -453,6 +453,44 @@ def test_commit_run_update_advances_cursor_to_persisted_message(runtime_stores) 
     assert store.latest_message_sequence(queued.session_id) == 1
 
 
+def test_runtime_store_migrates_schema_version_five_to_six(tmp_path) -> None:
+    database = tmp_path / "review-ledger-migration.db"
+    event_store = SQLiteEventStore(database)
+    SQLiteRuntimeStore(event_store)
+
+    # 模拟已有 schema v5 的数据库：保留全部旧表，只移除本次新增对象和版本标记。
+    with event_store.transaction() as connection:
+        connection.execute("DROP TABLE workspace_change_review_verifications")
+        connection.execute("DROP TABLE workspace_change_reviews")
+        connection.execute(
+            "DELETE FROM runtime_store_schema_migrations WHERE version = 6"
+        )
+    event_store.close()
+
+    reopened_event_store = SQLiteEventStore(database)
+    reopened_store = SQLiteRuntimeStore(reopened_event_store)
+    try:
+        with reopened_event_store.transaction() as connection:
+            tables = {
+                row["name"]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            version = connection.execute(
+                "SELECT MAX(version) AS version FROM runtime_store_schema_migrations"
+            ).fetchone()["version"]
+
+        assert version == 6
+        assert "workspace_change_reviews" in tables
+        assert "workspace_change_review_verifications" in tables
+        assert reopened_store.list_workspace_change_reviews(
+            workspace_id=uuid4()
+        ) == ()
+    finally:
+        reopened_event_store.close()
+
+
 def test_runtime_store_reopens_existing_database(tmp_path) -> None:
     database = tmp_path / "reopen.db"
     event_store = SQLiteEventStore(database)
