@@ -223,3 +223,11 @@ def test_repair(project, monkeypatch, approved, request):
     assert outcomes == ([False, True] if approved else [])
     assert len(approvals) == (3 if approved else 1)
     assert target.read_text() == ("value = 2\n" if approved else "value = 1\n")
+
+
+def test_sandbox_import_without_cli():
+    subprocess.run(
+        [sys.executable, "-c", "from forge.execution.workspace import SANDBOX"],
+        check=True,
+        timeout=15,
+    )
