@@ -634,9 +634,13 @@ class SQLiteRuntimeStore:
                 raise ToolInvocationConflictError("工具调用顺序超出 assistant 消息的调用数量")
             call = assistant_message.tool_calls[draft.call_index]
             if call.id != draft.tool_call_id:
-                raise ToolInvocationConflictError("工具调用顺序与 assistant 消息中的 ToolCall 不一致")
+                raise ToolInvocationConflictError(
+                    "工具调用顺序与 assistant 消息中的 ToolCall 不一致"
+                )
             if call.name != draft.name or _tool_arguments_sha256(call) != draft.arguments_sha256:
-                raise ToolInvocationConflictError("工具调用记录与 assistant 消息中的参数不一致")
+                raise ToolInvocationConflictError(
+                    "工具调用记录与 assistant 消息中的参数不一致"
+                )
 
             existing = connection.execute(
                 """

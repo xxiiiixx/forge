@@ -322,22 +322,6 @@ class AgentRuntime:
 
                 calls = response.message.tool_calls
 
-                def mark_execution_started(call: ToolCall) -> None:
-                    """在处理函数启动前原子记录执行边界和生命周期事件。"""
-                    if self._runtime_store is None:
-                        return
-                    started_event = self._event_draft(
-                        state,
-                        RuntimeEventType.TOOL_CALL_STARTED,
-                        ToolCallStartedData(tool_call_id=call.id, name=call.name),
-                    )
-                    self._runtime_store.mark_tool_invocation_started(
-                        state.run_id,
-                        call.id,
-                        event=started_event,
-                        at=started_event.created_at,
-                    )
-
                 execution_failed = False
                 if self._runtime_store is None:
                     # 内存模式保留只读工具并发；没有进程恢复账本需要逐个提交。
@@ -398,6 +382,29 @@ class AgentRuntime:
                     # 持久化模式逐个执行并提交结果，避免批次前半部分已产生副作用、
                     # 后半部分崩溃时，前半部分的已知结果仍被误标为未知。
                     for call in calls:
+                        def mark_execution_started(
+                            started_call: ToolCall,
+                            *,
+                            state_snapshot: RunState = state,
+                        ) -> None:
+                            """在处理函数启动前原子记录执行边界和生命周期事件。"""
+                            if self._runtime_store is None:
+                                return
+                            started_event = self._event_draft(
+                                state_snapshot,
+                                RuntimeEventType.TOOL_CALL_STARTED,
+                                ToolCallStartedData(
+                                    tool_call_id=started_call.id,
+                                    name=started_call.name,
+                                ),
+                            )
+                            self._runtime_store.mark_tool_invocation_started(
+                                state_snapshot.run_id,
+                                started_call.id,
+                                event=started_event,
+                                at=started_event.created_at,
+                            )
+
                         try:
                             self._stop_controller.check_runtime(state)
                             call_results = await self._dispatcher.dispatch(
