@@ -1930,6 +1930,25 @@ class SQLiteRuntimeStore:
             rows = connection.execute(query, (owner_id,)).fetchall()
         return tuple(self._stored_workspace_registration(row) for row in rows)
 
+    def get_workspace_registration(
+        self,
+        owner_id: str,
+        workspace_id: UUID,
+    ) -> WorkspaceRegistrationRecord | None:
+        """按安全主体读取仍有效的工作区登记，避免跨主体枚举。"""
+        owner_id = self._validate_workspace_owner_id(owner_id)
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+        return self._stored_workspace_registration(row) if row is not None else None
+
     def unregister_workspace_registration(
         self,
         owner_id: str,
