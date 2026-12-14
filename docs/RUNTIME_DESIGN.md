@@ -591,7 +591,7 @@ Outbox Publisher 的工作流程：
 - `runtime_runs` 以 `run_id` 为主键保存 RunState JSON、revision、session_id 和状态索引字段。
 - `session_messages` 使用 `(session_id, sequence)` 作为会话内主键，并对全局 `message_id` 建唯一约束；每条消息同时记录所属 run_id。
 - `tool_invocations` 以 `(run_id, tool_call_id)` 为主键，并以 assistant 消息序号和 `call_index` 保留原始调用顺序；外键关联 assistant 请求消息和最终 tool 结果消息，保存参数摘要、重放策略、阶段时间及结构化 ToolResult。
-- `tool_approvals` 以 `approval_id` 为主键，并对 `(run_id, tool_call_id)` 建唯一约束；保存不可变 PermissionRequestBinding、pending/approved/rejected 状态、决策时间和已认证审批人标识；外键要求审批必须引用已持久化的 prepared 调用。
+- `tool_approvals` 以 `approval_id` 为主键，并对 `(run_id, tool_call_id)` 建唯一约束；保存不可变 PermissionRequestBinding、pending/approved/rejected 状态、决策时间、已认证审批人标识和 `consumed_at`；外键要求审批必须引用已持久化的 prepared 调用。
 - `runtime_workers` 以 `worker_id` 为主键保存 Worker fencing token、注册时间、最近心跳和租约过期时间。
 - `runtime_run_leases` 以 `run_id` 为主键保存当前 Worker、Worker token、Run token、generation、认领时间、心跳时间和租约过期时间。
 - `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
