@@ -36,7 +36,16 @@ class RuntimeEventType(StrEnum):
     TOOL_APPROVAL_REQUIRED = "tool.approval_required"  # 工具调用需要用户审批。
     TOOL_CALL_COMPLETED = "tool.call_completed"  # 工具执行成功。
     TOOL_CALL_FAILED = "tool.call_failed"  # 工具执行失败。
+    TOOL_CALL_RECONCILED = "tool.call_reconciled"  # 人工核对工具调用的未知结果。
     CONTEXT_COMPACTED = "context.compacted"  # 上下文压缩完成。
+
+
+class ToolCallReconciliationOutcome(StrEnum):
+    """人工核对后确认的工具调用实际结果。"""
+
+    CONFIRMED_NOT_EXECUTED = "confirmed_not_executed"
+    CONFIRMED_SUCCEEDED = "confirmed_succeeded"
+    CONFIRMED_FAILED = "confirmed_failed"
 
 
 class _EventData(ImmutableModel):
@@ -200,6 +209,45 @@ class ToolCallFailedData(_EventData):
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的错误描述")
 
 
+class ToolCallReconciledData(_EventData):
+    """工具执行结果人工核对事件的数据。"""
+
+    tool_call_id: UUID = Field(description="已完成核对的 Forge 工具调用标识")
+    name: str = Field(min_length=1, max_length=256, description="工具注册名称")
+    outcome: ToolCallReconciliationOutcome = Field(description="人工确认的实际执行结果")
+    reviewer_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="执行人工核对的已认证操作者标识",
+    )
+    evidence_summary: str = Field(
+        min_length=1,
+        max_length=2000,
+        description="核对依据摘要，不应包含凭据或不必要的敏感数据",
+    )
+    result_message_id: UUID | None = Field(
+        default=None,
+        description="确认成功或失败时与结果一起持久化的 tool 消息标识",
+    )
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def validate_reviewer_id(cls, value: str) -> str:
+        return validate_trimmed_name(value, "reviewer_id")
+
+    @field_validator("evidence_summary")
+    @classmethod
+    def validate_evidence_summary(cls, value: str) -> str:
+        return validate_non_blank(value, "evidence_summary")
+
+    @model_validator(mode="after")
+    def validate_reconciliation_result(self) -> "ToolCallReconciledData":
+        requires_result = self.outcome != ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED
+        if requires_result != (self.result_message_id is not None):
+            raise ValueError("只有确认工具成功或失败时才能提供 result_message_id")
+        return self
+
+
 class ContextCompactedData(_EventData):
     """上下文压缩完成事件的数据。"""
 
@@ -231,6 +279,7 @@ RuntimeEventData = (
     | ToolApprovalRequiredData
     | ToolCallCompletedData
     | ToolCallFailedData
+    | ToolCallReconciledData
     | ContextCompactedData
 )
 
@@ -250,6 +299,7 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.TOOL_APPROVAL_REQUIRED: ToolApprovalRequiredData,
     RuntimeEventType.TOOL_CALL_COMPLETED: ToolCallCompletedData,
     RuntimeEventType.TOOL_CALL_FAILED: ToolCallFailedData,
+    RuntimeEventType.TOOL_CALL_RECONCILED: ToolCallReconciledData,
     RuntimeEventType.CONTEXT_COMPACTED: ContextCompactedData,
 }
 
@@ -262,6 +312,7 @@ _STATE_EVENT_TYPES = frozenset(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_CALL_RECONCILED,
     }
 )
 
