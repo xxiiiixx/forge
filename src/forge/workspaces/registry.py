@@ -11,7 +11,12 @@ from uuid import UUID, uuid4
 from pydantic import Field, field_validator
 
 from forge.base import ImmutableModel
-from forge.validation import normalize_utc_timestamp
+from forge.persistence.runtime_store import (
+    SQLiteRuntimeStore,
+    WorkspaceRegistrationConflictError,
+    WorkspaceRegistrationRecord,
+)
+from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
 
 class WorkspaceError(RuntimeError):
@@ -76,10 +81,9 @@ class Workspace(ImmutableModel):
         path = Path(value).expanduser()
         if not path.is_absolute():
             raise ValueError("工作区根路径必须是绝对路径")
-        try:
-            return path.resolve(strict=False)
-        except (OSError, RuntimeError) as error:
-            raise ValueError("工作区根路径无法规范化") from error
+        # WorkspaceRegistry.register 会在模型创建前规范化路径。模型恢复时必须
+        # 保留数据库中的原始规范路径，不能再次跟随可能已被替换的符号链接。
+        return path
 
     @field_validator("registered_at")
     @classmethod
@@ -168,25 +172,72 @@ class WorkspacePathResolver:
 
 
 class WorkspaceRegistry:
-    """进程内工作区登记表；不创建、移动或删除用户文件。"""
+    """进程内工作区登记表；可选按认证主体将登记持久化到 SQLite。
+
+    启用持久化时，runtime_store 和 owner_id 必须同时提供。owner_id 必须来自
+    宿主的可信身份解析器，不能直接采用模型工具参数或未经验证的请求字段。
+    每个安全主体应持有独立 Registry；若共享实例，宿主仍须逐次授权 workspace_id。
+    """
 
     def __init__(
         self,
         *,
         path_resolver: WorkspacePathResolver | None = None,
         clock: Callable[[], datetime] | None = None,
+        runtime_store: SQLiteRuntimeStore | None = None,
+        owner_id: str | None = None,
     ) -> None:
         if path_resolver is not None and not isinstance(path_resolver, WorkspacePathResolver):
             raise TypeError("path_resolver 必须是 WorkspacePathResolver 实例")
         if clock is not None and not callable(clock):
             raise TypeError("clock 必须可调用")
+        if runtime_store is not None and not isinstance(runtime_store, SQLiteRuntimeStore):
+            raise TypeError("runtime_store 必须是 SQLiteRuntimeStore 或 None")
+        if (runtime_store is None) != (owner_id is None):
+            raise ValueError("runtime_store 和 owner_id 必须同时提供或同时省略")
+        if owner_id is not None:
+            if not isinstance(owner_id, str) or len(owner_id) > 128:
+                raise ValueError("owner_id 必须是 1 到 128 个字符的文本")
+            validate_trimmed_name(owner_id, "owner_id")
+            if any(ord(character) < 32 or ord(character) == 127 for character in owner_id):
+                raise ValueError("owner_id 不能包含控制字符")
 
         self._path_resolver = path_resolver or WorkspacePathResolver()
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._runtime_store = runtime_store
+        self._owner_id = owner_id
         self._lock = RLock()
         self._by_id: dict[UUID, Workspace] = {}
         self._by_name: dict[str, UUID] = {}
         self._by_root: dict[Path, UUID] = {}
+
+        # 只加载当前主体仍有效的登记；其他主体的根路径不会进入此 Registry。
+        if runtime_store is not None and owner_id is not None:
+            for record in runtime_store.list_workspace_registrations(owner_id):
+                workspace = Workspace(
+                    workspace_id=record.workspace_id,
+                    name=record.name,
+                    root_path=Path(record.root_path),
+                    root_device=record.root_device,
+                    root_inode=record.root_inode,
+                    registered_at=record.registered_at,
+                )
+                name_key = workspace.name.casefold()
+                if name_key in self._by_name or workspace.root_path in self._by_root:
+                    raise WorkspaceConflictError("持久化工作区登记包含重复名称或根路径")
+                self._by_id[workspace.workspace_id] = workspace
+                self._by_name[name_key] = workspace.workspace_id
+                self._by_root[workspace.root_path] = workspace.workspace_id
+
+    @property
+    def owner_id(self) -> str | None:
+        """返回此登记表所属的可信安全主体；纯内存模式为空。"""
+        return self._owner_id
+
+    @property
+    def is_persistent(self) -> bool:
+        """指示登记表是否会在 SQLite 重启后恢复。"""
+        return self._runtime_store is not None
 
     def register(
         self,
@@ -228,6 +279,22 @@ class WorkspaceRegistry:
                 raise WorkspaceConflictError("该工作区根目录已经登记")
             if name_key in self._by_name:
                 raise WorkspaceConflictError("工作区名称已经被使用")
+            if self._runtime_store is not None and self._owner_id is not None:
+                record = WorkspaceRegistrationRecord(
+                    workspace_id=workspace.workspace_id,
+                    owner_id=self._owner_id,
+                    name=workspace.name,
+                    root_path=str(workspace.root_path),
+                    root_device=workspace.root_device,
+                    root_inode=workspace.root_inode,
+                    registered_at=workspace.registered_at,
+                )
+                try:
+                    self._runtime_store.register_workspace_registration(record)
+                except WorkspaceRegistrationConflictError as error:
+                    raise WorkspaceConflictError(
+                        "该主体已登记相同名称或根目录的工作区"
+                    ) from error
             self._by_id[workspace.workspace_id] = workspace
             self._by_name[name_key] = workspace.workspace_id
             self._by_root[canonical_root] = workspace.workspace_id
@@ -270,6 +337,16 @@ class WorkspaceRegistry:
             workspace = self._by_id.get(workspace_id)
             if workspace is None:
                 raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            if self._runtime_store is not None and self._owner_id is not None:
+                removed = self._runtime_store.unregister_workspace_registration(
+                    self._owner_id,
+                    workspace_id,
+                    at=self._clock(),
+                )
+                if not removed:
+                    raise WorkspaceNotFoundError(
+                        f"workspace_id={workspace_id} 不再属于当前主体或已经注销"
+                    )
             self._by_id.pop(workspace_id)
             self._by_name.pop(workspace.name.casefold(), None)
             self._by_root.pop(workspace.root_path, None)
