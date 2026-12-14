@@ -32,6 +32,7 @@ def create_app(settings: ForgeApiSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        config.database_path.parent.mkdir(parents=True, exist_ok=True)
         event_store = SQLiteEventStore(config.database_path)
         stop_event = asyncio.Event()
         reaper_task: asyncio.Task[None] | None = None
