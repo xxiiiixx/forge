@@ -26,9 +26,9 @@
 | FastAPI 应用入口 | `src/forge/api/app.py`：提供应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储与 WorkerLeaseReaper | 尚无会话/运行任务 API、身份认证或 SSE endpoint |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 由 FastAPI lifespan 启动和停止；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
-| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已通过工作区模块接入；尚无写入、Shell 或 Git 工具；授权回调不包含审批工作流 |
+| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已接入；尚无写入、Shell 或 Git 工具；AgentRuntime 审批暂停/恢复尚未接通 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交；支持 Worker/Run 双层租约、心跳续租和 fencing 校验 | 检查点仓储尚未实现 |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求及一次性决策记录；支持状态、消息、事件、审批与 Outbox 的原子提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现；审批尚未接入 AgentRuntime |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
@@ -36,7 +36,7 @@
 
 - 真实模型供应商适配器和流式生成。
 - 工作区持久化登记、文件写入与补丁应用；安全只读文件读取和受限代码搜索已通过 `workspace.read_file`、`workspace.search` 接入 ToolDispatcher。
-- AgentRuntime 的审批请求持久化、用户身份校验和暂停/恢复审批流程；PermissionEngine 已接入 ToolDispatcher，allow/deny 决策直接控制执行，require_approval 必须提供与当前调用及策略版本完全匹配的审批绑定。
+- AgentRuntime 对审批请求的创建/决策协调、用户身份校验和暂停/恢复流程；SQLiteRuntimeStore 已提供审批请求与一次性决策的事务性持久化原语，PermissionEngine 已接入 ToolDispatcher，但运行时尚未接通。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
 - Docker 或其他隔离执行后端，以及安全的命令执行工具。
 - SSE 事件流、断线续传、本地 API 身份认证与会话/运行任务 API。
