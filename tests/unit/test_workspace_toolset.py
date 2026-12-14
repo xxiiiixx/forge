@@ -21,6 +21,7 @@ from forge.runtime import AgentRuntime
 from forge.security import PermissionAction, PermissionEngine, PermissionPolicy, PermissionRule
 from forge.workspaces import (
     WORKSPACE_APPLY_PATCH,
+    WORKSPACE_APPLY_PATCH_SET,
     WORKSPACE_GIT_DIFF,
     WORKSPACE_GIT_LOG,
     WORKSPACE_GIT_STATUS,
@@ -170,6 +171,7 @@ async def test_toolset_composes_all_tools_and_denies_by_default(tmp_path) -> Non
             WORKSPACE_SEARCH,
             WORKSPACE_WRITE_FILE,
             WORKSPACE_APPLY_PATCH,
+            WORKSPACE_APPLY_PATCH_SET,
             WORKSPACE_GIT_STATUS,
             WORKSPACE_GIT_DIFF,
             WORKSPACE_GIT_LOG,
