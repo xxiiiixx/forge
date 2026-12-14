@@ -28,7 +28,7 @@
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
 | ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已接入；尚无写入、Shell 或 Git 工具；AgentRuntime 审批暂停/恢复尚未接通 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求及一次性决策记录；支持状态、消息、事件、审批与 Outbox 的原子提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现；审批尚未接入 AgentRuntime |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求、一次性决策及执行边界消费记录；批准凭据与工具开始事件原子消费，支持状态、消息、事件、审批与 Outbox 的事务提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现；审批尚未接入 AgentRuntime |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
