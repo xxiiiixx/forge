@@ -277,7 +277,7 @@ def test_permission_decision_rejects_binding_for_another_tool_or_run() -> None:
 def test_permission_engine_rejects_mismatched_tool_and_call() -> None:
     engine = PermissionEngine(PermissionPolicy())
 
-    with pytest.raises(ValueError, match="名称必须一致"):
+    with pytest.raises(ValueError, match="ToolDefinition 名称必须与 ToolCall 名称一致"):
         engine.evaluate(
             make_state(),
             make_tool("workspace.read_file"),
