@@ -65,14 +65,15 @@
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
 - [x] 增加 Worker 心跳、租约冲突、fencing、过期回收和 SQLite 重启后完整恢复集成测试。
 - [ ] 将 WorkerLeaseReaper 接入未来 FastAPI/Worker 应用的启动与关闭生命周期。
-- [ ] 为未知且不可重放的工具实现人工对账与审批工作流，并补充最终回答提交边界的进程崩溃测试。
+- [ ] 为未知且不可重放的工具实现人工对账与审批工作流。
+- [x] 将最终回答消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交，并增加事务中断回滚、进程提交后崩溃及 SQLite 重启恢复集成测试。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
 - [ ] SSE endpoint、Last-Event-ID 断线续传和客户端重放。
 - [ ] FastAPI 项目、会话和运行任务接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复和旧 Worker 写入阻断。尚需将回收器接入未来应用生命周期；人工对账、审批协调、SSE 与 API 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化执行、维护 Worker 心跳、使用 fencing token 保护状态写入，并通过 WorkerLeaseReaper 将失联任务标记为 interrupted，再由 resume() 安全恢复。已覆盖心跳续租、租约失效回收、SQLite 重启恢复、旧 Worker 写入阻断，以及最终回答事务提交前回滚和提交后进程崩溃恢复。最终 assistant 消息、completed 状态、RUN_COMPLETED 事件和 Outbox 原子提交。尚需将回收器接入未来应用生命周期；人工对账、审批协调、SSE 与 API 尚未实现。
 
 ## 阶段 4：Web 应用
 
