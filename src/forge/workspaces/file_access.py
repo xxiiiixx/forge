@@ -417,8 +417,7 @@ class WorkspaceFileWriter:
         if (
             os.unlink not in supports_dir_fd
             or os.link not in supports_dir_fd
-            or os.replace not in supports_dir_fd
-            or os.link not in getattr(os, "supports_follow_symlinks", set())
+            or os.rename not in supports_dir_fd
         ):
             raise WorkspaceSecureOpenUnavailableError(
                 "当前平台不支持安全的原子工作区写入，已拒绝文件修改"
@@ -537,7 +536,7 @@ class WorkspaceFileWriter:
                 raise WorkspacePathError("目标文件在写入期间发生替换")
 
             if overwrite:
-                os.replace(
+                os.rename(
                     temp_name,
                     target_name,
                     src_dir_fd=parent_fd,
@@ -551,7 +550,6 @@ class WorkspaceFileWriter:
                         target_name,
                         src_dir_fd=parent_fd,
                         dst_dir_fd=parent_fd,
-                        follow_symlinks=False,
                     )
                 except FileExistsError as error:
                     raise WorkspaceFileExistsError("目标文件在写入期间被其他进程创建") from error
