@@ -109,7 +109,7 @@ Python 核心模块负责：
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
 | ToolDispatcher | 已实现参数 Schema 校验、allow/deny 授权回调、超时、输出限制、只读工具并发及执行开始钩子；已接入 `workspace.read_file` 和 `workspace.search` | 尚无写入工具、审批暂停流程或隔离执行后端；重放安全由工具实现者显式声明 |
 | ContextEngine | 目标职责是选择上下文、控制 Token 预算和压缩历史 | 尚未实现，当前仅有预留包目录 |
-| PermissionEngine | 目标职责是评估策略并管理审批 | 尚未实现；当前只有 ToolDispatcher 注入的布尔授权回调，默认拒绝 |
+| PermissionEngine | 已实现第一版独立纯策略评估器：精确工具规则、默认拒绝及 allow/deny/require_approval 决策 | 尚未接入 ToolDispatcher/AgentRuntime；审批持久化、身份验证和暂停/恢复流程尚未实现 |
 | SessionManager | 目标职责是协调会话、运行记录、消息和检查点 | 尚未实现；SQLiteRuntimeStore 只提供底层存储原语 |
 | WorkspaceManager | 目标职责是登记工作区并校验路径边界 | 尚未实现 |
 | ExecutionBackend | 目标职责是在隔离环境中执行受限命令 | 尚未实现 |
