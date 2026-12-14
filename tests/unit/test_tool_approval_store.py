@@ -420,7 +420,9 @@ def test_approval_requires_matching_resolution_event(stores) -> None:
             tool_approval_resolutions=(resolution,),
         )
 
-    assert runtime_store.get_tool_approval(approval.approval_id).status == ToolApprovalStatus.PENDING
+    stored = runtime_store.get_tool_approval(approval.approval_id)
+    assert stored is not None
+    assert stored.status == ToolApprovalStatus.PENDING
     assert runtime_store.get_run(waiting.run_id) == waiting
 
 
@@ -469,7 +471,9 @@ def test_approval_cannot_be_resolved_twice(stores) -> None:
             tool_approval_resolutions=(resolution,),
         )
 
-    assert runtime_store.get_tool_approval(approval.approval_id).status == ToolApprovalStatus.APPROVED
+    stored = runtime_store.get_tool_approval(approval.approval_id)
+    assert stored is not None
+    assert stored.status == ToolApprovalStatus.APPROVED
     assert runtime_store.get_run(waiting.run_id) == current
 
 
