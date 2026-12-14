@@ -60,6 +60,19 @@ class WorkspaceGitChange(ImmutableModel):
     worktree_status: str = Field(min_length=1, max_length=1, description="工作区状态字符")
     untracked: bool = Field(description="是否为未跟踪文件")
     conflicted: bool = Field(description="是否处于未合并冲突状态")
+    head_mode: str | None = Field(default=None, max_length=6, description="HEAD 文件模式")
+    index_mode: str | None = Field(default=None, max_length=6, description="暂存区文件模式")
+    worktree_mode: str | None = Field(default=None, max_length=6, description="工作区文件模式")
+    head_blob_oid: str | None = Field(
+        default=None,
+        pattern="^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+        description="HEAD 中的 Git blob object ID",
+    )
+    index_blob_oid: str | None = Field(
+        default=None,
+        pattern="^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+        description="暂存区中的 Git blob object ID",
+    )
 
 
 class WorkspaceGitStatus(ImmutableModel):
@@ -70,7 +83,7 @@ class WorkspaceGitStatus(ImmutableModel):
     upstream: str | None = Field(default=None, description="配置的上游分支")
     ahead: int = Field(ge=0, strict=True, description="领先上游的提交数")
     behind: int = Field(ge=0, strict=True, description="落后上游的提交数")
-    changes: tuple[WorkspaceGitChange, ...] = Field(description="非敏感路径的文件状态")
+    changes: tuple[WorkspaceGitChange, ...] = Field(description="文件状态；默认省略敏感路径")
     sensitive_changes_omitted: int = Field(
         ge=0,
         strict=True,
@@ -90,8 +103,12 @@ class WorkspaceGitFileStat(ImmutableModel):
     """单个文件在暂存区或工作区差异中的行数摘要。"""
 
     path: str = Field(min_length=1, description="工作区内相对文件路径")
-    additions: int | None = Field(default=None, ge=0, strict=True, description="新增行数；二进制文件为空")
-    deletions: int | None = Field(default=None, ge=0, strict=True, description="删除行数；二进制文件为空")
+    additions: int | None = Field(
+        default=None, ge=0, strict=True, description="新增行数；二进制文件为空"
+    )
+    deletions: int | None = Field(
+        default=None, ge=0, strict=True, description="删除行数；二进制文件为空"
+    )
     binary: bool = Field(description="Git 是否将该文件识别为二进制")
 
 
@@ -354,10 +371,10 @@ class WorkspaceGitInspector:
     def _parse_numstat(cls, output: bytes) -> tuple[WorkspaceGitFileStat, ...]:
         """解析 NUL 分隔的 numstat，兼容文件名中的空格、制表符和换行。"""
         results: list[WorkspaceGitFileStat] = []
-        for record in output.split(b"\\x00"):
+        for record in output.split(b"\x00"):
             if not record:
                 continue
-            fields = record.split(b"\\t", 2)
+            fields = record.split(b"\t", 2)
             if len(fields) != 3 or not fields[2]:
                 raise WorkspaceGitCommandError("Git numstat 返回无法识别的文件记录")
             try:
