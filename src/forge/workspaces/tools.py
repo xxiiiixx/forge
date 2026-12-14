@@ -5,7 +5,8 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
-from forge.tools import ToolDefinition, ToolHandler
+from forge.tools.dispatcher import ToolHandler
+from forge.tools.registry import ToolDefinition
 from forge.workspaces.file_access import WorkspaceFileReader
 
 
@@ -23,8 +24,9 @@ WORKSPACE_READ_FILE_DEFINITION = ToolDefinition(
         "properties": {
             "workspace_id": {
                 "type": "string",
-                "format": "uuid",
-                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+                "minLength": 36,
+                "maxLength": 36,
+                "pattern": "^[0-9a-fA-F-]{36}$",
                 "description": "用户已登记工作区的 UUID",
             },
             "path": {
