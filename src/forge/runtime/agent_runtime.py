@@ -155,7 +155,7 @@ class AgentRuntime:
         if self._runtime_store is not None:
             if _recovery_plan is None:
                 if state.status != RunStatus.QUEUED:
-                    raise ValueError("持久化模式只接受新建的 queued 任务；恢复请使用 resume()")
+                    raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
                 self._runtime_store.create_run(state)
                 previous_state = state
                 state = state.transition(RunStatus.RUNNING, at=self._now())
