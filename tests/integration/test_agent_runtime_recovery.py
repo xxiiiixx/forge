@@ -7,7 +7,6 @@ from uuid import UUID
 import pytest
 
 from forge.events import (
-    RunCompletedData,
     RunInterruptedData,
     RunStartedData,
     RuntimeEventType,
