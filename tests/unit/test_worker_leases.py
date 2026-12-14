@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pytest
 
-from forge.events import RunInterruptedData, RunStartedData, RuntimeEventType, RuntimeEvent
+from forge.events import RunInterruptedData, RunStartedData, RuntimeEventType
 from forge.models import Message, MessageRole, RunBudget, RunState, RunStatus
 from forge.persistence import (
     RunConflictError,
@@ -219,7 +219,9 @@ def test_expired_lease_reaper_atomically_marks_run_interrupted(stores) -> None:
     assert interrupted[0].revision == running.revision + 1
     assert interrupted[0].last_interrupted_at == expired_at
     assert store.get_run(running.run_id) == interrupted[0]
-    assert store.get_run_lease(running.run_id) is None
+    expired_lease = store.get_run_lease(running.run_id)
+    assert expired_lease is not None
+    assert expired_lease.expires_at <= expired_at
 
     events = event_store.list_events(running.run_id)
     assert [event.type for event in events] == [
