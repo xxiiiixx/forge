@@ -1968,6 +1968,19 @@ class SQLiteRuntimeStore:
             raise TypeError("workspace_id 必须是 UUID")
         timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
         with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT registered_at FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+            if row is None:
+                return False
+            registered_at = datetime.fromisoformat(row["registered_at"])
+            if timestamp < registered_at:
+                raise ValueError("工作区注销时间不能早于登记时间")
+
             cursor = connection.execute(
                 """
                 UPDATE workspace_registrations
