@@ -116,9 +116,10 @@ def make_runtime(
 ):
     controller = StopController(clock=lambda: NOW)
     registry = ToolRegistry((make_tool(replay_safe=replay_safe),))
+    handlers = {} if handler is None else {"filesystem.read_file": handler}
     dispatcher = ToolDispatcher(
         registry,
-        {"filesystem.read_file": handler},
+        handlers,
         authorizer=allow_all,
         stop_controller=controller,
     )
