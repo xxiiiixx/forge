@@ -407,6 +407,25 @@ def test_pending_call_cannot_be_removed_without_persisting_a_decision(stores) ->
     assert runtime_store.get_run(waiting.run_id) == waiting
 
 
+def test_waiting_state_cannot_add_call_without_approval_record(stores) -> None:
+    runtime_store, _ = stores
+    state, call, _, _, _ = prepare_invocation(runtime_store)
+    waiting = state.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=2),
+        pending_approval_ids=(call.id,),
+    )
+
+    with pytest.raises(ToolApprovalConflictError, match="一一对应"):
+        runtime_store.commit_run_update(
+            waiting,
+            expected_revision=state.revision,
+        )
+
+    assert runtime_store.get_run(state.run_id) == state
+    assert runtime_store.list_tool_approvals(state.run_id) == ()
+
+
 def test_approval_requires_matching_resolution_event(stores) -> None:
     runtime_store, _ = stores
     waiting, call, _, approval, _ = create_pending_approval(runtime_store)
