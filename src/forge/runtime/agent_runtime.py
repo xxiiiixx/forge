@@ -1156,6 +1156,8 @@ class AgentRuntime:
         events: Sequence[RuntimeEventDraft] = (),
         tool_invocations: Sequence[ToolInvocationDraft] = (),
         tool_invocation_results: Sequence[ToolInvocationResultDraft] = (),
+        tool_approvals: Sequence[ToolApprovalDraft] = (),
+        tool_approval_resolutions: Sequence[ToolApprovalResolutionDraft] = (),
     ) -> RunState:
         """在持久化模式下原子提交状态、消息和事件；内存模式直接返回状态。"""
         if self._runtime_store is None:
@@ -1174,6 +1176,8 @@ class AgentRuntime:
             events=tuple(events),
             tool_invocations=tuple(tool_invocations),
             tool_invocation_results=tuple(tool_invocation_results),
+            tool_approvals=tuple(tool_approvals),
+            tool_approval_resolutions=tuple(tool_approval_resolutions),
             expected_session_sequence=expected_session_sequence,
             lease_token=(
                 self._run_leases[state.run_id].lease_token
