@@ -1072,7 +1072,6 @@ class AgentRuntime:
                 if state.run_id in self._run_leases
                 else None
             ),
-            lease_at=self._now(),
         )
         return committed_state
 
