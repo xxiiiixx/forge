@@ -373,3 +373,60 @@ def test_planner_only_accepts_interrupted_runs() -> None:
 
     with pytest.raises(ValueError, match="interrupted"):
         make_planner().plan(running, messages, (invocation,))
+
+def test_planner_rejects_unverifiable_nonzero_checkpoint() -> None:
+    state, messages, invocation = make_snapshot()
+    tampered_state = state.model_copy(update={"checkpoint_seq": 1})
+
+    plan = make_planner().plan(tampered_state, messages, (invocation,))
+
+    assert plan.can_resume is False
+    assert plan.validation.checkpoint_verified is False
+    assert any(issue.code == "checkpoint_unavailable" for issue in plan.issues)
+
+
+def test_planner_rejects_non_user_initial_run_message() -> None:
+    state, messages, invocation = make_snapshot()
+    tampered_first = messages[0].model_copy(
+        update={"message": messages[0].message.model_copy(update={"role": MessageRole.ASSISTANT})}
+    )
+
+    plan = make_planner().plan(state, (tampered_first, *messages[1:]), (invocation,))
+
+    assert plan.can_resume is False
+    assert any(issue.code == "initial_user_message_missing" for issue in plan.issues)
+
+
+def test_planner_verifies_complete_session_history_through_cursor() -> None:
+    state, messages, invocation = make_snapshot()
+    later = StoredMessage(
+        session_id=state.session_id,
+        run_id=uuid4(),
+        sequence=messages[-1].sequence + 1,
+        message=Message(role=MessageRole.USER, content="后续消息"),
+    )
+
+    plan = make_planner().plan(
+        state,
+        messages,
+        (invocation,),
+        session_messages=(*messages, later),
+    )
+
+    assert plan.can_resume is False
+    assert any(issue.code == "session_message_after_cursor" for issue in plan.issues)
+
+
+def test_planner_rejects_session_history_sequence_gap() -> None:
+    state, messages, invocation = make_snapshot()
+    missing_middle = messages[-1].model_copy(update={"sequence": 4})
+
+    plan = make_planner().plan(
+        state,
+        messages,
+        (invocation,),
+        session_messages=(messages[0], missing_middle),
+    )
+
+    assert plan.can_resume is False
+    assert any(issue.code == "session_message_sequence_gap" for issue in plan.issues)

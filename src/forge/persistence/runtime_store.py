@@ -822,14 +822,17 @@ class SQLiteRuntimeStore:
         after_sequence: int = 0,
         limit: int = 100,
         run_id: UUID | None = None,
+        through_sequence: int | None = None,
     ) -> tuple[StoredMessage, ...]:
-        """按会话序号读取消息；可选按 run_id 过滤。"""
+        """按会话序号读取消息；可选限制运行归属和最大消息游标。"""
         if not isinstance(session_id, UUID):
             raise TypeError("session_id 必须是 UUID")
         self._validate_non_negative_integer(after_sequence, "after_sequence")
         self._validate_page_size(limit)
         if run_id is not None and not isinstance(run_id, UUID):
             raise TypeError("run_id 必须是 UUID 或 None")
+        if through_sequence is not None:
+            self._validate_non_negative_integer(through_sequence, "through_sequence")
 
         query = (
             "SELECT session_id, run_id, sequence, payload_json "
@@ -839,6 +842,9 @@ class SQLiteRuntimeStore:
         if run_id is not None:
             query += " AND run_id = ?"
             parameters.append(str(run_id))
+        if through_sequence is not None:
+            query += " AND sequence <= ?"
+            parameters.append(through_sequence)
         query += " ORDER BY sequence ASC LIMIT ?"
         parameters.append(limit)
 

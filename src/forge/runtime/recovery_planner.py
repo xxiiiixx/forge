@@ -94,8 +94,14 @@ class RecoveryPlanner:
         state: RunState,
         messages: Sequence[StoredMessage],
         tool_invocations: Sequence[StoredToolInvocation],
+        *,
+        session_messages: Sequence[StoredMessage] | None = None,
     ) -> RecoveryPlan:
-        """验证一个 interrupted 快照，并返回工具调用的恢复动作建议。"""
+        """验证一个 interrupted 快照，并返回工具调用的恢复动作建议。
+
+        session_messages 可提供 message_cursor 以内的完整会话历史，以便恢复协调器
+        验证旧上下文和本次运行消息都能从 SQLite 重建。
+        """
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
         if state.status != RunStatus.INTERRUPTED:
@@ -103,12 +109,17 @@ class RecoveryPlanner:
 
         message_items = tuple(messages)
         invocation_items = tuple(tool_invocations)
+        session_items = tuple(session_messages) if session_messages is not None else None
         if any(not isinstance(item, StoredMessage) for item in message_items):
             raise TypeError("messages 中的每一项都必须是 StoredMessage")
         if any(not isinstance(item, StoredToolInvocation) for item in invocation_items):
             raise TypeError(
                 "tool_invocations 中的每一项都必须是 StoredToolInvocation"
             )
+        if session_items is not None and any(
+            not isinstance(item, StoredMessage) for item in session_items
+        ):
+            raise TypeError("session_messages 中的每一项都必须是 StoredMessage")
 
         issues: list[RecoveryIssue] = []
         actions: list[RecoveryAction] = []
@@ -140,6 +151,13 @@ class RecoveryPlanner:
                 RecoveryIssue(code=code, message=message, tool_call_id=tool_call_id)
             )
 
+        # 当前版本尚无检查点仓储；非零序号不能被误认为已经验证。
+        if state.checkpoint_seq != 0:
+            checkpoint_issue(
+                "checkpoint_unavailable",
+                "当前仓储尚未实现检查点读取，无法验证非零 checkpoint_seq",
+            )
+
         # 运行消息按会话序号排序；同一会话的其他运行可能占据中间序号。
         ordered_messages = tuple(sorted(message_items, key=lambda item: item.sequence))
         message_by_id: dict[UUID, StoredMessage] = {}
@@ -160,11 +178,69 @@ class RecoveryPlanner:
 
         if not ordered_messages:
             checkpoint_issue("checkpoint_messages_missing", "运行没有可验证的持久化消息")
-        elif ordered_messages[-1].sequence != state.message_cursor:
-            checkpoint_issue(
-                "message_cursor_mismatch",
-                "RunState.message_cursor 与该运行最后一条持久化消息不一致",
+        else:
+            if ordered_messages[0].message.role != MessageRole.USER:
+                checkpoint_issue(
+                    "initial_user_message_missing",
+                    "运行的第一条持久化消息不是 user 输入",
+                )
+            if ordered_messages[-1].sequence != state.message_cursor:
+                checkpoint_issue(
+                    "message_cursor_mismatch",
+                    "RunState.message_cursor 与该运行最后一条持久化消息不一致",
+                )
+
+        if session_items is not None:
+            ordered_session = tuple(
+                sorted(session_items, key=lambda item: item.sequence)
             )
+            session_by_id: dict[UUID, StoredMessage] = {}
+            session_sequences: set[int] = set()
+            for stored in ordered_session:
+                if stored.session_id != state.session_id:
+                    checkpoint_issue(
+                        "session_message_ownership_mismatch",
+                        "会话历史中存在不属于当前 session_id 的消息",
+                    )
+                if stored.sequence > state.message_cursor:
+                    checkpoint_issue(
+                        "session_message_after_cursor",
+                        "会话历史包含 message_cursor 之后的消息",
+                    )
+                if stored.message.id in session_by_id or stored.sequence in session_sequences:
+                    checkpoint_issue(
+                        "duplicate_session_message",
+                        "可重建的会话历史包含重复消息 ID 或序号",
+                    )
+                session_by_id[stored.message.id] = stored
+                session_sequences.add(stored.sequence)
+
+            if not ordered_session or ordered_session[-1].sequence != state.message_cursor:
+                checkpoint_issue(
+                    "session_message_cursor_mismatch",
+                    "完整会话历史未能覆盖运行 message_cursor",
+                )
+            if ordered_session and ordered_session[0].sequence != 1:
+                checkpoint_issue(
+                    "session_message_history_incomplete",
+                    "会话历史缺少最早的持久化消息",
+                )
+            if any(
+                current.sequence != previous.sequence + 1
+                for previous, current in zip(ordered_session, ordered_session[1:])
+            ):
+                checkpoint_issue(
+                    "session_message_sequence_gap",
+                    "会话历史存在序号缺口，无法完整重建上下文",
+                )
+            if any(
+                session_by_id.get(stored.message.id) != stored
+                for stored in ordered_messages
+            ):
+                checkpoint_issue(
+                    "run_message_missing_from_session",
+                    "运行消息未全部包含在可重建的会话历史中",
+                )
 
         assistant_calls: dict[UUID, tuple[StoredMessage, int, ToolCall]] = {}
         assistant_tool_call_count = 0
