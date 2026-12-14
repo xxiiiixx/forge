@@ -129,10 +129,12 @@ async def test_list_approvals_requires_authorized_principal_and_returns_safe_sum
     run_id = uuid4()
     approval = make_approval(run_id)
     principals: list[str] = []
-    principal_resolver = lambda request: "user:alice"
-    run_authorizer = lambda principal, requested_run, store: (
-        principals.append(principal) or requested_run == run_id
-    )
+    def principal_resolver(request):
+        return "user:alice"
+
+    def run_authorizer(principal, requested_run, store):
+        principals.append(principal)
+        return requested_run == run_id
     settings = ForgeApiSettings(database_path=tmp_path / "api.db")
     router = create_approval_router(
         principal_resolver=principal_resolver,
@@ -171,11 +173,14 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
     run_id = uuid4()
     approval_id = uuid4()
     runtime = FakeRuntime(run_id)
-    principal_resolver = lambda request: "authenticated:reviewer-7"
-    run_authorizer = lambda principal, requested_run, store: principal.startswith(
-        "authenticated:"
-    )
-    runtime_provider = lambda principal, requested_run: runtime
+    def principal_resolver(request):
+        return "authenticated:reviewer-7"
+
+    def run_authorizer(principal, requested_run, store):
+        return principal.startswith("authenticated:")
+
+    def runtime_provider(principal, requested_run):
+        return runtime
     settings = ForgeApiSettings(database_path=tmp_path / "api.db")
     router = create_approval_router(
         principal_resolver=principal_resolver,
@@ -212,8 +217,11 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
 @pytest.mark.asyncio
 async def test_approval_routes_hide_runs_denied_by_host_access_policy(tmp_path) -> None:
     run_id = uuid4()
-    principal_resolver = lambda request: "user:alice"
-    run_authorizer = lambda principal, requested_run, store: False
+    def principal_resolver(request):
+        return "user:alice"
+
+    def run_authorizer(principal, requested_run, store):
+        return False
     settings = ForgeApiSettings(database_path=tmp_path / "api.db")
     router = create_approval_router(
         principal_resolver=principal_resolver,
