@@ -145,6 +145,7 @@ def test_require_approval_builds_binding_to_run_call_arguments_and_policy() -> N
     assert binding.tool_call_id == call_id
     assert binding.tool_name == call.name
     assert binding.workspace_id == workspace_id
+    assert binding.policy_id == engine.policy.policy_id
     assert binding.policy_version == 7
     assert len(binding.arguments_sha256) == 64
 
@@ -216,24 +217,36 @@ def test_permission_policy_rejects_default_allow_and_duplicate_rules() -> None:
 
 
 def test_permission_decision_requires_binding_only_for_approval() -> None:
+    run_id = uuid4()
+    call_id = uuid4()
+    policy_id = uuid4()
     binding = PermissionRequestBinding(
-        run_id=uuid4(),
-        tool_call_id=uuid4(),
+        run_id=run_id,
+        tool_call_id=call_id,
         tool_name="workspace.write_file",
         arguments_sha256="a" * 64,
+        policy_id=policy_id,
         policy_version=1,
     )
 
     with pytest.raises(ValidationError):
         PermissionDecision(
+            run_id=run_id,
+            tool_call_id=call_id,
+            tool_name="workspace.write_file",
             action=PermissionAction.REQUIRE_APPROVAL,
             reason="需要审批",
+            policy_id=policy_id,
             policy_version=1,
         )
     with pytest.raises(ValidationError):
         PermissionDecision(
+            run_id=run_id,
+            tool_call_id=call_id,
+            tool_name="workspace.write_file",
             action=PermissionAction.ALLOW,
             reason="允许",
+            policy_id=policy_id,
             policy_version=1,
             approval_binding=binding,
         )
