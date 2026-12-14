@@ -16,7 +16,6 @@ from forge.security.permissions import (
     PermissionAction,
     PermissionDecision,
     PermissionEngine,
-    PermissionRequestBinding,
 )
 from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
 
