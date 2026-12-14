@@ -163,7 +163,9 @@ def test_review_summarizes_file_kinds_hashes_stats_and_risks(review_workspace) -
 
     (root / "new-staged.txt").write_text("first\nsecond\n", encoding="utf-8")
     git("add", "new-staged.txt")
-    (root / "untracked.txt").write_text("new file\n", encoding="utf-8")
+    untracked_directory = root / "untracked-dir"
+    untracked_directory.mkdir()
+    (untracked_directory / "nested.txt").write_text("new file\n", encoding="utf-8")
     (root / "delete-me.txt").unlink()
 
     workflow = root / ".github" / "workflows"
