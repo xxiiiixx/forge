@@ -1,7 +1,6 @@
 """将已授权工作区的安全只读文件读取能力注册为模型工具。"""
 
-import json
-from collections.abc import Mapping
+from collections.abc import Mapping  # noqa: I001
 from typing import Any
 from uuid import UUID
 
@@ -150,11 +149,7 @@ def create_workspace_search_handlers(
             case_sensitive=arguments.get("case_sensitive", False),
             max_results=arguments.get("max_results", 20),
         )
-        return json.dumps(
-            result.model_dump(mode="json"),
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        return result.model_dump_json()
 
     return {WORKSPACE_SEARCH: search}
 
