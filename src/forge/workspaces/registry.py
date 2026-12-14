@@ -38,6 +38,14 @@ class WorkspaceRootUnavailableError(WorkspacePathError):
     """工作区根目录在登记后消失或被替换。"""
 
 
+class WorkspaceFileNotFoundError(WorkspaceError, FileNotFoundError):
+    """工作区内指定文件或目录组件不存在。"""
+
+
+class WorkspaceSecureOpenUnavailableError(WorkspaceError):
+    """当前平台不具备安全目录文件描述符打开能力。"""
+
+
 class Workspace(ImmutableModel):
     """一个由用户明确授权的本地目录。"""
 
