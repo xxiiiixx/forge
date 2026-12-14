@@ -96,7 +96,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-RecoveryPlanner 提交 `efcdaa7` 的 GitHub Actions Push #150 已通过：406 项测试通过。RecoveryCoordinator 合并后的 CI 已通过 416 项测试；后续提交仍以各自对应的 CI 结果为准。
+Worker 租约与心跳实现提交 `04cb7bfd` 的 GitHub Actions Push #49268695017 已通过：`438 passed`，Ruff 与 Python compileall 均通过。后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 
