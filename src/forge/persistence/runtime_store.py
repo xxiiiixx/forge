@@ -938,13 +938,26 @@ class SQLiteRuntimeStore:
             return None
         return RunState.model_validate_json(row["payload_json"])
 
-    def save_run(self, state: RunState, *, expected_revision: int) -> RunState:
-        """使用 revision compare-and-swap 保存状态，拒绝覆盖其他 worker 的更新。"""
+    def save_run(
+        self,
+        state: RunState,
+        *,
+        expected_revision: int,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
+    ) -> RunState:
+        """使用 revision compare-and-swap 保存状态，并在存在租约时执行 fencing。"""
         self._validate_next_revision(state, expected_revision)
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
+            self._check_run_lease_in_transaction(
+                connection,
+                state.run_id,
+                lease_token,
+                at=lease_at,
+            )
             self._check_run_revision(row, state, expected_revision)
             self._check_message_cursor(connection, state)
 
@@ -988,6 +1001,8 @@ class SQLiteRuntimeStore:
         messages: Iterable[Message],
         *,
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> tuple[StoredMessage, ...]:
         """在一个事务中追加消息批次，并按输入顺序分配连续会话序号。"""
         if not isinstance(session_id, UUID) or not isinstance(run_id, UUID):
@@ -1002,6 +1017,12 @@ class SQLiteRuntimeStore:
             return ()
 
         with self._event_store.transaction() as connection:
+            self._check_run_lease_in_transaction(
+                connection,
+                run_id,
+                lease_token,
+                at=lease_at,
+            )
             return self._append_messages_in_transaction(
                 connection,
                 session_id,
@@ -1057,6 +1078,8 @@ class SQLiteRuntimeStore:
         event: RuntimeEventDraft,
         at: datetime | None = None,
         allow_replay: bool = False,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> StoredToolInvocation:
         """原子记录首次执行或明确允许的安全重放开始事件。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
@@ -1076,6 +1099,12 @@ class SQLiteRuntimeStore:
         if timestamp != event.created_at:
             raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
         with self._event_store.transaction() as connection:
+            self._check_run_lease_in_transaction(
+                connection,
+                run_id,
+                lease_token,
+                at=lease_at,
+            )
             run_row = self._get_run_row(connection, run_id)
             if run_row is None:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
@@ -1412,6 +1441,8 @@ class SQLiteRuntimeStore:
         tool_invocations: Iterable[ToolInvocationDraft] = (),
         tool_invocation_results: Iterable[ToolInvocationResultDraft] = (),
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> tuple[RunState, tuple[StoredMessage, ...], tuple[RuntimeEvent, ...]]:
         """原子提交新状态、消息、事件和 Outbox，适用于运行时检查点。
 
@@ -1461,6 +1492,12 @@ class SQLiteRuntimeStore:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
+            self._check_run_lease_in_transaction(
+                connection,
+                state.run_id,
+                lease_token,
+                at=lease_at,
+            )
             self._check_run_revision(row, state, expected_revision)
             previous_state = RunState.model_validate_json(row["payload_json"])
             if (
