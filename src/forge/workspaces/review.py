@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
@@ -17,7 +17,6 @@ from forge.workspaces.file_access import WorkspaceFileReader, WorkspaceFileTooLa
 from forge.workspaces.git_access import WorkspaceGitChange, WorkspaceGitFileStat, WorkspaceGitInspector
 from forge.workspaces.registry import (
     WorkspaceError,
-    WorkspaceFileNotFoundError,
     WorkspaceRegistry,
 )
 
@@ -313,7 +312,7 @@ class WorkspaceChangeReviewer:
         *,
         max_review_files: int = _DEFAULT_MAX_REVIEW_FILES,
         max_file_hash_bytes: int = _DEFAULT_MAX_FILE_HASH_BYTES,
-        clock: object | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not isinstance(registry, WorkspaceRegistry):
             raise TypeError("registry 必须是 WorkspaceRegistry 实例")
@@ -500,7 +499,7 @@ class WorkspaceChangeReviewer:
             except WorkspaceFileTooLargeError:
                 hash_state = "too_large"
                 worktree_sha256 = None
-            except (WorkspaceError, WorkspaceFileNotFoundError):
+            except WorkspaceError:
                 hash_state = "unreadable"
                 worktree_sha256 = None
             else:
