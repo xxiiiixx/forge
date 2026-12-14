@@ -679,6 +679,7 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             "UPDATE runtime_runs SET payload_json = ? WHERE run_id = ?",
             (json.dumps(legacy_payload), str(state.run_id)),
         )
+        connection.execute("DROP TABLE workspace_registrations")
         connection.execute("DROP TABLE workspace_change_review_verifications")
         connection.execute("DROP TABLE workspace_change_reviews")
         connection.execute("DROP TABLE tool_approvals")
@@ -702,7 +703,7 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             FROM runtime_store_schema_migrations
             """
         ).fetchone()
-    assert row["version"] == 6
+    assert row["version"] == 7
     reopened_event_store.close()
 
 
@@ -865,6 +866,6 @@ def test_runtime_store_v5_migration_preserves_existing_tool_invocations(tmp_path
         row = connection.execute(
             "SELECT MAX(version) AS version FROM runtime_store_schema_migrations"
         ).fetchone()
-    assert row["version"] == 6
+    assert row["version"] == 7
     reopened_event_store.close()
 
