@@ -30,7 +30,7 @@ class RecoveryCoordinator:
     """读取持久化快照、调用 RecoveryPlanner，并原子地重新入队。
 
     本协调器不执行工具。它只允许 can_resume=True 的运行迁移为 queued；
-    工具调用的首次执行、安全重放和结果复用由后续 AgentRuntime 阶段处理。
+    工具调用的首次执行、安全重放和结果复用由 AgentRuntime.resume() 处理。
     """
 
     _MESSAGE_PAGE_SIZE = 1000
