@@ -2,16 +2,17 @@
 
 import hashlib
 import json
+import math
 import sqlite3
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.events import RuntimeEvent, RuntimeEventType, ToolCallStartedData
+from forge.events import RunInterruptedData, RuntimeEvent, RuntimeEventType, ToolCallStartedData
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.validation import normalize_utc_timestamp
@@ -39,6 +40,85 @@ class MessageSequenceConflictError(RuntimeStoreError):
 
 class ToolInvocationConflictError(RuntimeStoreError):
     """工具调用记录的生命周期、参数或结果关联发生冲突。"""
+
+
+class WorkerLeaseConflictError(RuntimeStoreError):
+    """Worker 标识仍被一个有效租约占用。"""
+
+
+class WorkerLeaseLostError(RuntimeStoreError):
+    """Worker 心跳租约已过期或 fencing token 已失效。"""
+
+
+class RunLeaseConflictError(RuntimeStoreError):
+    """运行任务已被其他有效 Worker 认领。"""
+
+
+class RunLeaseLostError(RuntimeStoreError):
+    """运行租约已过期或 fencing token 已失效。"""
+
+
+class WorkerLease(ImmutableModel):
+    """Worker 进程当前持有的心跳租约。"""
+
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: UUID
+    registered_at: datetime
+    heartbeat_at: datetime
+    expires_at: datetime
+
+    @field_validator("worker_id")
+    @classmethod
+    def validate_worker_id(cls, value: str) -> str:
+        if not value or value != value.strip():
+            raise ValueError("worker_id 不能为空或包含首尾空白")
+        return value
+
+    @field_validator("registered_at", "heartbeat_at", "expires_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime, info: object) -> datetime:
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_lease_window(self) -> "WorkerLease":
+        if self.heartbeat_at < self.registered_at:
+            raise ValueError("Worker 心跳时间不能早于注册时间")
+        if self.expires_at <= self.heartbeat_at:
+            raise ValueError("Worker 租约过期时间必须晚于心跳时间")
+        return self
+
+
+class RunLease(ImmutableModel):
+    """单个运行任务的 fencing 租约。"""
+
+    run_id: UUID
+    worker_id: str = Field(min_length=1, max_length=128)
+    worker_lease_token: UUID
+    lease_token: UUID
+    generation: int = Field(gt=0, strict=True)
+    acquired_at: datetime
+    heartbeat_at: datetime
+    expires_at: datetime
+
+    @field_validator("worker_id")
+    @classmethod
+    def validate_worker_id(cls, value: str) -> str:
+        if not value or value != value.strip():
+            raise ValueError("worker_id 不能为空或包含首尾空白")
+        return value
+
+    @field_validator("acquired_at", "heartbeat_at", "expires_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime, info: object) -> datetime:
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_lease_window(self) -> "RunLease":
+        if self.heartbeat_at < self.acquired_at:
+            raise ValueError("运行租约心跳时间不能早于认领时间")
+        if self.expires_at < self.heartbeat_at:
+            raise ValueError("运行租约过期时间不能早于心跳时间")
+        return self
 
 
 class StoredMessage(ImmutableModel):
@@ -234,7 +314,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 2
+    _SCHEMA_VERSION = 3
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -379,6 +459,492 @@ class SQLiteRuntimeStore:
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
+                current_version = 2
+
+            if current_version < 3:
+                connection.execute(
+                    """
+                    CREATE TABLE runtime_workers (
+                        worker_id TEXT PRIMARY KEY,
+                        lease_token TEXT NOT NULL,
+                        registered_at TEXT NOT NULL,
+                        heartbeat_at TEXT NOT NULL,
+                        lease_expires_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_runtime_workers_expiry
+                    ON runtime_workers (lease_expires_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE runtime_run_leases (
+                        run_id TEXT PRIMARY KEY,
+                        worker_id TEXT NOT NULL,
+                        worker_lease_token TEXT NOT NULL,
+                        lease_token TEXT NOT NULL,
+                        generation INTEGER NOT NULL CHECK (generation > 0),
+                        acquired_at TEXT NOT NULL,
+                        heartbeat_at TEXT NOT NULL,
+                        lease_expires_at TEXT NOT NULL,
+                        FOREIGN KEY (run_id)
+                            REFERENCES runtime_runs (run_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (worker_id)
+                            REFERENCES runtime_workers (worker_id)
+                            ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_runtime_run_leases_expiry
+                    ON runtime_run_leases (lease_expires_at, worker_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (3, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+
+    def register_worker(
+        self,
+        worker_id: str,
+        *,
+        lease_seconds: float = 30.0,
+        now: datetime | None = None,
+    ) -> WorkerLease:
+        """注册 Worker；仅允许创建新租约或接管已过期的同名 Worker。"""
+        worker_id = self._validate_worker_id(worker_id)
+        duration = self._validate_lease_seconds(lease_seconds)
+        token = uuid4()
+        with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            expires_at = timestamp + timedelta(seconds=duration)
+            row = connection.execute(
+                "SELECT lease_token, lease_expires_at FROM runtime_workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            if row is not None:
+                current_expiry = self._decode_lease_timestamp(row["lease_expires_at"])
+                if current_expiry > timestamp:
+                    raise WorkerLeaseConflictError(f"worker_id={worker_id} 仍持有有效租约")
+                connection.execute(
+                    """
+                    UPDATE runtime_workers
+                    SET lease_token = ?, registered_at = ?, heartbeat_at = ?,
+                        lease_expires_at = ?
+                    WHERE worker_id = ?
+                    """,
+                    (
+                        str(token),
+                        self._encode_lease_timestamp(timestamp),
+                        self._encode_lease_timestamp(timestamp),
+                        self._encode_lease_timestamp(expires_at),
+                        worker_id,
+                    ),
+                )
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO runtime_workers (
+                        worker_id, lease_token, registered_at, heartbeat_at, lease_expires_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        worker_id,
+                        str(token),
+                        self._encode_lease_timestamp(timestamp),
+                        self._encode_lease_timestamp(timestamp),
+                        self._encode_lease_timestamp(expires_at),
+                    ),
+                )
+        return WorkerLease(
+            worker_id=worker_id,
+            lease_token=token,
+            registered_at=timestamp,
+            heartbeat_at=timestamp,
+            expires_at=expires_at,
+        )
+
+    def heartbeat_worker(
+        self,
+        worker_id: str,
+        lease_token: UUID,
+        *,
+        lease_seconds: float = 30.0,
+        now: datetime | None = None,
+        run_id: UUID | None = None,
+        run_lease_token: UUID | None = None,
+    ) -> WorkerLease:
+        """续租 Worker 和其运行租约；可选验证当前任务仍由该租约持有。"""
+        worker_id = self._validate_worker_id(worker_id)
+        if not isinstance(lease_token, UUID):
+            raise TypeError("lease_token 必须是 UUID")
+        if (run_id is None) != (run_lease_token is None):
+            raise ValueError("run_id 和 run_lease_token 必须同时提供")
+        if run_id is not None and (
+            not isinstance(run_id, UUID) or not isinstance(run_lease_token, UUID)
+        ):
+            raise TypeError("run_id 和 run_lease_token 必须是 UUID")
+        duration = self._validate_lease_seconds(lease_seconds)
+        with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            expires_at = timestamp + timedelta(seconds=duration)
+            timestamp_text = self._encode_lease_timestamp(timestamp)
+            expires_text = self._encode_lease_timestamp(expires_at)
+            cursor = connection.execute(
+                """
+                UPDATE runtime_workers
+                SET heartbeat_at = ?, lease_expires_at = ?
+                WHERE worker_id = ? AND lease_token = ? AND lease_expires_at > ?
+                """,
+                (timestamp_text, expires_text, worker_id, str(lease_token), timestamp_text),
+            )
+            if cursor.rowcount != 1:
+                raise WorkerLeaseLostError(f"worker_id={worker_id} 的心跳租约已失效")
+            connection.execute(
+                """
+                UPDATE runtime_run_leases
+                SET heartbeat_at = ?, lease_expires_at = ?
+                WHERE worker_id = ? AND worker_lease_token = ?
+                  AND EXISTS (
+                      SELECT 1 FROM runtime_runs
+                      WHERE runtime_runs.run_id = runtime_run_leases.run_id
+                        AND runtime_runs.status = 'running'
+                  )
+                """,
+                (timestamp_text, expires_text, worker_id, str(lease_token)),
+            )
+            if run_id is not None:
+                run_row = self._get_run_row(connection, run_id)
+                if run_row is None or run_row["status"] != RunStatus.RUNNING.value:
+                    raise RunLeaseLostError(f"run_id={run_id} 已不处于 running 状态")
+                self._check_run_lease_in_transaction(
+                    connection,
+                    run_id,
+                    run_lease_token,
+                    at=timestamp,
+                )
+            row = connection.execute(
+                "SELECT registered_at FROM runtime_workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+        return WorkerLease(
+            worker_id=worker_id,
+            lease_token=lease_token,
+            registered_at=self._decode_lease_timestamp(row["registered_at"]),
+            heartbeat_at=timestamp,
+            expires_at=expires_at,
+        )
+
+    def claim_run(
+        self,
+        run_id: UUID,
+        worker_id: str,
+        worker_lease_token: UUID,
+        *,
+        now: datetime | None = None,
+    ) -> RunLease:
+        """使用有效 Worker 租约认领 queued 任务，并生成 fencing generation。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        worker_id = self._validate_worker_id(worker_id)
+        if not isinstance(worker_lease_token, UUID):
+            raise TypeError("worker_lease_token 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            timestamp_text = self._encode_lease_timestamp(timestamp)
+            worker = connection.execute(
+                """
+                SELECT lease_token, lease_expires_at
+                FROM runtime_workers WHERE worker_id = ?
+                """,
+                (worker_id,),
+            ).fetchone()
+            if (
+                worker is None
+                or worker["lease_token"] != str(worker_lease_token)
+                or self._decode_lease_timestamp(worker["lease_expires_at"]) <= timestamp
+            ):
+                raise WorkerLeaseLostError(f"worker_id={worker_id} 没有有效的心跳租约")
+
+            run_row = self._get_run_row(connection, run_id)
+            if run_row is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            state = RunState.model_validate_json(run_row["payload_json"])
+            if state.status != RunStatus.QUEUED:
+                raise RunConflictError("只有 queued 状态的任务才能被 Worker 认领")
+
+            previous = connection.execute(
+                """
+                SELECT l.*, w.lease_token AS current_worker_token,
+                       w.lease_expires_at AS worker_expires_at
+                FROM runtime_run_leases AS l
+                LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
+                WHERE l.run_id = ?
+                """,
+                (str(run_id),),
+            ).fetchone()
+            generation = 1
+            if previous is not None:
+                generation = int(previous["generation"]) + 1
+                previous_worker_expiry = (
+                    self._decode_lease_timestamp(previous["worker_expires_at"])
+                    if previous["worker_expires_at"] is not None
+                    else timestamp
+                )
+                previous_is_active = (
+                    previous["lease_expires_at"] > timestamp_text
+                    and previous["current_worker_token"] == previous["worker_lease_token"]
+                    and previous_worker_expiry > timestamp
+                )
+                if previous_is_active:
+                    raise RunLeaseConflictError(f"run_id={run_id} 已被有效 Worker 认领")
+                connection.execute(
+                    """
+                    UPDATE runtime_run_leases
+                    SET worker_id = ?, worker_lease_token = ?, lease_token = ?,
+                        generation = ?, acquired_at = ?, heartbeat_at = ?,
+                        lease_expires_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        worker_id,
+                        str(worker_lease_token),
+                        str(uuid4()),
+                        generation,
+                        timestamp_text,
+                        timestamp_text,
+                        worker["lease_expires_at"],
+                        str(run_id),
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM runtime_run_leases WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+            else:
+                token = uuid4()
+                connection.execute(
+                    """
+                    INSERT INTO runtime_run_leases (
+                        run_id, worker_id, worker_lease_token, lease_token,
+                        generation, acquired_at, heartbeat_at, lease_expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(run_id),
+                        worker_id,
+                        str(worker_lease_token),
+                        str(token),
+                        generation,
+                        timestamp_text,
+                        timestamp_text,
+                        worker["lease_expires_at"],
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM runtime_run_leases WHERE run_id = ?",
+                    (str(run_id),),
+                ).fetchone()
+        return self._run_lease_from_row(row)
+
+    def get_run_lease(self, run_id: UUID) -> RunLease | None:
+        """读取运行当前租约，供运行协调和监控使用。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM runtime_run_leases WHERE run_id = ?",
+                (str(run_id),),
+            ).fetchone()
+        return self._run_lease_from_row(row) if row is not None else None
+
+    def release_run_lease(
+        self,
+        run_id: UUID,
+        lease_token: UUID,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """释放已不处于 running 的运行租约；运行中任务必须等待完成或租约过期。"""
+        if not isinstance(run_id, UUID) or not isinstance(lease_token, UUID):
+            raise TypeError("run_id 和 lease_token 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            run_row = self._get_run_row(connection, run_id)
+            if run_row is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            if run_row["status"] == RunStatus.RUNNING.value:
+                raise RunLeaseConflictError("running 任务不能主动释放租约")
+            released_at = self._encode_lease_timestamp(
+                normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            )
+            cursor = connection.execute(
+                """
+                UPDATE runtime_run_leases
+                SET heartbeat_at = ?, lease_expires_at = ?
+                WHERE run_id = ? AND lease_token = ?
+                """,
+                (released_at, released_at, str(run_id), str(lease_token)),
+            )
+            return cursor.rowcount == 1
+
+    def reap_expired_runs(
+        self,
+        *,
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> tuple[RunState, ...]:
+        """将心跳或运行租约过期的 running 任务原子标记为 interrupted。"""
+        self._validate_page_size(limit)
+        with self._event_store.transaction() as connection:
+            timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
+            timestamp_text = self._encode_lease_timestamp(timestamp)
+            rows = connection.execute(
+                """
+                SELECT r.run_id, r.payload_json, l.lease_token
+                FROM runtime_runs AS r
+                LEFT JOIN runtime_run_leases AS l ON l.run_id = r.run_id
+                LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
+                WHERE r.status = ?
+                  AND (
+                      l.run_id IS NULL
+                      OR l.lease_expires_at <= ?
+                      OR w.worker_id IS NULL
+                      OR l.worker_lease_token != w.lease_token
+                      OR w.lease_expires_at <= ?
+                  )
+                ORDER BY COALESCE(l.lease_expires_at, '') ASC, r.run_id ASC
+                LIMIT ?
+                """,
+                (RunStatus.RUNNING.value, timestamp_text, timestamp_text, limit),
+            ).fetchall()
+            interrupted_runs: list[RunState] = []
+            for row in rows:
+                state = RunState.model_validate_json(row["payload_json"])
+                if state.status != RunStatus.RUNNING:
+                    continue
+                interrupted = state.transition(RunStatus.INTERRUPTED, at=timestamp)
+                event = RuntimeEventDraft(
+                    run_id=interrupted.run_id,
+                    session_id=interrupted.session_id,
+                    type=RuntimeEventType.RUN_INTERRUPTED,
+                    created_at=timestamp,
+                    state_revision=interrupted.revision,
+                    data=RunInterruptedData(
+                        reason="Worker 心跳或运行租约过期，任务已被安全回收"
+                    ),
+                )
+                cursor = connection.execute(
+                    """
+                    UPDATE runtime_runs
+                    SET revision = ?, status = ?, payload_json = ?
+                    WHERE run_id = ? AND revision = ? AND status = ?
+                    """,
+                    (
+                        interrupted.revision,
+                        interrupted.status.value,
+                        interrupted.model_dump_json(),
+                        str(interrupted.run_id),
+                        state.revision,
+                        RunStatus.RUNNING.value,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    continue
+                self._event_store.append_many_in_transaction(connection, (event,))
+                interrupted_runs.append(interrupted)
+        return tuple(interrupted_runs)
+
+    @staticmethod
+    def _run_lease_from_row(row: sqlite3.Row) -> RunLease:
+        return RunLease(
+            run_id=UUID(row["run_id"]),
+            worker_id=row["worker_id"],
+            worker_lease_token=UUID(row["worker_lease_token"]),
+            lease_token=UUID(row["lease_token"]),
+            generation=int(row["generation"]),
+            acquired_at=SQLiteRuntimeStore._decode_lease_timestamp(row["acquired_at"]),
+            heartbeat_at=SQLiteRuntimeStore._decode_lease_timestamp(row["heartbeat_at"]),
+            expires_at=SQLiteRuntimeStore._decode_lease_timestamp(row["lease_expires_at"]),
+        )
+
+    @staticmethod
+    def _encode_lease_timestamp(value: datetime) -> str:
+        return normalize_utc_timestamp(value, "timestamp").isoformat(timespec="microseconds")
+
+    @staticmethod
+    def _decode_lease_timestamp(value: str) -> datetime:
+        return datetime.fromisoformat(value).astimezone(UTC)
+
+    @staticmethod
+    def _validate_worker_id(value: str) -> str:
+        if not isinstance(value, str) or not value or value != value.strip():
+            raise ValueError("worker_id 不能为空或包含首尾空白")
+        if len(value) > 128:
+            raise ValueError("worker_id 长度不能超过 128")
+        return value
+
+    @staticmethod
+    def _validate_lease_seconds(value: float) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError("lease_seconds 必须是数字")
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("lease_seconds 必须是有限的正数")
+        return float(value)
+
+    @staticmethod
+    def _check_run_lease_in_transaction(
+        connection: sqlite3.Connection,
+        run_id: UUID,
+        lease_token: UUID | None,
+        *,
+        at: datetime | None = None,
+        allow_expired: bool = False,
+    ) -> None:
+        """在业务写事务内校验 fencing token 和双层租约有效期。"""
+        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "lease_at")
+        row = connection.execute(
+            """
+            SELECT l.lease_token, l.worker_lease_token, l.lease_expires_at,
+                   w.lease_token AS current_worker_token,
+                   w.lease_expires_at AS worker_expires_at
+            FROM runtime_run_leases AS l
+            LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
+            WHERE l.run_id = ?
+            """,
+            (str(run_id),),
+        ).fetchone()
+        if row is None:
+            if lease_token is not None:
+                raise RunLeaseLostError(f"run_id={run_id} 的运行租约不存在")
+            return
+        worker_token_matches = row["worker_lease_token"] == row["current_worker_token"]
+        worker_expiry = (
+            SQLiteRuntimeStore._decode_lease_timestamp(row["worker_expires_at"])
+            if row["worker_expires_at"] is not None
+            else None
+        )
+        run_expiry = SQLiteRuntimeStore._decode_lease_timestamp(row["lease_expires_at"])
+        is_active = (
+            worker_token_matches
+            and worker_expiry is not None
+            and worker_expiry > timestamp
+            and run_expiry > timestamp
+        )
+        if lease_token is None:
+            if allow_expired and not is_active:
+                return
+            raise RunLeaseLostError(f"run_id={run_id} 的运行租约需要有效 fencing token")
+        if row["lease_token"] != str(lease_token) or not is_active:
+            raise RunLeaseLostError(f"run_id={run_id} 的运行租约已失效或 fencing token 不匹配")
 
     def create_run(self, state: RunState) -> RunState:
         """创建 revision=0 的排队任务；相同初始快照的重试具有幂等性。"""
@@ -416,13 +982,26 @@ class SQLiteRuntimeStore:
             return None
         return RunState.model_validate_json(row["payload_json"])
 
-    def save_run(self, state: RunState, *, expected_revision: int) -> RunState:
-        """使用 revision compare-and-swap 保存状态，拒绝覆盖其他 worker 的更新。"""
+    def save_run(
+        self,
+        state: RunState,
+        *,
+        expected_revision: int,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
+    ) -> RunState:
+        """使用 revision compare-and-swap 保存状态，并在存在租约时执行 fencing。"""
         self._validate_next_revision(state, expected_revision)
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
+            self._check_run_lease_in_transaction(
+                connection,
+                state.run_id,
+                lease_token,
+                at=lease_at,
+            )
             self._check_run_revision(row, state, expected_revision)
             self._check_message_cursor(connection, state)
 
@@ -449,6 +1028,8 @@ class SQLiteRuntimeStore:
         message: Message,
         *,
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> StoredMessage:
         """追加一条消息并分配会话内序号；相同消息 ID 的相同重试不会重复插入。"""
         stored = self.append_messages(
@@ -456,6 +1037,8 @@ class SQLiteRuntimeStore:
             run_id,
             (message,),
             expected_session_sequence=expected_session_sequence,
+            lease_token=lease_token,
+            lease_at=lease_at,
         )
         return stored[0]
 
@@ -466,6 +1049,8 @@ class SQLiteRuntimeStore:
         messages: Iterable[Message],
         *,
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> tuple[StoredMessage, ...]:
         """在一个事务中追加消息批次，并按输入顺序分配连续会话序号。"""
         if not isinstance(session_id, UUID) or not isinstance(run_id, UUID):
@@ -480,6 +1065,12 @@ class SQLiteRuntimeStore:
             return ()
 
         with self._event_store.transaction() as connection:
+            self._check_run_lease_in_transaction(
+                connection,
+                run_id,
+                lease_token,
+                at=lease_at,
+            )
             return self._append_messages_in_transaction(
                 connection,
                 session_id,
@@ -535,6 +1126,8 @@ class SQLiteRuntimeStore:
         event: RuntimeEventDraft,
         at: datetime | None = None,
         allow_replay: bool = False,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> StoredToolInvocation:
         """原子记录首次执行或明确允许的安全重放开始事件。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
@@ -554,6 +1147,12 @@ class SQLiteRuntimeStore:
         if timestamp != event.created_at:
             raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
         with self._event_store.transaction() as connection:
+            self._check_run_lease_in_transaction(
+                connection,
+                run_id,
+                lease_token,
+                at=lease_at,
+            )
             run_row = self._get_run_row(connection, run_id)
             if run_row is None:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
@@ -890,6 +1489,8 @@ class SQLiteRuntimeStore:
         tool_invocations: Iterable[ToolInvocationDraft] = (),
         tool_invocation_results: Iterable[ToolInvocationResultDraft] = (),
         expected_session_sequence: int | None = None,
+        lease_token: UUID | None = None,
+        lease_at: datetime | None = None,
     ) -> tuple[RunState, tuple[StoredMessage, ...], tuple[RuntimeEvent, ...]]:
         """原子提交新状态、消息、事件和 Outbox，适用于运行时检查点。
 
@@ -939,8 +1540,18 @@ class SQLiteRuntimeStore:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
-            self._check_run_revision(row, state, expected_revision)
             previous_state = RunState.model_validate_json(row["payload_json"])
+            self._check_run_lease_in_transaction(
+                connection,
+                state.run_id,
+                lease_token,
+                at=lease_at,
+                allow_expired=(
+                    previous_state.status == RunStatus.INTERRUPTED
+                    and state.status == RunStatus.QUEUED
+                ),
+            )
+            self._check_run_revision(row, state, expected_revision)
             if (
                 state.tool_call_count - previous_state.tool_call_count
                 != len(invocation_items)

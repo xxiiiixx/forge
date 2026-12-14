@@ -17,6 +17,9 @@ from forge.persistence.runtime_store import (
     MessageConflictError,
     MessageSequenceConflictError,
     RunConflictError,
+    RunLease,
+    RunLeaseConflictError,
+    RunLeaseLostError,
     RunNotFoundError,
     RuntimeStoreError,
     SQLiteRuntimeStore,
@@ -26,6 +29,9 @@ from forge.persistence.runtime_store import (
     ToolInvocationDraft,
     ToolInvocationResultDraft,
     ToolInvocationStatus,
+    WorkerLease,
+    WorkerLeaseConflictError,
+    WorkerLeaseLostError,
 )
 
 __all__ = [
@@ -51,5 +57,11 @@ __all__ = [
     "ToolInvocationDraft",
     "ToolInvocationResultDraft",
     "ToolInvocationStatus",
+    "RunLease",
+    "RunLeaseConflictError",
+    "RunLeaseLostError",
+    "WorkerLease",
+    "WorkerLeaseConflictError",
+    "WorkerLeaseLostError",
     "UnsupportedSchemaVersionError",
 ]

@@ -442,7 +442,7 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             FROM runtime_store_schema_migrations
             """
         ).fetchone()
-    assert row["version"] == 2
+    assert row["version"] == 3
     reopened_event_store.close()
 
 

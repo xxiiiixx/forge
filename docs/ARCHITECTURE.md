@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore，以及 RecoveryPlanner / RecoveryCoordinator。AgentRuntime.resume() 已能从已持久化的 interrupted 或恢复后 queued 状态重建会话历史，执行 prepared 调用、重放 replay_safe 调用并复用已提交结果；非安全重放会阻止自动恢复。硬崩溃 Worker 检测、人工对账、真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱、API 和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore、RecoveryPlanner / RecoveryCoordinator，以及 Worker 租约与心跳。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，之后可进入既有恢复流程。后台回收循环仍需由未来应用入口启动；人工对账、真实模型供应商、上下文引擎、工作区管理、安全策略引擎、执行沙箱、API 和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
@@ -98,11 +98,10 @@ Python 核心模块负责：
 
 ## 6. 核心模块职责
 
-| 模块 | 负责内容 | 不应负责的内容 |
-|---|---|---|
 | 模块 | 当前实现与目标职责 | 当前未覆盖的边界 |
 |---|---|---|
-| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；支持从持久化恢复计划接管任务、重建历史并消费恢复动作 | 只恢复已持久化为 interrupted 或恢复后 queued 的任务；未实现硬崩溃 Worker 检测、人工对账、审批和 SSE 发布 |
+| AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing | 需要宿主应用启动 WorkerLeaseReaper；未实现人工对账、审批和 SSE 发布 |
+| WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 后台循环需由宿主应用启动与停止 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |
 | ToolRegistry | 已实现工具元数据注册、查询和 Schema 导出 | 不保存可执行函数，也不决定权限 |
 | ToolDispatcher | 已实现参数 Schema 校验、allow/deny 授权回调、超时、输出限制、只读工具并发及执行开始钩子 | 无内置工具、审批暂停流程或隔离执行后端；重放安全由工具实现者显式声明 |
