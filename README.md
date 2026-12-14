@@ -4,7 +4,7 @@
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
 > RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
-> 当前已提供 FastAPI 应用工厂、`/health` 健康检查，以及列出审批记录和提交批准/拒绝决定的 API；审批 API 要求宿主注入身份解析、运行访问授权和 AgentRuntime 提供器，未配置时默认拒绝。应用 lifespan 会启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和安全只读文件读取器；`workspace.read_file` 通过 ToolDispatcher 暴露给模型，并使用目录文件描述符及 O_NOFOLLOW 拒绝符号链接和特殊文件。受限只读代码搜索工具 `workspace.search`、安全原子写入工具 `workspace.write_file` 和严格单文件补丁工具 `workspace.apply_patch` 已接入 ToolDispatcher；写入和补丁工具不授予自身权限，宿主必须配置明确的 PermissionEngine 规则。补丁应用要求匹配原文件 SHA-256 和逐行上下文，并通过原子写入器发布；工作区持久化登记、多文件变更审查、Git、Shell 等能力尚未实现。会话和运行任务 API、内置身份认证与 Host/Origin 防护、审批 UI、人工对账 UI、真实模型供应商、执行沙箱及 Web 前端仍未实现。
+> 当前已提供 FastAPI 应用工厂、`/health` 健康检查，以及列出审批记录和提交批准/拒绝决定的 API；审批 API 要求宿主注入身份解析、运行访问授权和 AgentRuntime 提供器，未配置时默认拒绝。应用 lifespan 会启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和安全文件工具：`workspace.read_file`、`workspace.search`、`workspace.write_file`、`workspace.apply_patch` 已接入 ToolDispatcher；写入和补丁工具必须获得明确权限。补丁应用要求原文件 SHA-256 和逐行上下文完全匹配，并通过原子写入器发布。`WorkspaceGitInspector` 现提供只读的 `workspace.git_status`、`workspace.git_diff` 和 `workspace.git_log`，固定 Git 子命令、限制执行时间与输出，并拒绝外置 gitdir、配置 include、对象 alternates 和 Git 元数据符号链接。Git 提交/推送、隔离工作树、工作区持久化登记、多文件补丁事务、Shell 等能力尚未实现。会话和运行任务 API、内置身份认证与 Host/Origin 防护、审批 UI、人工对账 UI、真实模型供应商、执行沙箱及 Web 前端仍未实现。
 
 ## 项目方向
 
@@ -22,11 +22,11 @@
 | AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主身份认证与审批 UI 尚未实现；审批 API 已提供宿主注入点 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
-| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter / WorkspacePatchApplier | 进程内登记授权目录；`workspace.read_file`、`workspace.search`、`workspace.write_file` 和严格单文件 `workspace.apply_patch` 已接入 ToolDispatcher | 尚无持久化和多文件变更审查；文件访问不跟随符号链接，仍需防护并发目录重命名 |
+| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter / WorkspacePatchApplier / WorkspaceGitInspector | 进程内登记授权目录；文件读取、搜索、原子写入、严格单文件补丁，以及只读 Git 状态/差异/日志已接入 ToolDispatcher | 尚无持久化、多文件变更审查、Git 提交/推送和隔离工作树；拒绝符号链接与外置 Git 元数据 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：提供应用工厂、健康检查、审批记录查询和批准/拒绝接口，并在 lifespan 中管理 SQLite 仓储与 WorkerLeaseReaper | 尚无会话/运行任务 API、内置身份认证或 SSE endpoint；审批路由依赖宿主注入认证/授权回调 |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 由 FastAPI lifespan 启动和停止；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
-| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file`、`workspace.search`、`workspace.write_file` 和非 replay-safe 的 `workspace.apply_patch` 已接入；尚无 Shell 或 Git 工具 |
+| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | 已接入工作区文件工具、非 replay-safe 的 `workspace.write_file` / `workspace.apply_patch`，以及只读 replay-safe 的 Git 状态/差异/日志工具；尚无 Shell 工具 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
 | SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求、一次性决策及执行边界消费记录；批准凭据与工具开始事件原子消费，支持状态、消息、事件、审批与 Outbox 的事务提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现 |
 
@@ -35,7 +35,7 @@
 ## 尚未实现的主要能力
 
 - 真实模型供应商适配器和流式生成。
-- 工作区持久化登记、多文件补丁与变更审查；单文件严格 Unified Diff 已通过 `workspace.apply_patch` 接入，安全读取、搜索和原子写入分别通过 `workspace.read_file`、`workspace.search`、`workspace.write_file` 接入 ToolDispatcher。
+- 工作区持久化登记、多文件补丁事务与变更审查；Git 提交/推送和隔离工作树。单文件严格 Unified Diff 已通过 `workspace.apply_patch` 接入；安全文件操作和只读 Git 状态/差异/日志均已通过 ToolDispatcher 接入。
 - 宿主 API 身份认证、Host/Origin 校验、审批 UI 和 reviewer_id 的可信身份注入；审批 API 路由已实现，AgentRuntime 已负责审批请求创建、持久化决策、暂停和恢复。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
 - Docker 或其他隔离执行后端，以及安全的命令执行工具。
@@ -72,7 +72,7 @@ forge/
 │   ├── execution/           # 预留包，尚无执行后端实现
 │   ├── security/             # 预留包，尚无完整安全策略引擎
 │   ├── sessions/             # 预留包，尚无会话协调器
-│   ├── workspaces/           # 工作区登记、路径边界、安全文件读写、搜索与补丁应用
+│   ├── workspaces/           # 工作区登记、路径边界、安全文件读写、搜索、补丁与只读 Git 检查
 │   ├── base.py               # 不可变数据模型基类
 │   └── validation.py         # 跨模块校验函数
 ├── tests/
@@ -97,7 +97,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与恢复（PR #22–26）、工作区安全边界与文件工具（PR #27–31、#38）、确定性权限策略与审批运行时（PR #33–36）、宿主注入认证/授权的审批 API（PR #39）均已合并到 main。PR #39 的 GitHub Actions 验证 `551 passed`，Ruff 与 Python compileall 均通过。
+Worker 租约与恢复（PR #22–26）、工作区安全边界与文件工具（PR #27–31、#38、#40）、确定性权限策略与审批运行时（PR #33–36）、宿主注入认证/授权的审批 API（PR #39）均已合并到 main。PR #40 的 GitHub Actions 验证 `565 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
