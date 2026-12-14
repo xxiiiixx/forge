@@ -34,10 +34,18 @@ class RuntimeEventType(StrEnum):
     ASSISTANT_DELTA = "assistant.delta"  # Assistant 流式文本片段。
     TOOL_CALL_STARTED = "tool.call_started"  # 工具开始执行。
     TOOL_APPROVAL_REQUIRED = "tool.approval_required"  # 工具调用需要用户审批。
+    TOOL_APPROVAL_RESOLVED = "tool.approval_resolved"  # 用户已批准或拒绝工具调用。
     TOOL_CALL_COMPLETED = "tool.call_completed"  # 工具执行成功。
     TOOL_CALL_FAILED = "tool.call_failed"  # 工具执行失败。
     TOOL_CALL_RECONCILED = "tool.call_reconciled"  # 人工核对工具调用的未知结果。
     CONTEXT_COMPACTED = "context.compacted"  # 上下文压缩完成。
+
+
+class ToolApprovalOutcome(StrEnum):
+    """用户对单次工具审批请求作出的决策。"""
+
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
 class ToolCallReconciliationOutcome(StrEnum):
@@ -187,6 +195,27 @@ class ToolApprovalRequiredData(_EventData):
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
 
 
+class ToolApprovalResolvedData(_EventData):
+    """用户批准或拒绝工具调用的事件数据。"""
+
+    approval_id: UUID = Field(description="审批请求的唯一标识")
+    tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
+    outcome: ToolApprovalOutcome = Field(description="用户作出的审批决策")
+    reviewer_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="作出决策的已认证操作者标识",
+    )
+    policy_id: UUID = Field(description="创建审批请求时的策略快照 ID")
+    policy_version: int = Field(gt=0, strict=True, description="创建审批请求时的策略版本")
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def validate_reviewer_id(cls, value: str) -> str:
+        """审批人标识必须是规范化的非空文本。"""
+        return validate_trimmed_name(value, "reviewer_id")
+
+
 class ToolCallCompletedData(_EventData):
     """工具执行成功事件的数据。"""
 
@@ -277,6 +306,7 @@ RuntimeEventData = (
     | AssistantDeltaData
     | ToolCallStartedData
     | ToolApprovalRequiredData
+    | ToolApprovalResolvedData
     | ToolCallCompletedData
     | ToolCallFailedData
     | ToolCallReconciledData
@@ -297,6 +327,7 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.ASSISTANT_DELTA: AssistantDeltaData,
     RuntimeEventType.TOOL_CALL_STARTED: ToolCallStartedData,
     RuntimeEventType.TOOL_APPROVAL_REQUIRED: ToolApprovalRequiredData,
+    RuntimeEventType.TOOL_APPROVAL_RESOLVED: ToolApprovalResolvedData,
     RuntimeEventType.TOOL_CALL_COMPLETED: ToolCallCompletedData,
     RuntimeEventType.TOOL_CALL_FAILED: ToolCallFailedData,
     RuntimeEventType.TOOL_CALL_RECONCILED: ToolCallReconciledData,
@@ -312,6 +343,8 @@ _STATE_EVENT_TYPES = frozenset(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+        RuntimeEventType.TOOL_APPROVAL_RESOLVED,
         RuntimeEventType.TOOL_CALL_RECONCILED,
     }
 )

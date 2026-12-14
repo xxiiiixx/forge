@@ -1,15 +1,21 @@
 """确定性的工具权限策略与审批请求绑定。"""
 
+from __future__ import annotations
+
 import hashlib
 import json
 from enum import StrEnum
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
 from forge.models import RunState, ToolCall
-from forge.tools.registry import ToolDefinition
+from forge.models.approval import PermissionRequestBinding
+
+if TYPE_CHECKING:
+    from forge.tools.registry import ToolDefinition
 from forge.validation import validate_non_blank, validate_trimmed_name
 
 
@@ -68,7 +74,7 @@ class PermissionPolicy(ImmutableModel):
         return validate_non_blank(value, "default_reason")
 
     @model_validator(mode="after")
-    def validate_policy(self) -> "PermissionPolicy":
+    def validate_policy(self) -> PermissionPolicy:
         """拒绝重复规则和默认 allow，避免意外扩大权限。"""
         if self.default_action == PermissionAction.ALLOW:
             raise ValueError("默认权限策略不能是 allow；必须逐个工具显式授权")
@@ -76,35 +82,6 @@ class PermissionPolicy(ImmutableModel):
         if len(names) != len(set(names)):
             raise ValueError("同一权限策略中不能为工具定义重复规则")
         return self
-
-
-class PermissionRequestBinding(ImmutableModel):
-    """将一次待审批请求绑定到运行、工具调用、参数和策略版本。
-
-    该对象只是审批请求的不可变指纹，不代表审批已经通过，也不能单独作为授权凭据。
-    """
-
-    run_id: UUID = Field(description="所属运行任务")
-    tool_call_id: UUID = Field(description="Forge 内部工具调用 ID")
-    tool_name: str = Field(min_length=1, max_length=256, description="工具名称")
-    arguments_sha256: str = Field(
-        min_length=64,
-        max_length=64,
-        pattern="^[0-9a-f]{64}$",
-        description="规范化 JSON 参数的 SHA-256",
-    )
-    workspace_id: UUID | None = Field(
-        default=None,
-        description="参数中可解析的工作区 ID；完整参数摘要仍是最终绑定依据",
-    )
-    policy_id: UUID = Field(description="作出决策时的策略快照 ID")
-    policy_version: int = Field(gt=0, strict=True, description="作出决策时的策略版本")
-
-    @field_validator("tool_name")
-    @classmethod
-    def validate_tool_name(cls, value: str) -> str:
-        """工具名称必须规范化且不能包含首尾空白。"""
-        return validate_trimmed_name(value)
 
 
 class PermissionDecision(ImmutableModel):
@@ -135,7 +112,7 @@ class PermissionDecision(ImmutableModel):
         return validate_non_blank(value, "reason")
 
     @model_validator(mode="after")
-    def validate_approval_binding(self) -> "PermissionDecision":
+    def validate_approval_binding(self) -> PermissionDecision:
         """审批绑定只能伴随 require_approval 决策，并且版本必须一致。"""
         if self.action == PermissionAction.REQUIRE_APPROVAL:
             if self.approval_binding is None:
@@ -180,8 +157,8 @@ class PermissionEngine:
         """评估一次调用；未匹配规则时严格采用默认拒绝策略。"""
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
-        if not isinstance(tool, ToolDefinition):
-            raise TypeError("tool 必须是 ToolDefinition 实例")
+        if not isinstance(getattr(tool, "name", None), str):
+            raise TypeError("tool 必须提供字符串类型的 name")
         if not isinstance(call, ToolCall):
             raise TypeError("call 必须是 ToolCall 实例")
         if tool.name != call.name:

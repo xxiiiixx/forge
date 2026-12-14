@@ -20,7 +20,9 @@ from forge.events import (
     RunStatusChangedData,
     RuntimeEvent,
     RuntimeEventType,
+    ToolApprovalOutcome,
     ToolApprovalRequiredData,
+    ToolApprovalResolvedData,
     ToolCallCompletedData,
     ToolCallFailedData,
     ToolCallReconciledData,
@@ -59,6 +61,8 @@ def make_event(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+        RuntimeEventType.TOOL_APPROVAL_RESOLVED,
         RuntimeEventType.TOOL_CALL_RECONCILED,
     }:
         values["state_revision"] = 1
@@ -130,6 +134,17 @@ def all_events() -> list[RuntimeEvent]:
                 tool_call_id=TOOL_CALL_ID,
                 approval_id=APPROVAL_ID,
                 name="shell.run",
+            ),
+        ),
+        make_event(
+            RuntimeEventType.TOOL_APPROVAL_RESOLVED,
+            ToolApprovalResolvedData(
+                approval_id=APPROVAL_ID,
+                tool_call_id=TOOL_CALL_ID,
+                outcome=ToolApprovalOutcome.APPROVED,
+                reviewer_id="operator-1",
+                policy_id=uuid4(),
+                policy_version=1,
             ),
         ),
         make_event(

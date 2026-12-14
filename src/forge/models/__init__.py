@@ -1,5 +1,6 @@
 """Forge 核心数据模型与协议类型。"""
 
+from forge.models.approval import PermissionRequestBinding
 from forge.models.messages import Message, MessageRole
 from forge.models.model_response import FinishReason, ModelResponse
 from forge.models.run_state import (
@@ -21,6 +22,7 @@ __all__ = [
     "Message",
     "MessageRole",
     "ModelResponse",
+    "PermissionRequestBinding",
     "PlanStepStatus",
     "ResumeValidation",
     "RunBudget",

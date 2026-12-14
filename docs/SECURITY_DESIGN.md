@@ -17,11 +17,11 @@
 - WorkspaceFileReader 使用目录文件描述符逐级打开路径、O_NOFOLLOW 和 lstat/fstat 身份核对；只读取普通文件、限制字节数，并在缺少 dir_fd/no-follow 能力的平台 fail closed。
 - `workspace.read_file` 已通过工作区工具工厂接入 ToolDispatcher；工作区 ID 与相对路径经过 JSON Schema 和读取器双重校验，实际执行仍由 ToolDispatcher 的授权回调、超时和输出上限控制。
 - `workspace.search` 已通过 ToolDispatcher 暴露；使用目录文件描述符和 no-follow 打开逐层遍历，不跟随符号链接，并限制目录深度/目录项数、文件数、单文件与总扫描字节数及返回匹配数；默认排除常见凭据文件和依赖/构建目录。
-- `PermissionEngine` 已接入 ToolDispatcher：按工具名称精确匹配规则并默认拒绝；allow/deny 决策直接控制执行，require_approval 必须提供与运行 ID、工具调用 ID、参数摘要和策略快照完全匹配的绑定。AgentRuntime 尚未创建/持久化审批请求，也没有审批身份验证和一次性凭据消费。
+- `PermissionEngine` 已接入 ToolDispatcher：按工具名称精确匹配规则并默认拒绝；allow/deny 决策直接控制执行，require_approval 必须提供与运行 ID、工具调用 ID、参数摘要和策略快照完全匹配的绑定。SQLiteRuntimeStore schema version 5 已持久化审批绑定与一次性批准/拒绝决策，并将其与 RunState、RuntimeEvent、Outbox 原子提交；批准凭据会在 `mark_tool_invocation_started` 中与工具开始事件原子消费，拒绝未审批或重复消费。AgentRuntime 尚未接通这些原语，也没有审批人身份认证。
 - ToolDefinition 提供默认关闭的 `replay_safe` 标记；它与只读并发标记相互独立，只有工具实现明确保证重复调用安全时才能启用。
 - 持久化模式逐个执行工具调用，并在启动下一项前保存当前结果；这是缩小崩溃不确定窗口的保守策略，暂不在持久化批次中启用只读并发。
 
-以下关键能力尚未实现：工作区持久化登记、文件写入与补丁应用、对并发目录重命名的更强防护、AgentRuntime 审批请求持久化与一次性决策消费、用户审批 UI/API、Docker 沙箱、API 身份认证与来源校验、密钥安全存储和完整审计协调。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
+以下关键能力尚未实现：工作区持久化登记、文件写入与补丁应用、对并发目录重命名的更强防护、AgentRuntime 审批流程接入、用户审批 UI/API 和审批人身份认证、Docker 沙箱、API 身份认证与来源校验、密钥安全存储和完整审计协调。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
 
 ## 1. 安全原则
 

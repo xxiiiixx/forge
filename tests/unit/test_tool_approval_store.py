@@ -1,0 +1,394 @@
+"""工作区工具审批请求、一次性决策和事务一致性测试。"""
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+
+from forge.events import (
+    RunStartedData,
+    RuntimeEventType,
+    ToolApprovalOutcome,
+    ToolApprovalRequiredData,
+)
+from forge.models import (
+    Message,
+    MessageRole,
+    PermissionRequestBinding,
+    RunBudget,
+    RunState,
+    RunStatus,
+    ToolCall,
+)
+from forge.persistence import (
+    RuntimeEventDraft,
+    SQLiteEventStore,
+    SQLiteRuntimeStore,
+    ToolApprovalConflictError,
+    ToolApprovalDraft,
+    ToolApprovalResolutionDraft,
+    ToolApprovalStatus,
+    ToolInvocationDraft,
+)
+
+CREATED = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+STARTED = CREATED + timedelta(seconds=1)
+SESSION_ID = UUID("00000000-0000-0000-0000-000000000001")
+
+
+@pytest.fixture
+def stores(tmp_path):
+    """创建共享文件数据库，并在测试结束时关闭连接。"""
+    event_store = SQLiteEventStore(tmp_path / "tool-approvals.db")
+    runtime_store = SQLiteRuntimeStore(event_store)
+    yield runtime_store, event_store
+    event_store.close()
+
+
+def make_state() -> RunState:
+    """创建具有足够工具预算的 queued 运行。"""
+    return RunState(
+        session_id=SESSION_ID,
+        budget=RunBudget(
+            max_model_steps=5,
+            max_runtime_seconds=60,
+            max_tool_calls=10,
+            max_concurrent_tools=2,
+            max_tool_output_bytes=1024,
+        ),
+        created_at=CREATED,
+        updated_at=CREATED,
+    )
+
+
+def prepare_invocation(runtime_store: SQLiteRuntimeStore):
+    """持久化用户消息、assistant 工具调用和 prepared 执行记录。"""
+    queued = make_state()
+    runtime_store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    user_message = Message(
+        role=MessageRole.USER,
+        content="执行受保护操作",
+        created_at=STARTED,
+    )
+    started_event = RuntimeEventDraft(
+        run_id=queued.run_id,
+        session_id=queued.session_id,
+        type=RuntimeEventType.RUN_STARTED,
+        data=RunStartedData(started_at=running.started_at),
+        created_at=STARTED,
+        state_revision=running.revision,
+    )
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=0,
+        messages=(user_message,),
+        events=(started_event,),
+        expected_session_sequence=0,
+    )
+    call = ToolCall(
+        name="workspace.write_file",
+        arguments={"workspace_id": str(uuid4()), "path": "src/main.py", "content": "safe"},
+    )
+    assistant_message = Message(
+        role=MessageRole.ASSISTANT,
+        content=None,
+        tool_calls=(call,),
+        created_at=STARTED + timedelta(seconds=1),
+    )
+    response_state = running.record_model_step(
+        None,
+        tool_call_count=1,
+        at=STARTED + timedelta(seconds=1),
+    )
+    invocation = ToolInvocationDraft.from_call(
+        call,
+        assistant_message_id=assistant_message.id,
+        call_index=0,
+        replay_safe=False,
+        created_at=STARTED + timedelta(seconds=1),
+    )
+    response_state, _, _ = runtime_store.commit_run_update(
+        response_state,
+        expected_revision=running.revision,
+        messages=(assistant_message,),
+        tool_invocations=(invocation,),
+        expected_session_sequence=1,
+    )
+    return response_state, call, assistant_message, invocation
+
+
+def make_binding(state: RunState, call: ToolCall, invocation: ToolInvocationDraft):
+    """构造与原始调用参数摘要完全一致的审批指纹。"""
+    return PermissionRequestBinding(
+        run_id=state.run_id,
+        tool_call_id=call.id,
+        tool_name=call.name,
+        arguments_sha256=invocation.arguments_sha256,
+        workspace_id=UUID(call.arguments["workspace_id"]),
+        policy_id=uuid4(),
+        policy_version=1,
+    )
+
+
+def create_pending_approval(runtime_store: SQLiteRuntimeStore):
+    """将 prepared 调用与 waiting 状态、审批事件和请求记录原子提交。"""
+    state, call, assistant, invocation = prepare_invocation(runtime_store)
+    binding = make_binding(state, call, invocation)
+    draft = ToolApprovalDraft(
+        binding=binding,
+        created_at=STARTED + timedelta(seconds=2),
+    )
+    waiting = state.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=2),
+        pending_approval_ids=(call.id,),
+    )
+    event = RuntimeEventDraft(
+        run_id=state.run_id,
+        session_id=state.session_id,
+        type=RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+        data=ToolApprovalRequiredData(
+            tool_call_id=call.id,
+            approval_id=draft.approval_id,
+            name=call.name,
+        ),
+        created_at=STARTED + timedelta(seconds=2),
+        state_revision=waiting.revision,
+    )
+    committed, _, events = runtime_store.commit_run_update(
+        waiting,
+        expected_revision=state.revision,
+        events=(event,),
+        tool_approvals=(draft,),
+    )
+    return committed, call, assistant, draft, events
+
+
+def make_resolution(
+    approval: ToolApprovalDraft,
+    outcome: ToolApprovalOutcome,
+    *,
+    reviewer_id: str = "operator-1",
+) -> ToolApprovalResolutionDraft:
+    """创建一次审批决策记录。"""
+    return ToolApprovalResolutionDraft(
+        approval_id=approval.approval_id,
+        outcome=outcome,
+        reviewer_id=reviewer_id,
+        resolved_at=STARTED + timedelta(seconds=3),
+    )
+
+
+def test_multiple_approval_requests_are_listed_in_creation_order(stores) -> None:
+    runtime_store, _ = stores
+    queued = make_state()
+    runtime_store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    user_message = Message(
+        role=MessageRole.USER,
+        content="执行两个受保护操作",
+        created_at=STARTED,
+    )
+    started_event = RuntimeEventDraft(
+        run_id=queued.run_id,
+        session_id=queued.session_id,
+        type=RuntimeEventType.RUN_STARTED,
+        data=RunStartedData(started_at=running.started_at),
+        created_at=STARTED,
+        state_revision=running.revision,
+    )
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=0,
+        messages=(user_message,),
+        events=(started_event,),
+        expected_session_sequence=0,
+    )
+    calls = (
+        ToolCall(
+            name="workspace.write_file",
+            arguments={"workspace_id": str(uuid4()), "path": "src/one.py", "content": "one"},
+        ),
+        ToolCall(
+            name="workspace.write_file",
+            arguments={"workspace_id": str(uuid4()), "path": "src/two.py", "content": "two"},
+        ),
+    )
+    assistant = Message(
+        role=MessageRole.ASSISTANT,
+        content=None,
+        tool_calls=calls,
+        created_at=STARTED + timedelta(seconds=1),
+    )
+    response = running.record_model_step(
+        None,
+        tool_call_count=2,
+        at=STARTED + timedelta(seconds=1),
+    )
+    invocations = tuple(
+        ToolInvocationDraft.from_call(
+            call,
+            assistant_message_id=assistant.id,
+            call_index=index,
+            replay_safe=False,
+            created_at=STARTED + timedelta(seconds=1),
+        )
+        for index, call in enumerate(calls)
+    )
+    response, _, _ = runtime_store.commit_run_update(
+        response,
+        expected_revision=running.revision,
+        messages=(assistant,),
+        tool_invocations=invocations,
+        expected_session_sequence=1,
+    )
+    approval_drafts = tuple(
+        ToolApprovalDraft(
+            binding=make_binding(response, call, invocation),
+            created_at=STARTED + timedelta(seconds=2 + index),
+        )
+        for index, (call, invocation) in enumerate(zip(calls, invocations, strict=True))
+    )
+    waiting = response.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=4),
+        pending_approval_ids=tuple(call.id for call in calls),
+    )
+    events = tuple(
+        RuntimeEventDraft(
+            run_id=response.run_id,
+            session_id=response.session_id,
+            type=RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+            data=ToolApprovalRequiredData(
+                tool_call_id=call.id,
+                approval_id=draft.approval_id,
+                name=call.name,
+            ),
+            created_at=draft.created_at,
+            state_revision=waiting.revision,
+        )
+        for call, draft in zip(calls, approval_drafts, strict=True)
+    )
+
+    runtime_store.commit_run_update(
+        waiting,
+        expected_revision=response.revision,
+        events=events,
+        tool_approvals=approval_drafts,
+    )
+
+    approvals = runtime_store.list_tool_approvals(response.run_id)
+    assert [item.approval_id for item in approvals] == [
+        draft.approval_id for draft in approval_drafts
+    ]
+    assert [item.binding.tool_call_id for item in approvals] == [call.id for call in calls]
+
+def test_approval_binding_must_match_prepared_invocation(stores) -> None:
+    runtime_store, _ = stores
+    state, call, _, invocation = prepare_invocation(runtime_store)
+    binding = make_binding(state, call, invocation).model_copy(
+        update={"arguments_sha256": "0" * 64}
+    )
+    draft = ToolApprovalDraft(binding=binding)
+    waiting = state.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=2),
+        pending_approval_ids=(call.id,),
+    )
+    event = RuntimeEventDraft(
+        run_id=state.run_id,
+        session_id=state.session_id,
+        type=RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+        data=ToolApprovalRequiredData(
+            tool_call_id=call.id,
+            approval_id=draft.approval_id,
+            name=call.name,
+        ),
+        created_at=STARTED + timedelta(seconds=2),
+        state_revision=waiting.revision,
+    )
+
+    with pytest.raises(ToolApprovalConflictError, match="参数摘要不一致"):
+        runtime_store.commit_run_update(
+            waiting,
+            expected_revision=state.revision,
+            events=(event,),
+            tool_approvals=(draft,),
+        )
+
+    assert runtime_store.get_run(state.run_id) == state
+    assert runtime_store.get_tool_approval(draft.approval_id) is None
+    assert runtime_store.list_tool_approvals(state.run_id) == ()
+
+
+def test_pending_call_cannot_be_removed_without_persisting_a_decision(stores) -> None:
+    runtime_store, _ = stores
+    waiting, call, _, _, _ = create_pending_approval(runtime_store)
+    resumed = waiting.resolve_approval(call.id, at=STARTED + timedelta(seconds=3))
+
+    with pytest.raises(ToolApprovalConflictError, match="一一对应"):
+        runtime_store.commit_run_update(
+            resumed,
+            expected_revision=waiting.revision,
+        )
+
+    assert runtime_store.get_run(waiting.run_id) == waiting
+
+
+def test_waiting_state_cannot_add_call_without_approval_record(stores) -> None:
+    runtime_store, _ = stores
+    state, call, _, _ = prepare_invocation(runtime_store)
+    waiting = state.transition(
+        RunStatus.WAITING_FOR_APPROVAL,
+        at=STARTED + timedelta(seconds=2),
+        pending_approval_ids=(call.id,),
+    )
+
+    with pytest.raises(ToolApprovalConflictError, match="一一对应"):
+        runtime_store.commit_run_update(
+            waiting,
+            expected_revision=state.revision,
+        )
+
+    assert runtime_store.get_run(state.run_id) == state
+    assert runtime_store.list_tool_approvals(state.run_id) == ()
+
+
+def test_approval_requires_matching_resolution_event(stores) -> None:
+    runtime_store, _ = stores
+    waiting, call, _, approval, _ = create_pending_approval(runtime_store)
+    resumed = waiting.resolve_approval(call.id, at=STARTED + timedelta(seconds=3))
+    resolution = make_resolution(approval, ToolApprovalOutcome.APPROVED)
+
+    with pytest.raises(ToolApprovalConflictError, match="tool.approval_resolved"):
+        runtime_store.commit_run_update(
+            resumed,
+            expected_revision=waiting.revision,
+            tool_approval_resolutions=(resolution,),
+        )
+
+    stored = runtime_store.get_tool_approval(approval.approval_id)
+    assert stored is not None
+    assert stored.status == ToolApprovalStatus.PENDING
+    assert runtime_store.get_run(waiting.run_id) == waiting
+
+
+def test_approval_requests_survive_runtime_store_reopen(tmp_path) -> None:
+    database = tmp_path / "tool-approvals.db"
+    event_store = SQLiteEventStore(database)
+    runtime_store = SQLiteRuntimeStore(event_store)
+    state, _, _, draft, _ = create_pending_approval(runtime_store)
+    event_store.close()
+
+    reopened_event_store = SQLiteEventStore(database)
+    reopened_runtime_store = SQLiteRuntimeStore(reopened_event_store)
+    stored = reopened_runtime_store.get_tool_approval(draft.approval_id)
+
+    assert stored is not None
+    assert stored.status == ToolApprovalStatus.PENDING
+    assert stored.binding == draft.binding
+    resumed_state = reopened_runtime_store.get_run(state.run_id)
+    assert resumed_state is not None
+    assert resumed_state.status == RunStatus.WAITING_FOR_APPROVAL
+    reopened_event_store.close()

@@ -15,7 +15,7 @@
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
 | ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
-| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、Worker/Run 双层租约、心跳续租、fencing 与失联任务回收 |
+| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、审批请求与一次性决策账本（schema v5）、Worker/Run 双层租约、心跳续租和 fencing |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / ToolDispatcher | 已实现第一版 | `src/forge/security/permissions.py` 与 `src/forge/tools/dispatcher.py`；allow/deny 决策直接控制执行，require_approval 必须提供完全匹配的审批绑定 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
@@ -426,7 +426,7 @@ AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次�
 AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
 WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
-ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；但 require_approval 请求的持久化、用户身份认证、一次性审批消费和 AgentRuntime 暂停/恢复仍未实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
+ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 的自动审批创建、暂停、用户决策接入和恢复仍未实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
 ## 5. 工具调度生命周期（目标生命周期；审批协调尚未实现）
@@ -507,11 +507,12 @@ Forge 使用版本化、不可变的 `RuntimeEvent` 信封。事件类型由运�
 | `assistant.delta` | `AssistantDeltaData` | 模型文本流式片段 |
 | `tool.call_started` | `ToolCallStartedData` | 工具开始执行 |
 | `tool.approval_required` | `ToolApprovalRequiredData` | 工具调用需要用户审批 |
+| `tool.approval_resolved` | `ToolApprovalResolvedData` | 用户批准或拒绝工具调用 |
 | `tool.call_completed` | `ToolCallCompletedData` | 工具执行成功 |
 | `tool.call_failed` | `ToolCallFailedData` | 工具执行失败 |
 | `context.compacted` | `ContextCompactedData` | 上下文摘要已生成并持久化 |
 
-`run.status_changed` 记录 `from_status`、`to_status` 和可选原因；`state_revision` 位于事件信封，表示该状态变更事务提交后的 RunState revision。`run.input_required` 和 `tool.approval_required` 分别携带输入请求 ID、审批 ID，使客户端可以关联后续用户操作。
+`run.status_changed` 记录 `from_status`、`to_status` 和可选原因；`state_revision` 位于事件信封，表示该状态变更事务提交后的 RunState revision。`run.input_required` 和 `tool.approval_required` 分别携带输入请求 ID、审批 ID，使客户端可以关联后续用户操作；`tool.approval_resolved` 记录审批结论、审批人和创建请求时的策略快照。
 
 工具完成事件只引用已经持久化的结果消息 ID，不复制原始工具输出。工具失败和运行失败事件只能包含经过脱敏、长度受限的错误代码与描述，不得携带异常对象、堆栈、密钥、环境变量或未经筛选的命令输出。模型文本片段单条限制为 16 KiB；更大的内容必须拆分成多个有序事件。
 
@@ -585,24 +586,25 @@ Outbox Publisher 的工作流程：
 
 ### 8.4.1 SQLiteRuntimeStore
 
-`SQLiteRuntimeStore` 复用 `SQLiteEventStore` 的数据库连接和写事务，管理 `runtime_runs`、`session_messages` 与 `tool_invocations`：
+`SQLiteRuntimeStore` 复用 `SQLiteEventStore` 的数据库连接和写事务，管理 `runtime_runs`、`session_messages`、`tool_invocations` 与 `tool_approvals`：
 
 - `runtime_runs` 以 `run_id` 为主键保存 RunState JSON、revision、session_id 和状态索引字段。
 - `session_messages` 使用 `(session_id, sequence)` 作为会话内主键，并对全局 `message_id` 建唯一约束；每条消息同时记录所属 run_id。
 - `tool_invocations` 以 `(run_id, tool_call_id)` 为主键，并以 assistant 消息序号和 `call_index` 保留原始调用顺序；外键关联 assistant 请求消息和最终 tool 结果消息，保存参数摘要、重放策略、阶段时间及结构化 ToolResult。
+- `tool_approvals` 以 `approval_id` 为主键，并对 `(run_id, tool_call_id)` 建唯一约束；保存不可变 PermissionRequestBinding、pending/approved/rejected 状态、决策时间、已认证审批人标识和 `consumed_at`；外键要求审批必须引用已持久化的 prepared 调用。
 - `runtime_workers` 以 `worker_id` 为主键保存 Worker fencing token、注册时间、最近心跳和租约过期时间。
 - `runtime_run_leases` 以 `run_id` 为主键保存当前 Worker、Worker token、Run token、generation、认领时间、心跳时间和租约过期时间。
 - `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
 - `append_messages` 在 `BEGIN IMMEDIATE` 事务中分配连续会话序号；可传入 `expected_session_sequence` 拒绝过期写入。相同 message_id 和相同内容的重试返回原记录，不重复插入；内容或归属不同则冲突。
-- `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。任何一步失败都会整体回滚。
+- `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、工具调用、审批请求/决策、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。审批事件与审批记录必须一一对应；任何一步失败都会整体回滚。
 - 最终回答专用路径在一次 `commit_run_update` 中提交 assistant 消息、`completed` RunState、`RUN_COMPLETED` 事件和 Outbox；最终文本为空时，则原子提交 assistant 消息、`failed` 状态与 `RUN_FAILED` 事件。提交前任何一步失败都会整体回滚；事务提交后即使进程在收到返回值前崩溃，重启后仍能直接读取一致的终态和最终消息，不会重新请求模型。
 - `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
 
-单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
+单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；若调用存在审批记录，则必须提供完全匹配的批准绑定，并在同一事务中将 `consumed_at` 写入；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
 
 #### Worker 租约、心跳与 fencing
 
-RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态，并保留原有调用记录。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
+RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态；schema version 5 新增工具审批账本并保留既有运行和调用记录。审批决策只能从 pending 转换一次为 approved 或 rejected；approved 凭据只能在工具执行开始边界消费一次。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
 
 - `register_worker` 创建 Worker 租约。相同 worker_id 在租约有效时不能被第二个进程注册；过期后重新注册会轮换 Worker token。
 - `claim_run` 只允许有效 Worker 认领 queued 任务，并为每次认领生成独立 Run token 和递增 generation。已有有效租约时拒绝第二个 Worker。
@@ -686,4 +688,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 尚未接入 ToolDispatcher/AgentRuntime，审批持久化与暂停/恢复、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher；审批持久化原语已实现，但 AgentRuntime 审批暂停/恢复、审批人身份认证、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
