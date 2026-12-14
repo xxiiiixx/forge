@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field, model_validator
 
@@ -40,6 +40,10 @@ from forge.persistence import (
     ToolInvocationDraft,
     ToolInvocationResultDraft,
     ToolInvocationStatus,
+    RunLease,
+    RunLeaseLostError,
+    WorkerLease,
+    WorkerLeaseLostError,
 )
 from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError
 from forge.runtime.recovery_coordinator import RecoveryBlockedError, RecoveryCoordinator
@@ -95,6 +99,9 @@ class AgentRuntime:
         stop_controller: StopController | None = None,
         runtime_store: SQLiteRuntimeStore | None = None,
         clock: Callable[[], datetime] | None = None,
+        worker_id: str | None = None,
+        worker_lease_seconds: float = 30.0,
+        heartbeat_interval_seconds: float | None = None,
     ) -> None:
         if not callable(getattr(model_adapter, "generate", None)):
             raise TypeError("model_adapter 必须实现异步 generate 方法")
@@ -108,14 +115,157 @@ class AgentRuntime:
             raise TypeError("runtime_store 必须是 SQLiteRuntimeStore 或 None")
         if clock is not None and not callable(clock):
             raise TypeError("clock 必须可调用")
+        if isinstance(worker_lease_seconds, bool) or not isinstance(
+            worker_lease_seconds, (int, float)
+        ):
+            raise TypeError("worker_lease_seconds 必须是数字")
+        if worker_lease_seconds <= 0:
+            raise ValueError("worker_lease_seconds 必须大于 0")
+        heartbeat_interval = (
+            worker_lease_seconds / 3
+            if heartbeat_interval_seconds is None
+            else heartbeat_interval_seconds
+        )
+        if isinstance(heartbeat_interval, bool) or not isinstance(
+            heartbeat_interval, (int, float)
+        ):
+            raise TypeError("heartbeat_interval_seconds 必须是数字")
+        if heartbeat_interval <= 0 or heartbeat_interval >= worker_lease_seconds:
+            raise ValueError("heartbeat_interval_seconds 必须大于 0 且小于租约时长")
+        if worker_id is not None and (
+            not isinstance(worker_id, str)
+            or not worker_id
+            or worker_id != worker_id.strip()
+            or len(worker_id) > 128
+        ):
+            raise ValueError("worker_id 必须是 1 到 128 个字符且不能包含首尾空白")
 
         self._model_adapter = model_adapter
         self._dispatcher = dispatcher
         self._stop_controller = stop_controller or dispatcher_controller
         self._runtime_store = runtime_store
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._worker_id = worker_id or f"agent-{uuid4()}"
+        self._worker_lease_seconds = float(worker_lease_seconds)
+        self._heartbeat_interval_seconds = float(heartbeat_interval)
+        self._worker_lease: WorkerLease | None = None
+        self._run_leases: dict[UUID, RunLease] = {}
 
     async def run(
+        self,
+        state: RunState,
+        messages: Sequence[Message],
+        *,
+        _recovery_plan: RecoveryPlan | None = None,
+    ) -> AgentRunResult:
+        """认领持久化任务并维持 Worker 心跳；内存模式直接执行。"""
+        if self._runtime_store is None:
+            return await self._run_owned(
+                state,
+                messages,
+                _recovery_plan=_recovery_plan,
+            )
+
+        if not isinstance(state, RunState):
+            raise TypeError("state 必须是 RunState 实例")
+        transcript = list(messages)
+        if not transcript:
+            raise ValueError("运行至少需要一条输入消息")
+        if any(not isinstance(message, Message) for message in transcript):
+            raise TypeError("messages 中的每一项都必须是 Message")
+        if _recovery_plan is None:
+            if state.status != RunStatus.QUEUED:
+                raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
+            if transcript[-1].role != MessageRole.USER:
+                raise ValueError("新运行的输入必须以 user 消息结束")
+            self._runtime_store.create_run(state)
+
+        worker_lease = self._ensure_worker_lease()
+        run_lease = self._runtime_store.claim_run(
+            state.run_id,
+            self._worker_id,
+            worker_lease.lease_token,
+            now=self._now(),
+        )
+        self._run_leases[state.run_id] = run_lease
+        run_task = asyncio.current_task()
+        if run_task is None:
+            self._run_leases.pop(state.run_id, None)
+            raise RuntimeError("AgentRuntime 必须在 asyncio Task 中运行")
+        heartbeat_task = asyncio.create_task(self._heartbeat_worker(run_task))
+        try:
+            result = await self._run_owned(
+                state,
+                messages,
+                _recovery_plan=_recovery_plan,
+            )
+        except BaseException:
+            self._release_run_lease_if_stopped(state.run_id, run_lease.lease_token)
+            raise
+        else:
+            if result.state.status != RunStatus.RUNNING:
+                self._runtime_store.release_run_lease(state.run_id, run_lease.lease_token)
+            return result
+        finally:
+            heartbeat_task.cancel()
+            try:
+                await heartbeat_task
+            except asyncio.CancelledError:
+                pass
+            self._run_leases.pop(state.run_id, None)
+
+    def _ensure_worker_lease(self) -> WorkerLease:
+        """取得有效 Worker 租约；只在旧租约已过期后才允许重新注册。"""
+        if self._runtime_store is None:
+            raise RuntimeError("Worker 租约需要 SQLiteRuntimeStore")
+        if self._worker_lease is not None:
+            try:
+                self._worker_lease = self._runtime_store.heartbeat_worker(
+                    self._worker_id,
+                    self._worker_lease.lease_token,
+                    lease_seconds=self._worker_lease_seconds,
+                    now=self._now(),
+                )
+                return self._worker_lease
+            except WorkerLeaseLostError:
+                self._worker_lease = None
+        self._worker_lease = self._runtime_store.register_worker(
+            self._worker_id,
+            lease_seconds=self._worker_lease_seconds,
+            now=self._now(),
+        )
+        return self._worker_lease
+
+    async def _heartbeat_worker(self, run_task: asyncio.Task[object]) -> None:
+        """持续续租；租约丢失时取消当前执行，避免失去所有权后继续写入。"""
+        if self._runtime_store is None or self._worker_lease is None:
+            return
+        while True:
+            await asyncio.sleep(self._heartbeat_interval_seconds)
+            try:
+                self._worker_lease = self._runtime_store.heartbeat_worker(
+                    self._worker_id,
+                    self._worker_lease.lease_token,
+                    lease_seconds=self._worker_lease_seconds,
+                    now=self._now(),
+                )
+            except Exception:
+                run_task.cancel()
+                return
+
+    def _release_run_lease_if_stopped(self, run_id: UUID, lease_token: UUID) -> None:
+        """只有任务已离开 running 状态时才释放租约。"""
+        if self._runtime_store is None:
+            return
+        try:
+            state = self._runtime_store.get_run(run_id)
+            if state is not None and state.status != RunStatus.RUNNING:
+                self._runtime_store.release_run_lease(run_id, lease_token)
+        except Exception:
+            # 数据库不可用或租约已被回收时，保留现状并允许租约自然过期。
+            return
+
+    async def _run_owned(
         self,
         state: RunState,
         messages: Sequence[Message],
