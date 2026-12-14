@@ -212,22 +212,64 @@ class WorkspaceRegistry:
         self._by_root: dict[Path, UUID] = {}
 
         # 只加载当前主体仍有效的登记；其他主体的根路径不会进入此 Registry。
-        if runtime_store is not None and owner_id is not None:
-            for record in runtime_store.list_workspace_registrations(owner_id):
-                workspace = Workspace(
-                    workspace_id=record.workspace_id,
-                    name=record.name,
-                    root_path=Path(record.root_path),
-                    root_device=record.root_device,
-                    root_inode=record.root_inode,
-                    registered_at=record.registered_at,
-                )
-                name_key = workspace.name.casefold()
-                if name_key in self._by_name or workspace.root_path in self._by_root:
-                    raise WorkspaceConflictError("持久化工作区登记包含重复名称或根路径")
-                self._by_id[workspace.workspace_id] = workspace
-                self._by_name[name_key] = workspace.workspace_id
-                self._by_root[workspace.root_path] = workspace.workspace_id
+        self._refresh_persistent_registrations()
+
+    @staticmethod
+    def _workspace_from_record(record: WorkspaceRegistrationRecord) -> Workspace:
+        """从持久化身份恢复工作区，保留原始根路径以检测符号链接替换。"""
+        return Workspace(
+            workspace_id=record.workspace_id,
+            name=record.name,
+            root_path=Path(record.root_path),
+            root_device=record.root_device,
+            root_inode=record.root_inode,
+            registered_at=record.registered_at,
+        )
+
+    def _cache_workspace(self, workspace: Workspace) -> None:
+        """将主体已验证的工作区快照写入当前进程的登记索引。"""
+        name_key = workspace.name.casefold()
+        existing_name = self._by_name.get(name_key)
+        existing_root = self._by_root.get(workspace.root_path)
+        if (
+            (existing_name is not None and existing_name != workspace.workspace_id)
+            or (existing_root is not None and existing_root != workspace.workspace_id)
+        ):
+            raise WorkspaceConflictError("持久化工作区登记包含重复名称或根路径")
+        self._by_id[workspace.workspace_id] = workspace
+        self._by_name[name_key] = workspace.workspace_id
+        self._by_root[workspace.root_path] = workspace.workspace_id
+
+    def _remove_workspace(self, workspace_id: UUID) -> None:
+        """从进程内索引移除已注销或不再属于当前主体的登记。"""
+        workspace = self._by_id.pop(workspace_id, None)
+        if workspace is not None:
+            self._by_name.pop(workspace.name.casefold(), None)
+            self._by_root.pop(workspace.root_path, None)
+
+    def _refresh_persistent_registrations(self) -> None:
+        """同步当前主体的活动登记，支持同一主体的其他进程注册/注销。"""
+        if self._runtime_store is None or self._owner_id is None:
+            return
+        records = self._runtime_store.list_workspace_registrations(self._owner_id)
+        active_ids = {record.workspace_id for record in records}
+        with self._lock:
+            for workspace_id in tuple(self._by_id):
+                if workspace_id not in active_ids:
+                    self._remove_workspace(workspace_id)
+            for record in records:
+                workspace = self._workspace_from_record(record)
+                existing = self._by_id.get(workspace.workspace_id)
+                if existing is None:
+                    self._cache_workspace(workspace)
+                    continue
+                if (
+                    existing.name != workspace.name
+                    or existing.root_path != workspace.root_path
+                    or existing.root_device != workspace.root_device
+                    or existing.root_inode != workspace.root_inode
+                ):
+                    raise WorkspaceConflictError("内存工作区与持久化登记身份不一致")
 
     @property
     def owner_id(self) -> str | None:
@@ -306,27 +348,28 @@ class WorkspaceRegistry:
             raise TypeError("workspace_id 必须是 UUID")
         with self._lock:
             workspace = self._by_id.get(workspace_id)
-            if workspace is None:
-                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
             if self._runtime_store is not None and self._owner_id is not None:
                 stored = self._runtime_store.get_workspace_registration(
                     self._owner_id,
                     workspace_id,
                 )
                 if stored is None:
-                    self._by_id.pop(workspace_id)
-                    self._by_name.pop(workspace.name.casefold(), None)
-                    self._by_root.pop(workspace.root_path, None)
+                    self._remove_workspace(workspace_id)
                     raise WorkspaceNotFoundError(
                         f"workspace_id={workspace_id} 不再属于当前主体或已经注销"
                     )
-                if (
+                if workspace is None:
+                    workspace = self._workspace_from_record(stored)
+                    self._cache_workspace(workspace)
+                elif (
                     stored.name != workspace.name
                     or stored.root_path != str(workspace.root_path)
                     or stored.root_device != workspace.root_device
                     or stored.root_inode != workspace.root_inode
                 ):
                     raise WorkspaceConflictError("内存工作区与持久化登记身份不一致")
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
             return workspace
 
     @contextmanager
@@ -341,7 +384,8 @@ class WorkspaceRegistry:
             yield workspace
 
     def list(self) -> tuple[Workspace, ...]:
-        """返回稳定排序的工作区快照。"""
+        """返回稳定排序的工作区快照；持久化模式先同步主体活动登记。"""
+        self._refresh_persistent_registrations()
         with self._lock:
             workspaces = tuple(self._by_id.values())
         return tuple(
