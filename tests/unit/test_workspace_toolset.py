@@ -58,7 +58,7 @@ def make_running_state() -> RunState:
         created_at=created_at,
         updated_at=created_at,
     )
-    return queued.transition(RunStatus.RUNNING, at=created_at + timedelta(seconds=1))
+    return queued.transition(RunStatus.RUNNING, at=created_at)
 
 
 def make_executing_call(
@@ -81,7 +81,7 @@ def make_executing_call(
         updated_at=created_at,
     )
     runtime_store.create_run(queued)
-    running = queued.transition(RunStatus.RUNNING, at=created_at + timedelta(seconds=1))
+    running = queued.transition(RunStatus.RUNNING, at=created_at)
     running, _, _ = runtime_store.commit_run_update(
         running,
         expected_revision=queued.revision,
