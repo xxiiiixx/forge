@@ -1137,10 +1137,7 @@ class AgentRuntime:
         transcript: list[Message],
         plan: RecoveryPlan,
     ) -> tuple[RunState, list[Message], bool]:
-        """按原始调用顺序执行待执行/安全重放动作，并复用已提交结果。
-
-        返回的布尔值表示恢复动作阶段已停止主循环（例如预算停止或执行失败）。
-        """
+        """按原始调用顺序执行恢复动作，并复用已提交结果。"""
         if self._runtime_store is None:
             raise ValueError("恢复动作执行必须配置 SQLiteRuntimeStore")
 
@@ -1150,9 +1147,18 @@ class AgentRuntime:
             if message.role == MessageRole.ASSISTANT
             for call in message.tool_calls
         }
+        executable_calls = tuple(
+            calls[action.tool_call_id]
+            for action in plan.actions
+            if action.kind in {RecoveryActionKind.EXECUTE, RecoveryActionKind.REPLAY}
+            and action.tool_call_id in calls
+        )
+        waiting = self._create_tool_approval_requests(state, executable_calls)
+        if waiting is not None:
+            return waiting, transcript, True
+
         for action in plan.actions:
             if action.kind == RecoveryActionKind.REUSE_RESULT:
-                # 对应 tool 消息已经包含在从 SQLite 重建的 transcript 中。
                 continue
             if action.kind == RecoveryActionKind.MANUAL_REVIEW:
                 raise RecoveryBlockedError(plan)
@@ -1160,12 +1166,10 @@ class AgentRuntime:
             call = calls.get(action.tool_call_id)
             if call is None:
                 raise RunConflictError("恢复动作引用的 assistant 工具调用不存在")
-            invocation = self._runtime_store.get_tool_invocation(
-                state.run_id,
-                action.tool_call_id,
-            )
+            invocation = self._runtime_store.get_tool_invocation(state.run_id, call.id)
             if invocation is None:
                 raise RunConflictError("恢复动作对应的工具调用记录不存在")
+            allow_replay = action.kind == RecoveryActionKind.REPLAY
             if action.kind == RecoveryActionKind.EXECUTE:
                 if invocation.status not in {
                     ToolInvocationStatus.PREPARED,
@@ -1174,17 +1178,13 @@ class AgentRuntime:
                     raise RunConflictError(
                         "首次执行动作对应的工具调用不再处于 prepared 或 not_executed"
                     )
-            elif action.kind == RecoveryActionKind.REPLAY:
-                if (
-                    invocation.status != ToolInvocationStatus.EXECUTING
-                    or not invocation.replay_safe
-                ):
-                    raise RunConflictError("安全重放动作对应的工具调用状态或策略已变化")
+            elif allow_replay and (
+                invocation.status != ToolInvocationStatus.EXECUTING
+                or not invocation.replay_safe
+            ):
+                raise RunConflictError("安全重放动作对应的工具调用状态或策略已变化")
 
-            approval = self._runtime_store.get_tool_approval_for_call(
-                state.run_id,
-                call.id,
-            )
+            approval = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
             decision = self._dispatcher.evaluate_permission(state, call)
             approval_id: UUID | None = None
             approval_binding: PermissionRequestBinding | None = None
@@ -1231,19 +1231,15 @@ class AgentRuntime:
                 raise ToolApprovalConflictError("恢复时需要审批的调用没有审批记录")
 
             if result is None:
-                try:
-                    self._stop_controller.check_runtime(state)
-
                 def mark_execution_started(
                     started_call: ToolCall,
                     *,
                     state_snapshot: RunState = state,
-                    allow_replay: bool = action.kind == RecoveryActionKind.REPLAY,
                     approved_id: UUID | None = approval_id,
                     approved_binding: PermissionRequestBinding | None = approval_binding,
                 ) -> None:
-                    """在处理函数启动前原子记录首次执行或重放边界。"""
-                    started_event = self._event_draft(
+                    """在恢复执行边界记录开始事件并消费审批凭据。"""
+                    event = self._event_draft(
                         state_snapshot,
                         RuntimeEventType.TOOL_CALL_STARTED,
                         ToolCallStartedData(
@@ -1251,62 +1247,63 @@ class AgentRuntime:
                             name=started_call.name,
                         ),
                     )
+                    lease = self._run_leases.get(state_snapshot.run_id)
                     self._runtime_store.mark_tool_invocation_started(
                         state_snapshot.run_id,
                         started_call.id,
-                        event=started_event,
-                        at=started_event.created_at,
+                        event=event,
+                        at=event.created_at,
                         allow_replay=allow_replay,
                         approval_id=approved_id,
                         approval_binding=approved_binding,
-                        lease_token=self._run_leases[state_snapshot.run_id].lease_token,
+                        lease_token=lease.lease_token if lease is not None else None,
                     )
 
-                results = await self._dispatcher.dispatch(
-                    state,
-                    (call,),
-                    on_execution_started=mark_execution_started,
-                    budget_prechecked=True,
-                    approved_permissions=(
-                        {call.id: approval_binding}
-                        if approval_binding is not None
-                        else None
-                    ),
-                )
-            except asyncio.CancelledError as error:
-                self._persist_interrupted(state, error)
-                raise
-            except StopRequested as error:
-                state = self._finish_for_stop_persisted(state, error)
-                return state, transcript, True
-            except Exception:
-                previous_state = state
-                failed = self._fail(
-                    state,
-                    "recovery_tool_dispatch_failed",
-                    "恢复期间工具调度发生未预期错误",
-                )
-                state = self._commit_failure(previous_state, failed)
-                return state, transcript, True
-            else:
-                results = (result,)
+                try:
+                    self._stop_controller.check_runtime(state)
+                    results = await self._dispatcher.dispatch(
+                        state,
+                        (call,),
+                        on_execution_started=mark_execution_started,
+                        budget_prechecked=True,
+                        approved_permissions=(
+                            {call.id: approval_binding}
+                            if approval_binding is not None
+                            else None
+                        ),
+                    )
+                except asyncio.CancelledError as error:
+                    self._persist_interrupted(state, error)
+                    raise
+                except StopRequested as error:
+                    state = self._finish_for_stop_persisted(state, error)
+                    return state, transcript, True
+                except Exception:
+                    previous_state = state
+                    failed = self._fail(
+                        state,
+                        "recovery_tool_dispatch_failed",
+                        "恢复期间工具调度发生未预期错误",
+                    )
+                    state = self._commit_failure(previous_state, failed)
+                    return state, transcript, True
 
-            if (
-                len(results) != 1
-                or not isinstance(results[0], ToolResult)
-                or results[0].tool_call_id != call.id
-                or results[0].name != call.name
-            ):
-                previous_state = state
-                failed = self._fail(
-                    state,
-                    "recovery_tool_result_mismatch",
-                    "恢复期间工具结果与原始调用无法正确关联",
-                )
-                state = self._commit_failure(previous_state, failed)
-                return state, transcript, True
+                if (
+                    len(results) != 1
+                    or not isinstance(results[0], ToolResult)
+                    or results[0].tool_call_id != call.id
+                    or results[0].name != call.name
+                ):
+                    previous_state = state
+                    failed = self._fail(
+                        state,
+                        "recovery_tool_result_mismatch",
+                        "恢复期间工具结果与原始调用无法正确关联",
+                    )
+                    state = self._commit_failure(previous_state, failed)
+                    return state, transcript, True
+                result = results[0]
 
-            result = results[0]
             previous_state = state
             state = state.record_tool_results(1, at=self._now())
             tool_message = self._tool_message(result)
@@ -1347,7 +1344,6 @@ class AgentRuntime:
             transcript.append(tool_message)
 
         return state, transcript, False
-
 
     def _create_tool_approval_requests(
         self,
