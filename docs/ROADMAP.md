@@ -45,7 +45,9 @@
 - [x] 提供审批查询与批准/拒绝 API；身份主体由宿主解析器注入 reviewer_id，运行访问由宿主授权器判定，缺少任一依赖时 fail closed。
 - [ ] 提供内置本地身份认证、Host/Origin 校验和审批 UI。
 - [ ] Docker 或其他隔离执行后端。
-- [ ] Git 状态、差异、提交和工作树集成。
+- [x] 增加固定子命令的只读 Git 检查器：`workspace.git_status`、`workspace.git_diff`、`workspace.git_log`；限制执行时间和输出大小，禁用外部 diff/textconv/fsmonitor/hooks/lazy fetch，并拒绝外置 gitdir、配置 include、对象 alternates 和 Git 元数据符号链接。
+- [x] Git diff 和状态输出默认排除凭据路径及常见生成目录；三个工具通过 ToolDispatcher 以只读、replay-safe 能力暴露。
+- [ ] Git 提交/推送、隔离工作树和变更审查。
 - [x] ToolDispatcher 单次工具执行超时、输出字节数限制和 asyncio 取消传播。
 - [x] StopController 在模型和工具执行边界检查取消请求。
 - [ ] 运行中外部取消接口，以及对子进程/容器的协作式终止。
