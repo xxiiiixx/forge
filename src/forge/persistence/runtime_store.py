@@ -2,16 +2,17 @@
 
 import hashlib
 import json
+import math
 import sqlite3
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.events import RuntimeEvent, RuntimeEventType, ToolCallStartedData
+from forge.events import RunInterruptedData, RuntimeEvent, RuntimeEventType, ToolCallStartedData
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.validation import normalize_utc_timestamp
@@ -39,6 +40,85 @@ class MessageSequenceConflictError(RuntimeStoreError):
 
 class ToolInvocationConflictError(RuntimeStoreError):
     """工具调用记录的生命周期、参数或结果关联发生冲突。"""
+
+
+class WorkerLeaseConflictError(RuntimeStoreError):
+    """Worker 标识仍被一个有效租约占用。"""
+
+
+class WorkerLeaseLostError(RuntimeStoreError):
+    """Worker 心跳租约已过期或 fencing token 已失效。"""
+
+
+class RunLeaseConflictError(RuntimeStoreError):
+    """运行任务已被其他有效 Worker 认领。"""
+
+
+class RunLeaseLostError(RuntimeStoreError):
+    """运行租约已过期或 fencing token 已失效。"""
+
+
+class WorkerLease(ImmutableModel):
+    """Worker 进程当前持有的心跳租约。"""
+
+    worker_id: str = Field(min_length=1, max_length=128)
+    lease_token: UUID
+    registered_at: datetime
+    heartbeat_at: datetime
+    expires_at: datetime
+
+    @field_validator("worker_id")
+    @classmethod
+    def validate_worker_id(cls, value: str) -> str:
+        if not value or value != value.strip():
+            raise ValueError("worker_id 不能为空或包含首尾空白")
+        return value
+
+    @field_validator("registered_at", "heartbeat_at", "expires_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime, info: object) -> datetime:
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_lease_window(self) -> "WorkerLease":
+        if self.heartbeat_at < self.registered_at:
+            raise ValueError("Worker 心跳时间不能早于注册时间")
+        if self.expires_at <= self.heartbeat_at:
+            raise ValueError("Worker 租约过期时间必须晚于心跳时间")
+        return self
+
+
+class RunLease(ImmutableModel):
+    """单个运行任务的 fencing 租约。"""
+
+    run_id: UUID
+    worker_id: str = Field(min_length=1, max_length=128)
+    worker_lease_token: UUID
+    lease_token: UUID
+    generation: int = Field(gt=0, strict=True)
+    acquired_at: datetime
+    heartbeat_at: datetime
+    expires_at: datetime
+
+    @field_validator("worker_id")
+    @classmethod
+    def validate_worker_id(cls, value: str) -> str:
+        if not value or value != value.strip():
+            raise ValueError("worker_id 不能为空或包含首尾空白")
+        return value
+
+    @field_validator("acquired_at", "heartbeat_at", "expires_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime, info: object) -> datetime:
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_lease_window(self) -> "RunLease":
+        if self.heartbeat_at < self.acquired_at:
+            raise ValueError("运行租约心跳时间不能早于认领时间")
+        if self.expires_at <= self.heartbeat_at:
+            raise ValueError("运行租约过期时间必须晚于心跳时间")
+        return self
 
 
 class StoredMessage(ImmutableModel):
@@ -234,7 +314,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 2
+    _SCHEMA_VERSION = 3
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -376,6 +456,59 @@ class SQLiteRuntimeStore:
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (2, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+                current_version = 2
+
+            if current_version < 3:
+                connection.execute(
+                    """
+                    CREATE TABLE runtime_workers (
+                        worker_id TEXT PRIMARY KEY,
+                        lease_token TEXT NOT NULL,
+                        registered_at TEXT NOT NULL,
+                        heartbeat_at TEXT NOT NULL,
+                        lease_expires_at TEXT NOT NULL
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_runtime_workers_expiry
+                    ON runtime_workers (lease_expires_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE runtime_run_leases (
+                        run_id TEXT PRIMARY KEY,
+                        worker_id TEXT NOT NULL,
+                        worker_lease_token TEXT NOT NULL,
+                        lease_token TEXT NOT NULL,
+                        generation INTEGER NOT NULL CHECK (generation > 0),
+                        acquired_at TEXT NOT NULL,
+                        heartbeat_at TEXT NOT NULL,
+                        lease_expires_at TEXT NOT NULL,
+                        FOREIGN KEY (run_id)
+                            REFERENCES runtime_runs (run_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (worker_id)
+                            REFERENCES runtime_workers (worker_id)
+                            ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_runtime_run_leases_expiry
+                    ON runtime_run_leases (lease_expires_at, worker_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (3, ?)
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
