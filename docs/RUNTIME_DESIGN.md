@@ -688,4 +688,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher 和 AgentRuntime 审批暂停/恢复；审批持久化与一次性消费已实现。宿主身份认证、审批 UI/API、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher 和 AgentRuntime 审批暂停/恢复；审批持久化与一次性消费已实现。宿主身份认证、审批 UI、上下文选择、真实执行后端和端到端代码修改流程仍未实现；审批 HTTP API 已提供宿主注入点。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
