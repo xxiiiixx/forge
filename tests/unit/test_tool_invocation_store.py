@@ -540,7 +540,7 @@ def test_approval_decision_is_atomically_persisted_and_one_time(stores) -> None:
     approved_state = resolve_approval(runtime_store, state, call, draft)
     approved = runtime_store.get_tool_approval(draft.approval_id)
 
-    assert approved_state.status == RunStatus.RUNNING
+    assert approved_state.status == RunStatus.QUEUED
     assert approved_state.pending_approvals == ()
     assert approved is not None
     assert approved.status == ToolApprovalStatus.APPROVED
@@ -600,7 +600,7 @@ def test_rejected_approval_is_persisted_and_cannot_be_consumed(stores) -> None:
     )
     rejected = runtime_store.get_tool_approval(draft.approval_id)
 
-    assert rejected_state.status == RunStatus.RUNNING
+    assert rejected_state.status == RunStatus.QUEUED
     assert rejected is not None
     assert rejected.status == ToolApprovalStatus.REJECTED
     assert rejected.reviewer_id == "test-reviewer"
