@@ -1254,6 +1254,248 @@ class AgentRuntime:
 
         return state, transcript, False
 
+
+    def _create_tool_approval_requests(
+        self,
+        state: RunState,
+        calls: Sequence[ToolCall],
+    ) -> RunState | None:
+        """先评估整批调用；需要审批时在任何处理函数启动前暂停并持久化。"""
+        if self._runtime_store is None or self._dispatcher.permission_engine is None:
+            return None
+
+        drafts: list[ToolApprovalDraft] = []
+        for call in calls:
+            decision = self._dispatcher.evaluate_permission(state, call)
+            if decision is None or decision.action != PermissionAction.REQUIRE_APPROVAL:
+                continue
+            binding = decision.approval_binding
+            if binding is None:
+                raise ToolApprovalConflictError("require_approval 决策缺少审批绑定")
+            existing = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+            if existing is not None:
+                if existing.status == ToolApprovalStatus.PENDING:
+                    raise ToolApprovalConflictError("运行正在执行时发现未处理的审批请求")
+                # 已处理的审批在恢复批次中验证；不能为同一调用创建第二张审批单。
+                continue
+            drafts.append(
+                ToolApprovalDraft(
+                    binding=binding,
+                    created_at=self._now(),
+                )
+            )
+
+        if not drafts:
+            return None
+        if state.status != RunStatus.RUNNING or state.pending_approvals:
+            raise RunConflictError("只能为没有待审批项的 running 运行创建新审批请求")
+
+        waiting = state.transition(
+            RunStatus.WAITING_FOR_APPROVAL,
+            at=self._now(),
+            pending_approval_ids=tuple(draft.binding.tool_call_id for draft in drafts),
+        )
+        events = tuple(
+            self._event_draft(
+                waiting,
+                RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+                ToolApprovalRequiredData(
+                    approval_id=draft.approval_id,
+                    tool_call_id=draft.binding.tool_call_id,
+                    name=draft.binding.tool_name,
+                ),
+            )
+            for draft in drafts
+        )
+        return self._commit_update(
+            state,
+            waiting,
+            events=events,
+            tool_approvals=tuple(drafts),
+        )
+
+    async def _execute_approved_tool_batch(
+        self,
+        state: RunState,
+        transcript: list[Message],
+    ) -> tuple[RunState, list[Message], bool]:
+        """按原始 assistant 调用顺序执行已批准/拒绝的批次并逐项提交结果。"""
+        if self._runtime_store is None:
+            raise ValueError("审批后的工具执行必须配置 SQLiteRuntimeStore")
+        if not transcript or transcript[-1].role != MessageRole.ASSISTANT:
+            raise RunConflictError("审批恢复上下文必须以原始 assistant 消息结束")
+        calls = transcript[-1].tool_calls
+        if not calls:
+            raise RunConflictError("审批恢复上下文没有原始工具调用")
+
+        waiting = self._create_tool_approval_requests(state, calls)
+        if waiting is not None:
+            return waiting, transcript, True
+
+        for call in calls:
+            approval = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+            decision = self._dispatcher.evaluate_permission(state, call)
+            approval_id: UUID | None = None
+            approval_binding: PermissionRequestBinding | None = None
+            result: ToolResult | None = None
+
+            if approval is not None:
+                if (
+                    decision is None
+                    or decision.action != PermissionAction.REQUIRE_APPROVAL
+                    or decision.approval_binding != approval.binding
+                ):
+                    result = ToolResult(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error=ToolError(
+                            code="approval_stale",
+                            message="审批请求与当前权限策略不一致，工具未执行",
+                        ),
+                    )
+                elif approval.status == ToolApprovalStatus.PENDING:
+                    raise ToolApprovalConflictError("审批恢复时仍存在 pending 审批记录")
+                elif approval.status == ToolApprovalStatus.REJECTED:
+                    result = ToolResult(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error=ToolError(
+                            code="permission_denied",
+                            message="用户拒绝了该工具调用",
+                        ),
+                    )
+                elif approval.status == ToolApprovalStatus.APPROVED:
+                    if approval.consumed_at is not None:
+                        result = ToolResult(
+                            tool_call_id=call.id,
+                            name=call.name,
+                            error=ToolError(
+                                code="approval_already_consumed",
+                                message="审批凭据已经消费，拒绝重复执行",
+                            ),
+                        )
+                    else:
+                        approval_id = approval.approval_id
+                        approval_binding = approval.binding
+            elif decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL:
+                raise ToolApprovalConflictError("需要审批的工具调用没有持久化审批请求")
+
+            if result is None:
+                def mark_execution_started(
+                    started_call: ToolCall,
+                    *,
+                    state_snapshot: RunState = state,
+                    approved_id: UUID | None = approval_id,
+                    approved_binding: PermissionRequestBinding | None = approval_binding,
+                ) -> None:
+                    """在处理函数启动前原子消费审批凭据并记录开始事件。"""
+                    started_event = self._event_draft(
+                        state_snapshot,
+                        RuntimeEventType.TOOL_CALL_STARTED,
+                        ToolCallStartedData(
+                            tool_call_id=started_call.id,
+                            name=started_call.name,
+                        ),
+                    )
+                    lease = self._run_leases.get(state_snapshot.run_id)
+                    self._runtime_store.mark_tool_invocation_started(
+                        state_snapshot.run_id,
+                        started_call.id,
+                        event=started_event,
+                        at=started_event.created_at,
+                        approval_id=approved_id,
+                        approval_binding=approved_binding,
+                        lease_token=lease.lease_token if lease is not None else None,
+                    )
+
+                try:
+                    self._stop_controller.check_runtime(state)
+                    call_results = await self._dispatcher.dispatch(
+                        state,
+                        (call,),
+                        on_execution_started=mark_execution_started,
+                        budget_prechecked=True,
+                        approved_permissions=(
+                            {call.id: approval_binding}
+                            if approval_binding is not None
+                            else None
+                        ),
+                    )
+                except asyncio.CancelledError as error:
+                    self._persist_interrupted(state, error)
+                    raise
+                except StopRequested as error:
+                    return self._finish_for_stop_persisted(state, error), transcript, True
+                except (TypeError, ValueError):
+                    failed = self._fail(
+                        state,
+                        "invalid_tool_calls",
+                        "模型返回的工具调用无效，未执行该批操作",
+                    )
+                    return self._commit_failure(state, failed), transcript, True
+                except Exception:
+                    failed = self._fail(
+                        state,
+                        "tool_dispatch_failed",
+                        "工具调度发生未预期错误",
+                    )
+                    return self._commit_failure(state, failed), transcript, True
+
+                if (
+                    len(call_results) != 1
+                    or not isinstance(call_results[0], ToolResult)
+                    or call_results[0].tool_call_id != call.id
+                    or call_results[0].name != call.name
+                ):
+                    failed = self._fail(
+                        state,
+                        "tool_result_mismatch",
+                        "工具调度结果与原始调用无法正确关联",
+                    )
+                    return self._commit_failure(state, failed), transcript, True
+                result = call_results[0]
+
+            previous_state = state
+            state = state.record_tool_results(1, at=self._now())
+            tool_message = self._tool_message(result)
+            if result.error is None:
+                result_event = self._event_draft(
+                    state,
+                    RuntimeEventType.TOOL_CALL_COMPLETED,
+                    ToolCallCompletedData(
+                        tool_call_id=call.id,
+                        result_message_id=tool_message.id,
+                        name=call.name,
+                    ),
+                )
+            else:
+                result_event = self._event_draft(
+                    state,
+                    RuntimeEventType.TOOL_CALL_FAILED,
+                    ToolCallFailedData(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error_code=result.error.code,
+                        message=result.error.message,
+                    ),
+                )
+            result_draft = ToolInvocationResultDraft(
+                tool_call_id=call.id,
+                result_message_id=tool_message.id,
+                result=result,
+                finished_at=self._now(),
+            )
+            state = self._commit_update(
+                previous_state,
+                state,
+                messages=(tool_message,),
+                events=(result_event,),
+                tool_invocation_results=(result_draft,),
+            )
+            transcript.append(tool_message)
+
+        return state, transcript, False
+
     def _now(self) -> datetime:
         """读取注入时钟并规范化为 UTC。"""
         return normalize_utc_timestamp(self._clock(), "clock")
