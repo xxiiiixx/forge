@@ -59,6 +59,10 @@ class ToolApprovalConflictError(RuntimeStoreError):
     """工具审批请求的绑定、状态或一次性决策发生冲突。"""
 
 
+class WorkspaceChangeReviewConflictError(RuntimeStoreError):
+    """工作区审查证据与工具调用或既有账本记录发生冲突。"""
+
+
 class WorkerLeaseConflictError(RuntimeStoreError):
     """Worker 标识仍被一个有效租约占用。"""
 
@@ -437,6 +441,113 @@ class StoredToolApproval(ImmutableModel):
         return self
 
 
+class WorkspaceChangeReviewRecord(ImmutableModel):
+    """绑定到一次工具调用的不可变审查快照账本记录。"""
+
+    review_id: UUID = Field(description="审查记录唯一标识")
+    run_id: UUID = Field(description="生成该审查的运行任务")
+    tool_call_id: UUID = Field(description="生成该审查的工具调用")
+    workspace_id: UUID = Field(description="被审查的工作区")
+    snapshot_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="规范化审查快照摘要",
+    )
+    verification_ready: bool = Field(strict=True, description="原审查是否具备完整验证证据")
+    review_json: str = Field(min_length=1, description="完整的结构化审查快照 JSON")
+    recorded_at: datetime = Field(description="账本记录时间")
+
+    @field_validator("recorded_at")
+    @classmethod
+    def normalize_recorded_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "recorded_at")
+
+    @model_validator(mode="after")
+    def validate_review_payload(self) -> "WorkspaceChangeReviewRecord":
+        """确保 JSON 载荷中的身份和摘要与账本列一致。"""
+        try:
+            payload = json.loads(self.review_json)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise ValueError("review_json 必须是有效 JSON") from error
+        if not isinstance(payload, dict):
+            raise ValueError("review_json 顶层必须是对象")
+        expected = {
+            "review_id": str(self.review_id),
+            "workspace_id": str(self.workspace_id),
+            "snapshot_sha256": self.snapshot_sha256,
+            "verification_ready": self.verification_ready,
+        }
+        if any(payload.get(key) != value for key, value in expected.items()):
+            raise ValueError("review_json 中的身份、摘要或完整性标志与账本记录不一致")
+        return self
+
+
+class WorkspaceChangeReviewVerificationRecord(ImmutableModel):
+    """绑定到一次验证工具调用的不可变验证结果账本记录。"""
+
+    verification_id: UUID = Field(description="验证记录唯一标识")
+    review_id: UUID = Field(description="被验证的原始审查记录")
+    run_id: UUID = Field(description="执行验证的运行任务")
+    tool_call_id: UUID = Field(description="执行验证的工具调用")
+    workspace_id: UUID = Field(description="被验证的工作区")
+    expected_snapshot_sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="原始审查快照摘要",
+    )
+    actual_snapshot_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="重新审查得到的当前快照摘要",
+    )
+    verifiable: bool = Field(strict=True, description="两侧证据是否都完整")
+    matches: bool | None = Field(default=None, description="当前快照是否匹配原始快照")
+    reason: str | None = Field(default=None, description="无法验证或不匹配的原因代码")
+    verification_json: str = Field(min_length=1, description="完整的结构化验证结果 JSON")
+    recorded_at: datetime = Field(description="账本记录时间")
+
+    @field_validator("recorded_at")
+    @classmethod
+    def normalize_recorded_at(cls, value: datetime) -> datetime:
+        return normalize_utc_timestamp(value, "recorded_at")
+
+    @model_validator(mode="after")
+    def validate_verification_payload(self) -> "WorkspaceChangeReviewVerificationRecord":
+        """确保验证结果的 JSON 与关系字段一致。"""
+        if self.verifiable != (self.matches is not None):
+            raise ValueError("matches 必须且只能在 verifiable=true 时提供")
+        try:
+            payload = json.loads(self.verification_json)
+        except (TypeError, json.JSONDecodeError) as error:
+            raise ValueError("verification_json 必须是有效 JSON") from error
+        if not isinstance(payload, dict):
+            raise ValueError("verification_json 顶层必须是对象")
+        expected = {
+            "verification_id": str(self.verification_id),
+            "review_id": str(self.review_id),
+            "workspace_id": str(self.workspace_id),
+            "expected_snapshot_sha256": self.expected_snapshot_sha256,
+            "actual_snapshot_sha256": self.actual_snapshot_sha256,
+            "verifiable": self.verifiable,
+            "matches": self.matches,
+            "reason": self.reason,
+        }
+        if any(payload.get(key) != value for key, value in expected.items()):
+            raise ValueError("verification_json 与账本关系字段不一致")
+        if self.matches is True and self.reason is not None:
+            raise ValueError("匹配成功时不能提供失败原因")
+        if self.matches is False and self.reason != "workspace_changed":
+            raise ValueError("快照不匹配时必须标记 workspace_changed")
+        if not self.verifiable and self.reason not in {
+            "original_review_not_verifiable",
+            "current_review_not_verifiable",
+        }:
+            raise ValueError("证据不完整时必须说明原因")
+        return self
+
+
 class SQLiteRuntimeStore:
     """将 RunState、会话消息和 RuntimeEvent 写入同一个 SQLite 事务。
 
@@ -446,7 +557,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 5
+    _SCHEMA_VERSION = 6
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -779,6 +890,136 @@ class SQLiteRuntimeStore:
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (5, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+                current_version = 5
+
+            if current_version < 6:
+                connection.execute(
+                    """
+                    CREATE TABLE workspace_change_reviews (
+                        review_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        workspace_id TEXT NOT NULL,
+                        snapshot_sha256 TEXT NOT NULL
+                            CHECK (length(snapshot_sha256) = 64),
+                        verification_ready INTEGER NOT NULL
+                            CHECK (verification_ready IN (0, 1)),
+                        review_json TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        UNIQUE (run_id, tool_call_id),
+                        FOREIGN KEY (run_id, tool_call_id)
+                            REFERENCES tool_invocations (run_id, tool_call_id)
+                            ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_workspace_reviews_workspace
+                    ON workspace_change_reviews (workspace_id, recorded_at, review_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_workspace_reviews_run
+                    ON workspace_change_reviews (run_id, recorded_at, review_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_change_reviews_no_update
+                    BEFORE UPDATE ON workspace_change_reviews
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace change review records are immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_change_reviews_no_delete
+                    BEFORE DELETE ON workspace_change_reviews
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace change review records are immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE workspace_change_review_verifications (
+                        verification_id TEXT PRIMARY KEY,
+                        review_id TEXT NOT NULL,
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        workspace_id TEXT NOT NULL,
+                        expected_snapshot_sha256 TEXT NOT NULL
+                            CHECK (length(expected_snapshot_sha256) = 64),
+                        actual_snapshot_sha256 TEXT
+                            CHECK (
+                                actual_snapshot_sha256 IS NULL
+                                OR length(actual_snapshot_sha256) = 64
+                            ),
+                        verifiable INTEGER NOT NULL CHECK (verifiable IN (0, 1)),
+                        matches INTEGER CHECK (matches IS NULL OR matches IN (0, 1)),
+                        reason TEXT,
+                        verification_json TEXT NOT NULL,
+                        recorded_at TEXT NOT NULL,
+                        UNIQUE (run_id, tool_call_id),
+                        FOREIGN KEY (review_id)
+                            REFERENCES workspace_change_reviews (review_id)
+                            ON DELETE RESTRICT,
+                        FOREIGN KEY (run_id, tool_call_id)
+                            REFERENCES tool_invocations (run_id, tool_call_id)
+                            ON DELETE RESTRICT,
+                        CHECK (
+                            (verifiable = 1 AND matches IS NOT NULL)
+                            OR (verifiable = 0 AND matches IS NULL)
+                        ),
+                        CHECK (
+                            (matches = 1 AND reason IS NULL)
+                            OR (matches = 0 AND reason = 'workspace_changed')
+                            OR (
+                                verifiable = 0
+                                AND reason IN (
+                                    'original_review_not_verifiable',
+                                    'current_review_not_verifiable'
+                                )
+                            )
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_workspace_review_verifications_review
+                    ON workspace_change_review_verifications
+                        (review_id, recorded_at, verification_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_review_verifications_no_update
+                    BEFORE UPDATE ON workspace_change_review_verifications
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace review verification records are immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_review_verifications_no_delete
+                    BEFORE DELETE ON workspace_change_review_verifications
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace review verification records are immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (6, ?)
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
@@ -1434,6 +1675,248 @@ class SQLiteRuntimeStore:
                 (str(run_id),),
             ).fetchall()
         return tuple(self._stored_tool_approval(row) for row in rows)
+
+    def record_workspace_change_review(
+        self,
+        record: WorkspaceChangeReviewRecord,
+    ) -> WorkspaceChangeReviewRecord:
+        """将审查快照追加到账本；同一工具调用重放只返回原记录。"""
+        if not isinstance(record, WorkspaceChangeReviewRecord):
+            raise TypeError("record 必须是 WorkspaceChangeReviewRecord 实例")
+
+        with self._event_store.transaction() as connection:
+            invocation = connection.execute(
+                """
+                SELECT name, status FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(record.run_id), str(record.tool_call_id)),
+            ).fetchone()
+            if (
+                invocation is None
+                or invocation["name"] != "workspace.review_changes"
+                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
+            ):
+                raise WorkspaceChangeReviewConflictError(
+                    "审查记录必须关联正在执行的 workspace.review_changes 工具调用"
+                )
+
+            existing = connection.execute(
+                """
+                SELECT * FROM workspace_change_reviews
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(record.run_id), str(record.tool_call_id)),
+            ).fetchone()
+            if existing is not None:
+                stored = self._stored_workspace_change_review(existing)
+                if (
+                    stored.review_id == record.review_id
+                    and stored.workspace_id == record.workspace_id
+                    and stored.snapshot_sha256 == record.snapshot_sha256
+                    and stored.verification_ready == record.verification_ready
+                ):
+                    return stored
+                raise WorkspaceChangeReviewConflictError(
+                    "同一工具调用已经记录了不同的审查证据，拒绝覆盖原记录"
+                )
+
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO workspace_change_reviews (
+                        review_id, run_id, tool_call_id, workspace_id,
+                        snapshot_sha256, verification_ready, review_json, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(record.review_id),
+                        str(record.run_id),
+                        str(record.tool_call_id),
+                        str(record.workspace_id),
+                        record.snapshot_sha256,
+                        int(record.verification_ready),
+                        record.review_json,
+                        record.recorded_at.isoformat(timespec="microseconds"),
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise WorkspaceChangeReviewConflictError(
+                    "审查记录 ID 或工具调用关联已被其他记录占用"
+                ) from error
+        return record
+
+    def get_workspace_change_review(
+        self,
+        review_id: UUID,
+    ) -> WorkspaceChangeReviewRecord | None:
+        """按审查 ID 读取完整的不可变快照。"""
+        if not isinstance(review_id, UUID):
+            raise TypeError("review_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM workspace_change_reviews WHERE review_id = ?",
+                (str(review_id),),
+            ).fetchone()
+        return self._stored_workspace_change_review(row) if row is not None else None
+
+    def list_workspace_change_reviews(
+        self,
+        *,
+        workspace_id: UUID | None = None,
+        run_id: UUID | None = None,
+        limit: int = 100,
+    ) -> tuple[WorkspaceChangeReviewRecord, ...]:
+        """按工作区或运行列出审查记录，最新记录优先；至少需要一个过滤条件。"""
+        if workspace_id is not None and not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        if run_id is not None and not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        if workspace_id is None and run_id is None:
+            raise ValueError("必须提供 workspace_id 或 run_id")
+        self._validate_page_size(limit)
+
+        clauses: list[str] = []
+        parameters: list[str | int] = []
+        if workspace_id is not None:
+            clauses.append("workspace_id = ?")
+            parameters.append(str(workspace_id))
+        if run_id is not None:
+            clauses.append("run_id = ?")
+            parameters.append(str(run_id))
+        parameters.append(limit)
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM workspace_change_reviews
+                WHERE {" AND ".join(clauses)}
+                ORDER BY recorded_at DESC, review_id DESC
+                LIMIT ?
+                """,
+                tuple(parameters),
+            ).fetchall()
+        return tuple(self._stored_workspace_change_review(row) for row in rows)
+
+    def record_workspace_change_review_verification(
+        self,
+        record: WorkspaceChangeReviewVerificationRecord,
+    ) -> WorkspaceChangeReviewVerificationRecord:
+        """追加快照验证结果；同一工具调用重放只返回原结果。"""
+        if not isinstance(record, WorkspaceChangeReviewVerificationRecord):
+            raise TypeError("record 必须是 WorkspaceChangeReviewVerificationRecord 实例")
+
+        with self._event_store.transaction() as connection:
+            invocation = connection.execute(
+                """
+                SELECT name, status FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(record.run_id), str(record.tool_call_id)),
+            ).fetchone()
+            if (
+                invocation is None
+                or invocation["name"] != "workspace.verify_changes"
+                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
+            ):
+                raise WorkspaceChangeReviewConflictError(
+                    "验证记录必须关联正在执行的 workspace.verify_changes 工具调用"
+                )
+
+            review_row = connection.execute(
+                """
+                SELECT workspace_id, snapshot_sha256
+                FROM workspace_change_reviews
+                WHERE review_id = ?
+                """,
+                (str(record.review_id),),
+            ).fetchone()
+            if (
+                review_row is None
+                or review_row["workspace_id"] != str(record.workspace_id)
+                or review_row["snapshot_sha256"] != record.expected_snapshot_sha256
+            ):
+                raise WorkspaceChangeReviewConflictError(
+                    "验证记录必须引用相同工作区和摘要的持久化原始审查"
+                )
+
+            existing = connection.execute(
+                """
+                SELECT * FROM workspace_change_review_verifications
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(record.run_id), str(record.tool_call_id)),
+            ).fetchone()
+            if existing is not None:
+                stored = self._stored_workspace_change_review_verification(existing)
+                if (
+                    stored.verification_id == record.verification_id
+                    and stored.review_id == record.review_id
+                    and stored.workspace_id == record.workspace_id
+                    and stored.expected_snapshot_sha256 == record.expected_snapshot_sha256
+                    and stored.actual_snapshot_sha256 == record.actual_snapshot_sha256
+                    and stored.verifiable == record.verifiable
+                    and stored.matches == record.matches
+                    and stored.reason == record.reason
+                ):
+                    return stored
+                raise WorkspaceChangeReviewConflictError(
+                    "同一工具调用已经记录了不同的验证结果，拒绝覆盖原记录"
+                )
+
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO workspace_change_review_verifications (
+                        verification_id, review_id, run_id, tool_call_id, workspace_id,
+                        expected_snapshot_sha256, actual_snapshot_sha256, verifiable,
+                        matches, reason, verification_json, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(record.verification_id),
+                        str(record.review_id),
+                        str(record.run_id),
+                        str(record.tool_call_id),
+                        str(record.workspace_id),
+                        record.expected_snapshot_sha256,
+                        record.actual_snapshot_sha256,
+                        int(record.verifiable),
+                        None if record.matches is None else int(record.matches),
+                        record.reason,
+                        record.verification_json,
+                        record.recorded_at.isoformat(timespec="microseconds"),
+                    ),
+                )
+            except sqlite3.IntegrityError as error:
+                raise WorkspaceChangeReviewConflictError(
+                    "验证记录 ID 或工具调用关联已被其他记录占用"
+                ) from error
+        return record
+
+    def list_workspace_change_review_verifications(
+        self,
+        review_id: UUID,
+        *,
+        limit: int = 100,
+    ) -> tuple[WorkspaceChangeReviewVerificationRecord, ...]:
+        """按原始审查 ID 列出不可变的验证历史。"""
+        if not isinstance(review_id, UUID):
+            raise TypeError("review_id 必须是 UUID")
+        self._validate_page_size(limit)
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM workspace_change_review_verifications
+                WHERE review_id = ?
+                ORDER BY recorded_at DESC, verification_id DESC
+                LIMIT ?
+                """,
+                (str(review_id), limit),
+            ).fetchall()
+        return tuple(
+            self._stored_workspace_change_review_verification(row)
+            for row in rows
+        )
 
     def _reconcile_tool_invocation(
         self,
@@ -2160,6 +2643,42 @@ class SQLiteRuntimeStore:
             result=ToolResult.model_validate_json(result_json) if result_json else None,
         )
 
+
+    @staticmethod
+    def _stored_workspace_change_review(
+        row: sqlite3.Row,
+    ) -> WorkspaceChangeReviewRecord:
+        """将审查账本行转换为经过校验的不可变记录。"""
+        return WorkspaceChangeReviewRecord(
+            review_id=UUID(row["review_id"]),
+            run_id=UUID(row["run_id"]),
+            tool_call_id=UUID(row["tool_call_id"]),
+            workspace_id=UUID(row["workspace_id"]),
+            snapshot_sha256=row["snapshot_sha256"],
+            verification_ready=bool(row["verification_ready"]),
+            review_json=row["review_json"],
+            recorded_at=datetime.fromisoformat(row["recorded_at"]),
+        )
+
+    @staticmethod
+    def _stored_workspace_change_review_verification(
+        row: sqlite3.Row,
+    ) -> WorkspaceChangeReviewVerificationRecord:
+        """将验证账本行转换为经过校验的不可变记录。"""
+        return WorkspaceChangeReviewVerificationRecord(
+            verification_id=UUID(row["verification_id"]),
+            review_id=UUID(row["review_id"]),
+            run_id=UUID(row["run_id"]),
+            tool_call_id=UUID(row["tool_call_id"]),
+            workspace_id=UUID(row["workspace_id"]),
+            expected_snapshot_sha256=row["expected_snapshot_sha256"],
+            actual_snapshot_sha256=row["actual_snapshot_sha256"],
+            verifiable=bool(row["verifiable"]),
+            matches=bool(row["matches"]) if row["matches"] is not None else None,
+            reason=row["reason"],
+            verification_json=row["verification_json"],
+            recorded_at=datetime.fromisoformat(row["recorded_at"]),
+        )
 
     @staticmethod
     def _stored_tool_approval(row: sqlite3.Row) -> StoredToolApproval:
