@@ -13,7 +13,7 @@
 - 工具执行有超时和输出字节数限制；只有明确标记为只读的工具才允许受限并发。
 - 对工具异常使用稳定错误摘要，避免把内部异常原文直接返回给模型。
 - SQLiteRuntimeStore 已记录每次工具调用的参数摘要和执行阶段；ToolDispatcher 在处理函数启动前持久化执行边界。
-- WorkspaceRegistry 支持进程内登记和 SQLite RuntimeStore schema v7 按 owner_id 持久化；登记查询、唯一名称/根路径约束和注销均按 owner_id 隔离。owner_id 必须来自宿主可信身份解析器，不得由模型工具参数提供。WorkspacePathResolver 拒绝绝对路径、路径遍历及解析后越界的符号链接。
+- WorkspaceRegistry 支持进程内登记和 SQLite RuntimeStore schema v7 按 owner_id 持久化；登记查询、唯一名称/根路径约束和注销均按 owner_id 隔离。owner_id 必须来自宿主可信身份解析器，不得由模型工具参数提供。WorkspacePathResolver 拒绝绝对路径、路径遍历及解析后越界的符号链接。FastAPI 的 `GET/POST/DELETE /workspaces` 只接受宿主注入的 PrincipalResolver、owner-scoped WorkspaceRegistryProvider、WorkspaceRegistrationAuthorizer 和 WorkspaceAccessAuthorizer；每次请求核对 Registry.owner_id 与当前主体一致，并核对 Registry 使用的 SQLiteRuntimeStore 与应用 lifespan 仓储为同一实例。目录登记先授权规范化根路径，再核对登记前后的设备号/inode，发现替换会立即软注销并拒绝请求。
 - WorkspaceFileReader 使用目录文件描述符逐级打开路径、O_NOFOLLOW 和 lstat/fstat 身份核对；只读取普通文件、限制字节数，并在缺少 dir_fd/no-follow 能力的平台 fail closed。
 - `workspace.read_file` 已通过工作区工具工厂接入 ToolDispatcher；工作区 ID 与相对路径经过 JSON Schema 和读取器双重校验，实际执行仍由 ToolDispatcher 的授权回调、超时和输出上限控制。
 - `workspace.search` 已通过 ToolDispatcher 暴露；使用目录文件描述符和 no-follow 打开逐层遍历，不跟随符号链接，并限制目录深度/目录项数、文件数、单文件与总扫描字节数及返回匹配数；默认排除常见凭据文件和依赖/构建目录。
@@ -25,7 +25,7 @@
 - ToolDefinition 提供默认关闭的 `replay_safe` 标记；它与只读并发标记相互独立，只有工具实现明确保证重复调用安全时才能启用。
 - 持久化模式逐个执行工具调用，并在启动下一项前保存当前结果；这是缩小崩溃不确定窗口的保守策略，暂不在持久化批次中启用只读并发。
 
-以下关键能力尚未实现：工作区管理 API 和可信 owner_id 到 WorkspaceRegistry 的宿主接线、多文件补丁事务、Git 提交/推送与隔离工作树、对并发目录重命名的更强防护、审批 UI、宿主身份认证实现、Host/Origin 防护、Docker 沙箱、密钥安全存储和完整审计协调。审批 API 已有宿主注入点，但在配置真实认证和运行访问授权前不得对外暴露。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
+以下关键能力尚未实现：宿主真实身份认证与生产环境 owner-scoped Registry 提供器接线、多文件补丁事务、Git 提交/推送与隔离工作树、对并发目录重命名的更强防护、审批 UI、Host/Origin 防护、Docker 沙箱、密钥安全存储和完整审计协调。审批 API 已有宿主注入点，但在配置真实认证和运行访问授权前不得对外暴露。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
 
 ## 1. 安全原则
 
@@ -72,7 +72,7 @@
 - **已实现第一版：** `workspace.apply_patch` 只应用单文件严格 Unified Diff，要求原文件 SHA-256 和 hunk 上下文完全匹配，并通过原子写入器提交；失败时不会发布部分内容。
 - **已实现第一版：** `workspace.git_status`、`workspace.git_diff` 和 `workspace.git_log` 提供固定 Git 只读查询；仅接受工作区内普通 `.git` 目录，拒绝外置元数据和链接，并限制命令时长与输出大小。
 - **已实现第一版：** `workspace.review_changes` / `workspace.verify_changes` 提供不可变审查快照与有效性检查；schema v6 审查账本保存完整快照/验证 JSON，并以 run_id/tool_call_id 绑定工具调用，禁止更新和删除；幂等重放返回既有结果。`WorkspaceToolset` 已统一装配全部 9 个工具和审查账本；宿主仍须使用可信 owner_id 隔离 Registry 并配置逐工具授权。敏感文件不读取内容，冲突、submodule 和无法安全哈希的文件会阻止验证。
-- **尚未实现：** 工作区管理 API、多文件补丁事务、Git 提交/推送和隔离工作树；WorkspaceToolset 已完成工具装配，但可信 owner_id 注入和授权策略仍由宿主负责。
+- **已实现第一版：** `GET/POST/DELETE /workspaces` 提供主体隔离的列表、显式目录登记和软注销；登记策略接收规范化根路径，访问策略控制列表可见性和注销。路由拒绝缺少认证、Registry 提供器或授权器的配置，并验证 Registry 与当前主体/SQLiteRuntimeStore 绑定一致。\n- **尚未实现：** 宿主真实身份认证、生产环境 Registry 提供器和目录 allowlist 策略、多文件补丁事务、Git 提交/推送和隔离工作树。
 - **重要限制：** 当前 reader/writer 拒绝所有符号链接，包括工作区内部链接。可移植的目录文件描述符方案不能阻止攻击者并发重命名已打开目录，因此工作区目录不得由不可信进程同时修改；补丁应用的 Registry 锁只串行化 Forge 内部访问，不能替代外部进程隔离；后续可评估 Linux openat2 RESOLVE_BENEATH。
 - 在可行的情况下使用原子写入，并保留原始内容以便补丁回滚和审查。
 - 递归扫描时不得跟随指向工作区之外的符号链接。

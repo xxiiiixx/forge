@@ -90,7 +90,7 @@
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
 - [ ] SSE endpoint、Last-Event-ID 断线续传和客户端重放。
-- [x] FastAPI 项目骨架、应用工厂、lifespan 和健康检查。
+- [x] FastAPI 项目骨架、应用工厂、lifespan 和健康检查。\n- [x] 提供 `GET/POST/DELETE /workspaces`：宿主注入主体解析、owner-scoped 持久化 Registry、目录登记授权和工作区访问授权；路由验证 Registry.owner_id 与应用 RuntimeStore 一致，缺少安全依赖时 fail closed。
 - [ ] 会话与运行任务 API 接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制；当前审批 API 仅提供宿主注入认证/授权接口。
 
@@ -130,12 +130,12 @@
 
 ## 最近一次验证
 
-- 对应 PR：#45（按可信 owner_id 持久化并恢复工作区登记）
-- 相关前置合并：PR #22–#44（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API、持久化工作区审查账本及 WorkspaceToolset）
-- GitHub Actions：PR #45 Push #910
-- pytest：`611 passed`
+- 对应 PR：#46（提供 owner-scoped 工作区列表、登记和注销 API）
+- 相关前置合并：PR #22–#45（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API、持久化工作区审查账本、WorkspaceToolset 和 SQLite 持久化工作区登记）
+- GitHub Actions：PR #46 Push #938
+- pytest：`619 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次新增覆盖：SQLite schema v7 迁移、重启恢复、owner_id 隔离、跨 Registry 实例同步、软注销与历史保留、数据库身份不可变触发器、注销后重新登记、时间校验及根目录符号链接替换检测。
+- 本次新增覆盖：工作区 API 缺少宿主依赖时 fail closed、Registry owner/store 绑定校验、目录 allowlist 拒绝、主体可见性过滤、软注销、授权与登记之间目录被替换时回滚、相对路径拒绝及 FastAPI 路由挂载。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
