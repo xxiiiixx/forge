@@ -13,6 +13,7 @@ from forge.workspaces.registry import (
     WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
     WorkspacePathResolver,
+    Workspace,
 )
 
 
@@ -79,7 +80,7 @@ class WorkspaceFileReader:
 
         # 保持登记锁直到文件已读取，避免读取期间并发注销工作区。
         with self._registry.access(workspace_id) as workspace:
-            return self._read_registered_file(workspace.root_path, parts)
+            return self._read_registered_file(workspace, parts)
 
     def read_text(
         self,
@@ -100,7 +101,7 @@ class WorkspaceFileReader:
 
     def _read_registered_file(
         self,
-        root_path: os.PathLike[str],
+        workspace: Workspace,
         parts: tuple[str, ...],
     ) -> bytes:
         """逐级打开目录并读取最终文件；整个过程不跟随任何符号链接。"""
@@ -121,7 +122,7 @@ class WorkspaceFileReader:
         directory_fds: list[int] = []
         file_fd: int | None = None
         try:
-            directory_fds.append(self._open_root_directory(root_path, directory_flags))
+            directory_fds.append(self._open_root_directory(workspace, directory_flags))
             for component in parts[:-1]:
                 try:
                     next_fd = os.open(
@@ -185,9 +186,9 @@ class WorkspaceFileReader:
             )
 
     @staticmethod
-    def _open_root_directory(root_path: os.PathLike[str], flags: int) -> int:
-        """从文件系统根目录开始逐级 no-follow 打开已登记工作区根目录。"""
-        root = os.fspath(root_path)
+    def _open_root_directory(workspace: Workspace, flags: int) -> int:
+        """逐级 no-follow 打开根目录，并核对登记时的设备和 inode。"""
+        root = os.fspath(workspace.root_path)
         if not isinstance(root, str) or not root.startswith("/"):
             raise WorkspaceRootUnavailableError("安全文件访问仅支持 POSIX 绝对路径根目录")
 
@@ -203,9 +204,17 @@ class WorkspaceFileReader:
                 next_fd = os.open(component, flags, dir_fd=current_fd)
                 os.close(current_fd)
                 current_fd = next_fd
+            metadata = os.fstat(current_fd)
+            if (
+                metadata.st_dev != workspace.root_device
+                or metadata.st_ino != workspace.root_inode
+            ):
+                raise WorkspaceRootUnavailableError("工作区根目录已被替换")
             return current_fd
-        except OSError as error:
+        except (OSError, WorkspaceRootUnavailableError) as error:
             os.close(current_fd)
+            if isinstance(error, WorkspaceRootUnavailableError):
+                raise
             raise WorkspaceRootUnavailableError(
                 "工作区根目录组件不可访问或已被符号链接替换"
             ) from error
