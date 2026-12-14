@@ -36,6 +36,13 @@ from forge.security import (
     PermissionRule,
 )
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
+from forge.workspaces import (
+    WORKSPACE_WRITE_FILE,
+    WORKSPACE_WRITE_FILE_DEFINITION,
+    WorkspaceFileWriter,
+    WorkspaceRegistry,
+    create_workspace_write_handlers,
+)
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
 NOW = CREATED + timedelta(seconds=2)
@@ -1331,3 +1338,62 @@ async def test_resume_recovers_after_approval_commit_before_worker_claim(
 
     assert resumed.state.status == RunStatus.COMPLETED
     assert written == ["recover.txt"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_write_tool_is_not_executed_until_runtime_approval(
+    persistent_stores,
+    tmp_path,
+) -> None:
+    runtime_store, _ = persistent_stores
+    root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
+    registry = WorkspaceRegistry()
+    workspace = registry.register(root, name="approval-write")
+    writer = WorkspaceFileWriter(registry)
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(
+                None,
+                finish_reason=FinishReason.TOOL_CALLS,
+                tool_calls=(
+                    ToolCall(
+                        name=WORKSPACE_WRITE_FILE,
+                        arguments={
+                            "workspace_id": str(workspace.workspace_id),
+                            "path": "src/main.py",
+                            "content": "print('approved')\n",
+                        },
+                    ),
+                ),
+            ),
+            assistant_response("文件写入已经完成"),
+        ],
+        tools=(WORKSPACE_WRITE_FILE_DEFINITION,),
+        handlers=create_workspace_write_handlers(writer),
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine(WORKSPACE_WRITE_FILE),
+    )
+    state = make_state()
+
+    waiting = await runtime.run(state, [user_message()])
+    approval = runtime_store.list_tool_approvals(state.run_id)
+
+    assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert not (root / "src" / "main.py").exists()
+    assert len(approval) == 1
+    assert approval[0].binding.tool_name == WORKSPACE_WRITE_FILE
+
+    completed = await runtime.resolve_tool_approval(
+        state.run_id,
+        approval[0].approval_id,
+        approved=True,
+        reviewer_id="authenticated-workspace-owner",
+    )
+
+    assert completed.state.status == RunStatus.COMPLETED
+    assert (root / "src" / "main.py").read_text(encoding="utf-8") == "print('approved')\n"
+    stored_approval = runtime_store.get_tool_approval(approval[0].approval_id)
+    assert stored_approval is not None
+    assert stored_approval.consumed_at is not None
+

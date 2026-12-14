@@ -27,6 +27,7 @@
 | WorkspaceFileReader | 已实现第一版 | `src/forge/workspaces/file_access.py`；通过 dirfd/O_NOFOLLOW 读取普通文件，拒绝符号链接/特殊文件并限制读取字节数 |
 | Workspace read tool | 已实现第一版 | `src/forge/workspaces/tools.py`；注册 `workspace.read_file`，通过 ToolDispatcher 授权、参数校验、超时与输出限制执行 |
 | Workspace search tool | 已实现第一版 | `src/forge/workspaces/file_access.py` 与 `tools.py`；目录文件描述符安全遍历、字面文本匹配、凭据/生成目录排除及多维扫描上限 |
+| Workspace write tool | 已实现第一版 | `src/forge/workspaces/file_access.py` 与 `tools.py`；dirfd/no-follow、安全临时文件、fsync 和原子发布；工具声明非只读且非 replay-safe，需显式权限策略 |
 | FastAPI 应用入口 | 已实现第一版 | `src/forge/api/app.py`；应用 lifespan 打开/关闭 SQLite 仓储，并管理 WorkerLeaseReaper 后台 Task |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
