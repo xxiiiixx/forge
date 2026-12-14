@@ -18,11 +18,12 @@
 - `workspace.read_file` 已通过工作区工具工厂接入 ToolDispatcher；工作区 ID 与相对路径经过 JSON Schema 和读取器双重校验，实际执行仍由 ToolDispatcher 的授权回调、超时和输出上限控制。
 - `workspace.search` 已通过 ToolDispatcher 暴露；使用目录文件描述符和 no-follow 打开逐层遍历，不跟随符号链接，并限制目录深度/目录项数、文件数、单文件与总扫描字节数及返回匹配数；默认排除常见凭据文件和依赖/构建目录。
 - `workspace.write_file` 使用目录文件描述符逐层打开父目录，拒绝符号链接、特殊文件、敏感路径和缺失父目录；内容写入独占临时文件并 fsync，再通过同目录原子 rename 或 no-replace hardlink 发布。默认不覆盖既有文件，覆盖必须显式设置 overwrite=true；写入工具声明为非只读、非 replay-safe，必须由 PermissionEngine 明确授权。
+- `workspace.apply_patch` 只接受单个已存在 UTF-8 文件的 Unified Diff；目标路径必须与 `--- a/path` / `+++ b/path` 完全一致，调用方必须提供读取时的 SHA-256，所有 hunk 行号和上下文必须精确匹配，不执行 offset/fuzz 修正。补丁结果通过 WorkspaceFileWriter 的同目录临时文件、fsync 和原子发布写入；该工具为非只读、非 replay-safe，必须由 PermissionEngine 明确授权。新增、删除、重命名、二进制、模式变化和多文件补丁均被拒绝。
 - `PermissionEngine` 已接入 ToolDispatcher：按工具名称精确匹配规则并默认拒绝；allow/deny 决策直接控制执行，require_approval 必须提供与运行 ID、工具调用 ID、参数摘要和策略快照完全匹配的绑定。SQLiteRuntimeStore schema version 5 已持久化审批绑定与一次性批准/拒绝决策，并将其与 RunState、RuntimeEvent、Outbox 原子提交；批准凭据会在 `mark_tool_invocation_started` 中与工具开始事件原子消费。AgentRuntime 已接入审批请求创建、waiting_for_approval 暂停、批准/拒绝决策和恢复。FastAPI 已提供审批查询与决策路由，但必须由宿主注入身份解析器、运行访问授权器和 AgentRuntime 提供器；`reviewer_id` 只能来自已认证主体。Forge 尚未提供内置认证机制、Host/Origin 防护或审批 UI。
 - ToolDefinition 提供默认关闭的 `replay_safe` 标记；它与只读并发标记相互独立，只有工具实现明确保证重复调用安全时才能启用。
 - 持久化模式逐个执行工具调用，并在启动下一项前保存当前结果；这是缩小崩溃不确定窗口的保守策略，暂不在持久化批次中启用只读并发。
 
-以下关键能力尚未实现：工作区持久化登记、补丁应用与变更审查、对并发目录重命名的更强防护、审批 UI、宿主身份认证实现、Host/Origin 防护、Docker 沙箱、密钥安全存储和完整审计协调。审批 API 已有宿主注入点，但在配置真实认证和运行访问授权前不得对外暴露。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
+以下关键能力尚未实现：工作区持久化登记、多文件补丁事务与变更审查、对并发目录重命名的更强防护、审批 UI、宿主身份认证实现、Host/Origin 防护、Docker 沙箱、密钥安全存储和完整审计协调。审批 API 已有宿主注入点，但在配置真实认证和运行访问授权前不得对外暴露。在这些能力落地前，不应把 Forge 当作可以安全执行不可信仓库代码或任意 Shell 命令的产品。
 
 ## 1. 安全原则
 
@@ -66,8 +67,9 @@
 - **已实现第一版：** `workspace.read_file` 已通过 ToolDispatcher 暴露，授权仍由调度器注入的策略回调决定。
 - **已实现第一版：** `workspace.search` 通过安全目录文件描述符遍历搜索 UTF-8 文本；不跟随符号链接，排除常见凭据和生成目录，并限制扫描深度、目录项、文件数、字节数和结果数。
 - **已实现第一版：** `workspace.write_file` 通过安全原子写入器创建/替换 UTF-8 文件；默认不覆盖，拒绝符号链接、特殊文件、敏感路径和越界访问，并由 PermissionEngine/AgentRuntime 审批链控制执行。
-- **尚未实现：** 工作区持久化登记、补丁应用和变更审查。
-- **重要限制：** 当前 reader 拒绝所有符号链接，包括工作区内部链接。可移植的目录文件描述符方案不能阻止攻击者并发重命名已打开目录，因此工作区目录不得由不可信进程同时修改；后续可评估 Linux openat2 RESOLVE_BENEATH。
+- **已实现第一版：** `workspace.apply_patch` 只应用单文件严格 Unified Diff，要求原文件 SHA-256 和 hunk 上下文完全匹配，并通过原子写入器提交；失败时不会发布部分内容。
+- **尚未实现：** 工作区持久化登记、多文件补丁事务和变更审查。
+- **重要限制：** 当前 reader/writer 拒绝所有符号链接，包括工作区内部链接。可移植的目录文件描述符方案不能阻止攻击者并发重命名已打开目录，因此工作区目录不得由不可信进程同时修改；补丁应用的 Registry 锁只串行化 Forge 内部访问，不能替代外部进程隔离；后续可评估 Linux openat2 RESOLVE_BENEATH。
 - 在可行的情况下使用原子写入，并保留原始内容以便补丁回滚和审查。
 - 递归扫描时不得跟随指向工作区之外的符号链接。
 - 为文件读取和目录扫描设置文件大小、目录深度限制。
