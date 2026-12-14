@@ -105,6 +105,10 @@ def make_executing_call(
     )
     runtime_store.create_run(queued)
     running = queued.transition(RunStatus.RUNNING, at=NOW + timedelta(seconds=1))
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=queued.revision,
+    )
     call = ToolCall(name=tool_name, arguments=arguments)
     assistant_message = Message(
         role=MessageRole.ASSISTANT,
