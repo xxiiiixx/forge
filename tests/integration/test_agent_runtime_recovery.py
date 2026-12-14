@@ -505,7 +505,7 @@ async def test_manual_reconciliation_confirmed_not_executed_allows_safe_retry(tm
     assert reconciled.tool_result_count == 0
     assert invocation is not None
     assert invocation.status == ToolInvocationStatus.RECONCILED_NOT_EXECUTED
-    assert invocation.started_at == NOW
+    assert invocation.started_at is None
     plan = coordinator.inspect(interrupted.run_id)
     assert plan.can_resume is True
     assert plan.actions[0].kind.value == "execute"
