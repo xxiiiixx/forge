@@ -108,10 +108,11 @@
 
 ## 最近一次验证
 
-- 对应提交：`efcdaa7`（RecoveryPlanner）
-- GitHub Actions：Push #150
-- pytest：`406 passed`
+- 对应提交：`04cb7bfd`（Worker 租约、心跳、fencing 与失联恢复）
+- GitHub Actions：Push #49268695017
+- pytest：`438 passed`
 - Ruff：通过
 - Python compileall：通过
+- 本次验证覆盖 Worker schema version 3 迁移、心跳续租、重复认领冲突、过期 token 拒绝、运行 fencing、失联回收、后台回收循环，以及 SQLite 重启后的 AgentRuntime 恢复。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
