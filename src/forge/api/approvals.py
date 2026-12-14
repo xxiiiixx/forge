@@ -3,7 +3,6 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from inspect import isawaitable
-from typing import TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request
@@ -19,8 +18,6 @@ from forge.persistence import (
 )
 from forge.runtime import AgentRuntime
 from forge.validation import validate_trimmed_name
-
-_T = TypeVar("_T")
 
 # 认证器必须从可信凭据解析主体；不得从审批请求体读取 reviewer_id。
 PrincipalResolver = Callable[[Request], str | Awaitable[str]]
@@ -74,7 +71,7 @@ class ApprovalDecisionResponse(ImmutableModel):
     tool_result_count: int = Field(ge=0, description="已持久化的工具结果数量")
 
 
-async def _maybe_await(value: _T | Awaitable[_T]) -> _T:
+async def _maybe_await[T](value: T | Awaitable[T]) -> T:
     """同时支持同步和异步的宿主认证/授权回调。"""
     if isawaitable(value):
         return await value
