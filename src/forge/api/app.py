@@ -1,0 +1,75 @@
+"""FastAPI 应用工厂与后台 Worker 生命周期管理。"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import FastAPI
+from pydantic import Field
+
+from forge.api.settings import ForgeApiSettings
+from forge.base import ImmutableModel
+from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
+from forge.runtime import WorkerLeaseReaper
+
+
+class HealthResponse(ImmutableModel):
+    """最小健康检查响应。"""
+
+    status: Literal["ok"] = Field(default="ok", description="应用进程健康状态")
+
+
+def create_app(settings: ForgeApiSettings | None = None) -> FastAPI:
+    """创建 Forge API；数据库连接和后台任务只在 lifespan 中启动。
+
+    WorkerLeaseReaper 由应用宿主统一启动和停止。关闭时先通知回收循环退出，
+    等待后台 Task 完成后再关闭 EventStore，避免后台任务访问已关闭的数据库。
+    """
+    config = settings or ForgeApiSettings()
+    if not isinstance(config, ForgeApiSettings):
+        raise TypeError("settings 必须是 ForgeApiSettings 实例或 None")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        event_store = SQLiteEventStore(config.database_path)
+        stop_event = asyncio.Event()
+        reaper_task: asyncio.Task[None] | None = None
+        try:
+            runtime_store = SQLiteRuntimeStore(event_store)
+            reaper = WorkerLeaseReaper(
+                runtime_store,
+                interval_seconds=config.worker_reaper_interval_seconds,
+                batch_size=config.worker_reaper_batch_size,
+            )
+            reaper_task = asyncio.create_task(
+                reaper.run(stop_event),
+                name="forge-worker-lease-reaper",
+            )
+            app.state.settings = config
+            app.state.event_store = event_store
+            app.state.runtime_store = runtime_store
+            app.state.worker_lease_reaper = reaper
+            app.state.worker_lease_reaper_stop_event = stop_event
+            app.state.worker_lease_reaper_task = reaper_task
+            yield
+        finally:
+            stop_event.set()
+            try:
+                if reaper_task is not None:
+                    await reaper_task
+            finally:
+                event_store.close()
+
+    app = FastAPI(
+        title="Forge API",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    @app.get("/health", response_model=HealthResponse, tags=["health"])
+    async def health() -> HealthResponse:
+        """报告 API 进程健康状态；不泄露数据库路径或内部配置。"""
+        return HealthResponse()
+
+    return app
