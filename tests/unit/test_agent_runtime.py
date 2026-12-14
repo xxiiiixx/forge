@@ -653,6 +653,8 @@ async def test_persistent_run_saves_input_response_and_terminal_state(persistent
     assert stored_state == result.state
     assert [item.message for item in stored_messages] == [incoming, result.final_message]
     assert result.state.message_cursor == 2
+    # RUN_STARTED 与最终回答分别各提交一次，模型响应和终态合并为一个 revision。
+    assert result.state.revision == 2
     assert [event.type for event in events] == [
         RuntimeEventType.RUN_STARTED,
         RuntimeEventType.RUN_COMPLETED,
