@@ -480,6 +480,34 @@ class WorkspaceChangeReviewRecord(ImmutableModel):
         }
         if any(payload.get(key) != value for key, value in expected.items()):
             raise ValueError("review_json 中的身份、摘要或完整性标志与账本记录不一致")
+
+        # 审查摘要必须覆盖载荷中的全部证据字段，而不只是数据库的索引列。
+        digest_payload = {
+            key: value
+            for key, value in payload.items()
+            if key not in {"review_id", "reviewed_at", "snapshot_sha256"}
+        }
+        encoded = json.dumps(
+            digest_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != self.snapshot_sha256:
+            raise ValueError("review_json 内容与 snapshot_sha256 不匹配")
+
+        reviewed_at = payload.get("reviewed_at")
+        if not isinstance(reviewed_at, str):
+            raise ValueError("review_json 必须包含 reviewed_at 时间戳")
+        try:
+            payload_timestamp = normalize_utc_timestamp(
+                datetime.fromisoformat(reviewed_at),
+                "reviewed_at",
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError("review_json 的 reviewed_at 必须是有效时区时间") from error
+        if payload_timestamp != self.recorded_at:
+            raise ValueError("review_json 的 reviewed_at 与账本记录时间不一致")
         return self
 
 
@@ -518,6 +546,26 @@ class WorkspaceChangeReviewVerificationRecord(ImmutableModel):
         """确保验证结果的 JSON 与关系字段一致。"""
         if self.verifiable != (self.matches is not None):
             raise ValueError("matches 必须且只能在 verifiable=true 时提供")
+        if self.verifiable and self.actual_snapshot_sha256 is None:
+            raise ValueError("可验证结果必须包含 actual_snapshot_sha256")
+        if self.matches is True and (
+            self.actual_snapshot_sha256 != self.expected_snapshot_sha256
+        ):
+            raise ValueError("matches=true 时两个快照摘要必须一致")
+        if self.matches is False and (
+            self.actual_snapshot_sha256 == self.expected_snapshot_sha256
+        ):
+            raise ValueError("matches=false 时两个快照摘要不能一致")
+        if (
+            self.reason == "original_review_not_verifiable"
+            and self.actual_snapshot_sha256 is not None
+        ):
+            raise ValueError("原始审查证据不完整时不能声称已取得当前摘要")
+        if (
+            self.reason == "current_review_not_verifiable"
+            and self.actual_snapshot_sha256 is None
+        ):
+            raise ValueError("当前审查证据不完整时必须保留实际审查摘要")
         try:
             payload = json.loads(self.verification_json)
         except (TypeError, json.JSONDecodeError) as error:
@@ -904,7 +952,10 @@ class SQLiteRuntimeStore:
                         tool_call_id TEXT NOT NULL,
                         workspace_id TEXT NOT NULL,
                         snapshot_sha256 TEXT NOT NULL
-                            CHECK (length(snapshot_sha256) = 64),
+                            CHECK (
+                                length(snapshot_sha256) = 64
+                                AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+                            ),
                         verification_ready INTEGER NOT NULL
                             CHECK (verification_ready IN (0, 1)),
                         review_json TEXT NOT NULL,
@@ -955,11 +1006,17 @@ class SQLiteRuntimeStore:
                         tool_call_id TEXT NOT NULL,
                         workspace_id TEXT NOT NULL,
                         expected_snapshot_sha256 TEXT NOT NULL
-                            CHECK (length(expected_snapshot_sha256) = 64),
+                            CHECK (
+                                length(expected_snapshot_sha256) = 64
+                                AND expected_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+                            ),
                         actual_snapshot_sha256 TEXT
                             CHECK (
                                 actual_snapshot_sha256 IS NULL
-                                OR length(actual_snapshot_sha256) = 64
+                                OR (
+                                    length(actual_snapshot_sha256) = 64
+                                    AND actual_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+                                )
                             ),
                         verifiable INTEGER NOT NULL CHECK (verifiable IN (0, 1)),
                         matches INTEGER CHECK (matches IS NULL OR matches IN (0, 1)),
@@ -1746,6 +1803,39 @@ class SQLiteRuntimeStore:
                 ) from error
         return record
 
+    def get_workspace_change_review_for_tool_call(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+    ) -> WorkspaceChangeReviewRecord | None:
+        """读取正在执行调用的既有审查证据，用于崩溃后的幂等重放。"""
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            invocation = connection.execute(
+                """
+                SELECT name, status FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+            if (
+                invocation is None
+                or invocation["name"] != "workspace.review_changes"
+                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
+            ):
+                raise WorkspaceChangeReviewConflictError(
+                    "只有正在执行的 workspace.review_changes 调用才能读取重放记录"
+                )
+            row = connection.execute(
+                """
+                SELECT * FROM workspace_change_reviews
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return self._stored_workspace_change_review(row) if row is not None else None
+
     def get_workspace_change_review(
         self,
         review_id: UUID,
@@ -1892,6 +1982,43 @@ class SQLiteRuntimeStore:
                     "验证记录 ID 或工具调用关联已被其他记录占用"
                 ) from error
         return record
+
+    def get_workspace_change_review_verification_for_tool_call(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+    ) -> WorkspaceChangeReviewVerificationRecord | None:
+        """读取正在执行调用的既有验证结果，用于崩溃后的幂等重放。"""
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            invocation = connection.execute(
+                """
+                SELECT name, status FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+            if (
+                invocation is None
+                or invocation["name"] != "workspace.verify_changes"
+                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
+            ):
+                raise WorkspaceChangeReviewConflictError(
+                    "只有正在执行的 workspace.verify_changes 调用才能读取重放记录"
+                )
+            row = connection.execute(
+                """
+                SELECT * FROM workspace_change_review_verifications
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return (
+            self._stored_workspace_change_review_verification(row)
+            if row is not None
+            else None
+        )
 
     def list_workspace_change_review_verifications(
         self,
