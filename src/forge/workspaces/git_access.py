@@ -18,7 +18,6 @@ from pydantic import Field
 from forge.base import ImmutableModel
 from forge.workspaces.file_access import WorkspaceCodeSearcher
 from forge.workspaces.registry import (
-    Workspace,
     WorkspaceError,
     WorkspacePathResolver,
     WorkspaceRegistry,
