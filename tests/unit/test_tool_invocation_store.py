@@ -21,6 +21,7 @@ from forge.events import (
 from forge.models import (
     Message,
     MessageRole,
+    PermissionRequestBinding,
     RunBudget,
     RunState,
     RunStatus,
@@ -30,10 +31,10 @@ from forge.models import (
 )
 from forge.persistence import (
     EventConflictError,
+    RunConflictError,
     RuntimeEventDraft,
     SQLiteEventStore,
     SQLiteRuntimeStore,
-    RunConflictError,
     StoredToolInvocation,
     ToolApprovalConflictError,
     ToolApprovalDraft,
@@ -44,7 +45,6 @@ from forge.persistence import (
     ToolInvocationResultDraft,
     ToolInvocationStatus,
 )
-from forge.security.permissions import PermissionRequestBinding
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
 STARTED = CREATED + timedelta(seconds=1)
@@ -640,7 +640,9 @@ def test_approval_request_and_event_mismatch_roll_back_entire_transaction(stores
 
     assert runtime_store.get_run(state.run_id) == state
     assert runtime_store.get_tool_approval(draft.approval_id) is None
-    assert runtime_store.get_tool_invocation(state.run_id, call.id).status == ToolInvocationStatus.PREPARED
+    stored_invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    assert stored_invocation is not None
+    assert stored_invocation.status == ToolInvocationStatus.PREPARED
     assert event_store.latest_sequence(state.run_id) == 1
 
 
