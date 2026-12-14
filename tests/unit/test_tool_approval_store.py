@@ -197,7 +197,9 @@ def test_pending_approval_is_persisted_with_exact_call_binding(stores) -> None:
     assert events[0].type == RuntimeEventType.TOOL_APPROVAL_REQUIRED
     assert events[0].data.approval_id == draft.approval_id
     assert event_store.latest_sequence(state.run_id) == 2
-    assert runtime_store.get_tool_invocation(state.run_id, call.id).status.value == "prepared"
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    assert invocation is not None
+    assert invocation.status.value == "prepared"
     assert runtime_store.get_message(assistant.id) is not None
 
 
