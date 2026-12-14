@@ -93,7 +93,7 @@ class SQLiteRuntimeStore:
                     "运行仓储数据库版本高于当前代码支持的版本"
                 )
 
-            if current_version < self._SCHEMA_VERSION:
+            if current_version < 1:
                 connection.execute(
                     """
                     CREATE TABLE runtime_runs (
