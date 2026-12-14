@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from forge.persistence import SQLiteRuntimeStore
 from forge.runtime.stop_controller import StopController
 from forge.security.permissions import PermissionEngine
-from forge.tools.dispatcher import ToolAuthorizer, ToolDispatcher
+from forge.tools.dispatcher import ToolAuthorizer, ToolDispatcher, ToolHandler
 from forge.tools.registry import ToolDefinition, ToolRegistry
 from forge.workspaces.file_access import (
     WorkspaceCodeSearcher,
@@ -38,6 +38,7 @@ from forge.workspaces.tools import (
 
 if TYPE_CHECKING:
     from forge.runtime.agent_runtime import AgentRuntime
+    from forge.runtime.model_adapter import ModelAdapter
 
 
 _WORKSPACE_TOOL_DEFINITIONS = (
@@ -105,7 +106,7 @@ class WorkspaceToolset:
         )
 
         self._tool_registry = ToolRegistry(_WORKSPACE_TOOL_DEFINITIONS)
-        handlers: dict[str, Any] = {}
+        handlers: dict[str, ToolHandler] = {}
         for handler_group in (
             create_workspace_read_handlers(self._file_reader),
             create_workspace_search_handlers(self._code_searcher),
@@ -165,7 +166,7 @@ class WorkspaceToolset:
 
     def create_agent_runtime(
         self,
-        model_adapter: object,
+        model_adapter: ModelAdapter,
         **runtime_options: Any,
     ) -> AgentRuntime:
         """创建共享同一调度器和 SQLite 仓储的 AgentRuntime。
