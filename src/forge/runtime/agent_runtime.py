@@ -493,6 +493,10 @@ class AgentRuntime:
                         "empty_model_response",
                         "模型未返回有效的最终文本",
                     )
+                    # 模型响应与失败终态合并为一次持久化更新，只递增一个 revision。
+                    failed = failed.model_copy(
+                        update={"revision": previous_state.revision + 1}
+                    )
                     state = self._commit_failure(
                         previous_state,
                         failed,
@@ -500,6 +504,10 @@ class AgentRuntime:
                     )
                 else:
                     completed = state.transition(RunStatus.COMPLETED, at=self._now())
+                    # record_model_step 与终态迁移在内存中是两步，但数据库只提交一次。
+                    completed = completed.model_copy(
+                        update={"revision": previous_state.revision + 1}
+                    )
                     completed_events: tuple[RuntimeEventDraft, ...] = ()
                     if self._runtime_store is not None:
                         completed_events = (
