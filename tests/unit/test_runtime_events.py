@@ -23,6 +23,8 @@ from forge.events import (
     ToolApprovalRequiredData,
     ToolCallCompletedData,
     ToolCallFailedData,
+    ToolCallReconciledData,
+    ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
 
@@ -57,6 +59,7 @@ def make_event(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_CALL_RECONCILED,
     }:
         values["state_revision"] = 1
     values.update(overrides)
@@ -145,6 +148,17 @@ def all_events() -> list[RuntimeEvent]:
                 error_code="tool_timeout",
                 message="命令执行超时",
             ),
+        ),
+        make_event(
+            RuntimeEventType.TOOL_CALL_RECONCILED,
+            ToolCallReconciledData(
+                tool_call_id=TOOL_CALL_ID,
+                name="filesystem.write_file",
+                outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+                reviewer_id="operator-1",
+                evidence_summary="执行日志确认请求没有到达文件系统",
+            ),
+            state_revision=1,
         ),
         make_event(
             RuntimeEventType.CONTEXT_COMPACTED,
