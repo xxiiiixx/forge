@@ -3,10 +3,10 @@
 import hashlib
 import json
 import re
+from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from os import PathLike
-from typing import Sequence
 from uuid import UUID, uuid4
 
 from pydantic import Field
