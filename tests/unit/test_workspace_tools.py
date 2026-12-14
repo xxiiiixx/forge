@@ -14,11 +14,15 @@ from forge.workspaces import (
     WORKSPACE_READ_FILE_DEFINITION,
     WORKSPACE_SEARCH,
     WORKSPACE_SEARCH_DEFINITION,
+    WORKSPACE_WRITE_FILE,
+    WORKSPACE_WRITE_FILE_DEFINITION,
     WorkspaceCodeSearcher,
     WorkspaceFileReader,
+    WorkspaceFileWriter,
     WorkspaceRegistry,
     create_workspace_read_handlers,
     create_workspace_search_handlers,
+    create_workspace_write_handlers,
 )
 
 NOW = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
@@ -60,6 +64,17 @@ def make_search_dispatcher(searcher: WorkspaceCodeSearcher, *, allow: bool = Tru
     return ToolDispatcher(
         registry,
         create_workspace_search_handlers(searcher),
+        authorizer=lambda state, tool, call: allow,
+        stop_controller=StopController(clock=lambda: NOW),
+    )
+
+
+def make_write_dispatcher(writer: WorkspaceFileWriter, *, allow: bool = True):
+    """将工作区写入器装配进真实 ToolDispatcher。"""
+    registry = ToolRegistry((WORKSPACE_WRITE_FILE_DEFINITION,))
+    return ToolDispatcher(
+        registry,
+        create_workspace_write_handlers(writer),
         authorizer=lambda state, tool, call: allow,
         stop_controller=StopController(clock=lambda: NOW),
     )
@@ -230,3 +245,58 @@ async def test_workspace_read_file_rejects_path_escape_and_invalid_workspace_id(
 def test_workspace_read_handler_factory_requires_secure_reader() -> None:
     with pytest.raises(TypeError):
         create_workspace_read_handlers(object())  # type: ignore[arg-type]
+
+@pytest.mark.asyncio
+async def test_workspace_write_file_is_exposed_as_side_effecting_tool(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry = WorkspaceRegistry()
+    workspace = registry.register(root, name="writer")
+    writer = WorkspaceFileWriter(registry)
+    dispatcher = make_write_dispatcher(writer)
+    call = ToolCall(
+        name=WORKSPACE_WRITE_FILE,
+        arguments={
+            "workspace_id": str(workspace.workspace_id),
+            "path": "src/main.py",
+            "content": "print('Forge')\n",
+        },
+    )
+
+    result, = await dispatcher.dispatch(make_running_state(), (call,))
+
+    assert result.error is None
+    payload = json.loads(result.content)
+    assert payload["path"] == "src/main.py"
+    assert payload["created"] is True
+    assert (root / "src" / "main.py").read_text(encoding="utf-8") == "print('Forge')\n"
+    definition = dispatcher.registry.get(WORKSPACE_WRITE_FILE)
+    assert definition.read_only is False
+    assert definition.replay_safe is False
+
+
+@pytest.mark.asyncio
+async def test_workspace_write_file_obeys_dispatcher_authorization(tmp_path) -> None:
+    root = tmp_path / "project"
+    registry = WorkspaceRegistry()
+    workspace = registry.register(root)
+    dispatcher = make_write_dispatcher(WorkspaceFileWriter(registry), allow=False)
+    call = ToolCall(
+        name=WORKSPACE_WRITE_FILE,
+        arguments={
+            "workspace_id": str(workspace.workspace_id),
+            "path": "blocked.py",
+            "content": "must not write",
+        },
+    )
+
+    result, = await dispatcher.dispatch(make_running_state(), (call,))
+
+    assert result.error is not None
+    assert result.error.code == "permission_denied"
+    assert not (root / "blocked.py").exists()
+
+
+def test_workspace_write_handler_factory_requires_secure_writer() -> None:
+    with pytest.raises(TypeError):
+        create_workspace_write_handlers(object())  # type: ignore[arg-type]
+
