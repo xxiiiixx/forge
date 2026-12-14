@@ -3,8 +3,8 @@
 **Forge 是一个本地优先的通用智能体工作平台，第一阶段专注于软件工程任务。** 项目采用 Python 构建可独立运行的智能体核心，未来提供本地 API 和 Web 工作台。
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
-> 工具调用具有 prepared / executing / succeeded / failed 阶段；已新增纯 RecoveryPlanner，验证消息游标、assistant 调用、参数摘要、工具结果、运行计数和剩余预算，并为未知结果生成安全处理建议。
-> 当前仍未实现恢复协调器、实际重放入口、人工对账工作流、真实模型供应商、内置编程工具、工作区安全边界、执行沙箱、FastAPI 或 Web 前端。
+> RecoveryPlanner 与 RecoveryCoordinator 已完成恢复快照校验和安全重新入队；AgentRuntime.resume() 已能重建完整会话历史，执行尚未开始的工具调用、重放明确标记为 replay_safe 的调用，并复用已持久化结果。未知且不可安全重放的调用会保持中断状态并阻止自动恢复。
+> 当前仍未实现真实模型供应商、内置编程工具、工作区安全边界、完整审批与人工对账工作流、执行沙箱、硬崩溃进程检测、FastAPI 或 Web 前端。
 
 ## 项目方向
 
@@ -19,12 +19,13 @@
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
-| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；可选接入 SQLiteRuntimeStore 原子保存输入、消息、工具调用阶段、状态及生命周期事件 | 持久化模式只接受 queued，并逐个执行和提交工具结果；不支持 running 任务恢复，也不重新导入调用方提供的历史上下文 |
-| RecoveryPlanner | 对 interrupted 快照进行纯校验和恢复决策；输出首次执行、安全重放、复用结果或人工核对建议 | 不访问数据库、不修改任务状态、不执行工具；尚无 RecoveryCoordinator |
+| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；支持持久化执行、恢复入口、历史上下文重建和恢复动作消费 | 只恢复已持久化为 interrupted 或已重新入队的任务；尚无硬终止进程检测/Worker 租约，也没有完整人工对账工作流 |
+| RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
+| RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验，并通过 revision CAS 原子重新入队；支持重复接管已恢复的 queued 任务 | 不执行工具；未知且不可安全重放的调用仍保持中断状态，等待后续人工对账能力 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
 | ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交；已接入 AgentRuntime | 尚无检查点恢复协调器、未完成工具调用对账和进程重启恢复 |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息顺序存储、工具调用执行日志，以及状态、消息、事件和 Outbox 的原子提交；支持安全重放开始记录 | 不负责检测未被持久化为 interrupted 的硬崩溃进程；检查点仓储尚未实现 |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
@@ -34,7 +35,8 @@
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
 - 工作区登记、路径边界检查和完整的 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
-- RecoveryCoordinator、恢复执行入口，以及对执行结果未知的非 replay_safe 工具进行人工对账。
+- 对执行结果未知的非 replay_safe 工具进行人工对账与审批交互。
+- 对 SIGKILL、断电等硬崩溃的 Worker 租约/心跳检测；当前恢复入口要求运行已持久化为 interrupted 或恢复后的 queued。
 - SSE 事件流、断线续传和本地 API 身份认证。
 - FastAPI 服务、React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。
@@ -73,7 +75,7 @@ forge/
 │   └── validation.py         # 跨模块校验函数
 ├── tests/
 │   ├── unit/                 # 当前自动化测试
-│   ├── integration/          # 预留目录，尚无集成测试
+│   ├── integration/          # SQLite 重启恢复集成测试
 │   ├── e2e/                  # 预留目录，尚无端到端测试
 │   └── conftest.py           # 确定性测试替身
 ├── pyproject.toml
@@ -93,7 +95,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-RecoveryPlanner 提交 `efcdaa7` 的 GitHub Actions Push #150 已通过：406 项测试通过，Ruff 检查通过，Python compileall 检查通过。后续提交仍以各自对应的 CI 结果为准。
+RecoveryPlanner 提交 `efcdaa7` 的 GitHub Actions Push #150 已通过：406 项测试通过。RecoveryCoordinator 合并后的 CI 已通过 416 项测试；后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 

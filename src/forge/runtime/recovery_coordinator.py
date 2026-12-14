@@ -30,7 +30,7 @@ class RecoveryCoordinator:
     """读取持久化快照、调用 RecoveryPlanner，并原子地重新入队。
 
     本协调器不执行工具。它只允许 can_resume=True 的运行迁移为 queued；
-    工具调用的首次执行、安全重放和结果复用由后续 AgentRuntime 阶段处理。
+    工具调用的首次执行、安全重放和结果复用由 AgentRuntime.resume() 处理。
     """
 
     _MESSAGE_PAGE_SIZE = 1000
@@ -54,16 +54,21 @@ class RecoveryCoordinator:
         self._planner = planner or RecoveryPlanner(clock=self._clock)
 
     def inspect(self, run_id: UUID) -> RecoveryPlan:
-        """读取并检查中断运行，不修改数据库。"""
-        state = self._get_interrupted_run(run_id)
+        """检查中断运行或此前已安全重新入队的运行，不修改数据库。"""
+        state = self._get_recoverable_run(run_id)
         return self._build_plan(state)
 
     def resume(self, run_id: UUID) -> RunState:
-        """安全校验通过后，原子提交 interrupted -> queued 和状态变化事件。"""
-        state = self._get_interrupted_run(run_id)
+        """安全校验后重新入队；已重新入队的任务可幂等接管。"""
+        state = self._get_recoverable_run(run_id)
         plan = self._build_plan(state)
         if not plan.can_resume:
             raise RecoveryBlockedError(plan)
+
+        # 进程可能在上一次恢复入队后、运行时接管前退出。
+        # 此时保持 queued 和原 revision，不重复增加 resume_count。
+        if state.status == RunStatus.QUEUED:
+            return state
 
         resumed_at = self._now()
         queued_state = state.resume(plan.validation, at=resumed_at)
@@ -86,15 +91,20 @@ class RecoveryCoordinator:
         )
         return committed_state
 
-    def _get_interrupted_run(self, run_id: UUID) -> RunState:
-        """加载运行快照，并拒绝不存在或不处于 interrupted 的任务。"""
+    def _get_recoverable_run(self, run_id: UUID) -> RunState:
+        """加载中断运行或此前已恢复入队的任务，并拒绝其他状态。"""
         if not isinstance(run_id, UUID):
             raise TypeError("run_id 必须是 UUID")
         state = self._runtime_store.get_run(run_id)
         if state is None:
             raise RunNotFoundError(f"run_id={run_id} 不存在")
-        if state.status != RunStatus.INTERRUPTED:
-            raise RunConflictError("只有 interrupted 状态的任务才能执行恢复")
+        is_recovered_queue = (
+            state.status == RunStatus.QUEUED
+            and state.resume_count > 0
+            and state.last_interrupted_at is not None
+        )
+        if state.status != RunStatus.INTERRUPTED and not is_recovered_queue:
+            raise RunConflictError("只有 interrupted 或已恢复重新入队的任务才能执行恢复")
         return state
 
     def _build_plan(self, state: RunState) -> RecoveryPlan:

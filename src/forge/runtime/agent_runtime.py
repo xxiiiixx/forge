@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import Field, model_validator
 
@@ -32,12 +33,17 @@ from forge.models import (
     ToolResult,
 )
 from forge.persistence import (
+    RunConflictError,
+    RunNotFoundError,
     RuntimeEventDraft,
     SQLiteRuntimeStore,
     ToolInvocationDraft,
     ToolInvocationResultDraft,
+    ToolInvocationStatus,
 )
 from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError
+from forge.runtime.recovery_coordinator import RecoveryBlockedError, RecoveryCoordinator
+from forge.runtime.recovery_planner import RecoveryActionKind, RecoveryIssue, RecoveryPlan
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
 from forge.tools.dispatcher import ToolDispatcher
 from forge.validation import normalize_utc_timestamp
@@ -70,15 +76,15 @@ class AgentRunResult(ImmutableModel):
 
 
 class AgentRuntime:
-    """执行模型与工具交替的最小 Agent 循环。
+    """执行模型与工具交替的最小 Agent 循环，并消费经过校验的恢复计划。
 
     未配置 runtime_store 时，运行状态和消息仅保存在内存中。配置
     SQLiteRuntimeStore 后，运行开始、模型响应、工具结果和终态都会与事件
-    在同一个 SQLite 事务中提交。当前持久化入口只接受 queued 状态；从
-    running/interrupted 状态恢复需要后续专用恢复协调器。
+    在同一个 SQLite 事务中提交。新任务通过 run() 启动；已持久化中断任务
+    必须通过 resume()，由 RecoveryCoordinator 校验后再恢复执行。
 
-    持久化模式只把本次运行最新的 user 消息作为新输入写入会话仓储。
-    调用方提供的更早消息仍作为模型上下文使用，不会被重复归属到本次运行。
+    持久化模式只把新运行最新的 user 消息作为新输入写入会话仓储。
+    恢复模式则按 message_cursor 重建完整会话历史，不重复写入旧消息。
     """
 
     def __init__(
@@ -113,12 +119,14 @@ class AgentRuntime:
         self,
         state: RunState,
         messages: Sequence[Message],
+        *,
+        _recovery_plan: RecoveryPlan | None = None,
     ) -> AgentRunResult:
-        """从用户消息开始执行，直到最终回答或明确的失败状态。
+        """执行新任务，或由内部恢复入口传入已验证的恢复计划。
 
-        输入消息必须以 user 消息结束。queued 任务会迁移为 running；
-        内存模式也允许调用方传入已经 running 的状态。持久化模式当前只接受
-        queued 状态，避免把尚未实现的进程恢复误当作普通续跑。
+        新任务输入必须以 user 消息结束。持久化新任务只接受 queued；
+        恢复任务由 resume() 重建历史并提供匹配当前状态 revision 的计划。
+        内存模式仍允许调用方传入已经 running 的状态。
         """
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
@@ -128,26 +136,66 @@ class AgentRuntime:
             raise ValueError("运行至少需要一条输入消息")
         if any(not isinstance(message, Message) for message in transcript):
             raise TypeError("messages 中的每一项都必须是 Message")
-        if transcript[-1].role != MessageRole.USER:
-            raise ValueError("第一阶段的运行输入必须以 user 消息结束")
+        if _recovery_plan is None:
+            if transcript[-1].role != MessageRole.USER:
+                raise ValueError("新运行的输入必须以 user 消息结束")
+        else:
+            if self._runtime_store is None:
+                raise ValueError("恢复执行必须配置 SQLiteRuntimeStore")
+            if (
+                state.status != RunStatus.QUEUED
+                or state.resume_count < 1
+                or _recovery_plan.run_id != state.run_id
+                or _recovery_plan.state_revision != state.revision
+                or _recovery_plan.message_cursor != state.message_cursor
+                or not _recovery_plan.can_resume
+            ):
+                raise RunConflictError("恢复计划与当前 queued 运行快照不一致")
 
         if self._runtime_store is not None:
-            if state.status != RunStatus.QUEUED:
-                raise ValueError("持久化模式当前只接受 queued 状态；running 任务恢复尚未实现")
-            self._runtime_store.create_run(state)
-            previous_state = state
-            state = state.transition(RunStatus.RUNNING, at=self._now())
-            started_event = self._event_draft(
-                state,
-                RuntimeEventType.RUN_STARTED,
-                RunStartedData(started_at=state.started_at or self._now()),
-            )
-            state = self._commit_update(
-                previous_state,
-                state,
-                messages=(transcript[-1],),
-                events=(started_event,),
-            )
+            if _recovery_plan is None:
+                if state.status != RunStatus.QUEUED:
+                    raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
+                self._runtime_store.create_run(state)
+                previous_state = state
+                state = state.transition(RunStatus.RUNNING, at=self._now())
+                started_event = self._event_draft(
+                    state,
+                    RuntimeEventType.RUN_STARTED,
+                    RunStartedData(started_at=state.started_at or self._now()),
+                )
+                state = self._commit_update(
+                    previous_state,
+                    state,
+                    messages=(transcript[-1],),
+                    events=(started_event,),
+                )
+            else:
+                previous_state = state
+                state = state.transition(RunStatus.RUNNING, at=self._now())
+                resumed_event = self._event_draft(
+                    state,
+                    RuntimeEventType.RUN_STATUS_CHANGED,
+                    RunStatusChangedData(
+                        from_status=RunStatus.QUEUED,
+                        to_status=RunStatus.RUNNING,
+                        reason="恢复任务开始执行",
+                    ),
+                )
+                state = self._commit_update(
+                    previous_state,
+                    state,
+                    events=(resumed_event,),
+                )
+                state, transcript, recovery_stopped = await self._execute_recovery_actions(
+                    state,
+                    transcript,
+                    _recovery_plan,
+                )
+                if recovery_stopped:
+                    return AgentRunResult(state=state, messages=tuple(transcript))
+        elif _recovery_plan is not None:
+            raise ValueError("内存模式不支持持久化任务恢复")
         elif state.status == RunStatus.QUEUED:
             state = state.transition(RunStatus.RUNNING, at=self._now())
         elif state.status != RunStatus.RUNNING:
@@ -528,6 +576,275 @@ class AgentRuntime:
             messages=tuple(transcript),
             final_message=final_message,
         )
+
+    async def resume(self, run_id: UUID) -> AgentRunResult:
+        """从 SQLite 恢复 interrupted 运行，或接管此前已重新入队的运行。
+
+        如果进程在 interrupted -> queued 后、AgentRuntime 开始执行前退出，
+        下次调用仍可从 queued + resume_count 状态安全接管。
+        """
+        if self._runtime_store is None:
+            raise ValueError("resume() 必须配置 SQLiteRuntimeStore")
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+
+        state = self._runtime_store.get_run(run_id)
+        if state is None:
+            raise RunNotFoundError(f"run_id={run_id} 不存在")
+
+        coordinator = RecoveryCoordinator(self._runtime_store, clock=self._clock)
+        if state.status != RunStatus.INTERRUPTED and not (
+            state.status == RunStatus.QUEUED
+            and state.resume_count > 0
+            and state.last_interrupted_at is not None
+        ):
+            raise RunConflictError("只有 interrupted 或已恢复重新入队的任务才能继续执行")
+
+        # 在状态变更前先完成当前工具注册策略预检；策略不再允许重放时，
+        # 任务必须保持 interrupted，不能先重新入队再发现无法安全执行。
+        plan = coordinator.inspect(run_id)
+        if not plan.can_resume:
+            raise RecoveryBlockedError(plan)
+        transcript = self._load_session_history(state)
+        self._validate_recovery_actions(plan, transcript)
+
+        if state.status == RunStatus.INTERRUPTED:
+            coordinator.resume(run_id)
+            state = self._runtime_store.get_run(run_id)
+            if state is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            plan = coordinator.inspect(run_id)
+
+        if not plan.can_resume:
+            raise RecoveryBlockedError(plan)
+        if plan.state_revision != state.revision or plan.message_cursor != state.message_cursor:
+            raise RunConflictError("恢复计划与当前运行快照不一致")
+        return await self.run(state, transcript, _recovery_plan=plan)
+
+    def _load_session_history(self, state: RunState) -> list[Message]:
+        """按 message_cursor 分页加载可重建的完整会话上下文。"""
+        if self._runtime_store is None:
+            raise ValueError("加载恢复上下文必须配置 SQLiteRuntimeStore")
+
+        stored_messages = []
+        after_sequence = 0
+        while True:
+            page = self._runtime_store.list_messages(
+                state.session_id,
+                after_sequence=after_sequence,
+                limit=1000,
+                through_sequence=state.message_cursor,
+            )
+            if not page:
+                break
+            stored_messages.extend(page)
+            after_sequence = page[-1].sequence
+            if len(page) < 1000:
+                break
+        return [stored.message for stored in stored_messages]
+
+    def _validate_recovery_actions(
+        self,
+        plan: RecoveryPlan,
+        transcript: Sequence[Message],
+    ) -> None:
+        """在重新入队前验证动作关联，并确保当前工具策略允许安全重放。"""
+        calls = {
+            call.id: call
+            for message in transcript
+            if message.role == MessageRole.ASSISTANT
+            for call in message.tool_calls
+        }
+        for action in plan.actions:
+            if action.kind == RecoveryActionKind.REUSE_RESULT:
+                continue
+            call = calls.get(action.tool_call_id)
+            if call is None:
+                issue = RecoveryIssue(
+                    code="recovery_call_missing",
+                    message="恢复动作引用的 assistant 工具调用不存在",
+                    tool_call_id=action.tool_call_id,
+                )
+                blocked_plan = plan.model_copy(
+                    update={
+                        "issues": (*plan.issues, issue),
+                        "validation": plan.validation.model_copy(
+                            update={"tool_calls_reconciled": False}
+                        ),
+                    }
+                )
+                raise RecoveryBlockedError(blocked_plan)
+            if action.kind != RecoveryActionKind.REPLAY:
+                continue
+            try:
+                definition = self._dispatcher.registry.get(call.name)
+            except LookupError:
+                continue  # 缺失工具不会执行，Dispatcher 会返回 tool_not_found。
+            if not definition.replay_safe:
+                issue = RecoveryIssue(
+                    code="replay_policy_changed",
+                    message="当前工具注册策略不再允许重放该未完成调用",
+                    tool_call_id=action.tool_call_id,
+                )
+                blocked_plan = plan.model_copy(
+                    update={
+                        "issues": (*plan.issues, issue),
+                        "validation": plan.validation.model_copy(
+                            update={"tool_calls_reconciled": False}
+                        ),
+                    }
+                )
+                raise RecoveryBlockedError(blocked_plan)
+
+    async def _execute_recovery_actions(
+        self,
+        state: RunState,
+        transcript: list[Message],
+        plan: RecoveryPlan,
+    ) -> tuple[RunState, list[Message], bool]:
+        """按原始调用顺序执行待执行/安全重放动作，并复用已提交结果。
+
+        返回的布尔值表示恢复动作阶段已停止主循环（例如预算停止或执行失败）。
+        """
+        if self._runtime_store is None:
+            raise ValueError("恢复动作执行必须配置 SQLiteRuntimeStore")
+
+        calls = {
+            call.id: call
+            for message in transcript
+            if message.role == MessageRole.ASSISTANT
+            for call in message.tool_calls
+        }
+        for action in plan.actions:
+            if action.kind == RecoveryActionKind.REUSE_RESULT:
+                # 对应 tool 消息已经包含在从 SQLite 重建的 transcript 中。
+                continue
+            if action.kind == RecoveryActionKind.MANUAL_REVIEW:
+                raise RecoveryBlockedError(plan)
+
+            call = calls.get(action.tool_call_id)
+            if call is None:
+                raise RunConflictError("恢复动作引用的 assistant 工具调用不存在")
+            invocation = self._runtime_store.get_tool_invocation(
+                state.run_id,
+                action.tool_call_id,
+            )
+            if invocation is None:
+                raise RunConflictError("恢复动作对应的工具调用记录不存在")
+            if action.kind == RecoveryActionKind.EXECUTE:
+                if invocation.status != ToolInvocationStatus.PREPARED:
+                    raise RunConflictError("首次执行动作对应的工具调用不再处于 prepared")
+            elif action.kind == RecoveryActionKind.REPLAY:
+                if (
+                    invocation.status != ToolInvocationStatus.EXECUTING
+                    or not invocation.replay_safe
+                ):
+                    raise RunConflictError("安全重放动作对应的工具调用状态或策略已变化")
+
+            try:
+                self._stop_controller.check_runtime(state)
+
+                def mark_execution_started(
+                    started_call: ToolCall,
+                    *,
+                    state_snapshot: RunState = state,
+                    allow_replay: bool = action.kind == RecoveryActionKind.REPLAY,
+                ) -> None:
+                    """在处理函数启动前原子记录首次执行或重放边界。"""
+                    started_event = self._event_draft(
+                        state_snapshot,
+                        RuntimeEventType.TOOL_CALL_STARTED,
+                        ToolCallStartedData(
+                            tool_call_id=started_call.id,
+                            name=started_call.name,
+                        ),
+                    )
+                    self._runtime_store.mark_tool_invocation_started(
+                        state_snapshot.run_id,
+                        started_call.id,
+                        event=started_event,
+                        at=started_event.created_at,
+                        allow_replay=allow_replay,
+                    )
+
+                results = await self._dispatcher.dispatch(
+                    state,
+                    (call,),
+                    on_execution_started=mark_execution_started,
+                    budget_prechecked=True,
+                )
+            except asyncio.CancelledError as error:
+                self._persist_interrupted(state, error)
+                raise
+            except StopRequested as error:
+                state = self._finish_for_stop_persisted(state, error)
+                return state, transcript, True
+            except Exception:
+                previous_state = state
+                failed = self._fail(
+                    state,
+                    "recovery_tool_dispatch_failed",
+                    "恢复期间工具调度发生未预期错误",
+                )
+                state = self._commit_failure(previous_state, failed)
+                return state, transcript, True
+
+            if (
+                len(results) != 1
+                or not isinstance(results[0], ToolResult)
+                or results[0].tool_call_id != call.id
+                or results[0].name != call.name
+            ):
+                previous_state = state
+                failed = self._fail(
+                    state,
+                    "recovery_tool_result_mismatch",
+                    "恢复期间工具结果与原始调用无法正确关联",
+                )
+                state = self._commit_failure(previous_state, failed)
+                return state, transcript, True
+
+            result = results[0]
+            previous_state = state
+            state = state.record_tool_results(1, at=self._now())
+            tool_message = self._tool_message(result)
+            if result.error is None:
+                result_event = self._event_draft(
+                    state,
+                    RuntimeEventType.TOOL_CALL_COMPLETED,
+                    ToolCallCompletedData(
+                        tool_call_id=call.id,
+                        result_message_id=tool_message.id,
+                        name=call.name,
+                    ),
+                )
+            else:
+                result_event = self._event_draft(
+                    state,
+                    RuntimeEventType.TOOL_CALL_FAILED,
+                    ToolCallFailedData(
+                        tool_call_id=call.id,
+                        name=call.name,
+                        error_code=result.error.code,
+                        message=result.error.message,
+                    ),
+                )
+            result_draft = ToolInvocationResultDraft(
+                tool_call_id=call.id,
+                result_message_id=tool_message.id,
+                result=result,
+                finished_at=self._now(),
+            )
+            state = self._commit_update(
+                previous_state,
+                state,
+                messages=(tool_message,),
+                events=(result_event,),
+                tool_invocation_results=(result_draft,),
+            )
+            transcript.append(tool_message)
+
+        return state, transcript, False
 
     def _now(self) -> datetime:
         """读取注入时钟并规范化为 UTC。"""

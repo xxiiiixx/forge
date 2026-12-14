@@ -11,19 +11,20 @@
 | 消息、工具调用、模型响应、运行状态与预算模型 | 已实现 | `src/forge/models/` |
 | RuntimeEvent 与事件载荷协议 | 已实现 | `src/forge/events/runtime_event.py` |
 | ModelAdapter 协议 | 已实现 | `src/forge/runtime/model_adapter.py`；没有真实供应商适配器 |
-| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；可选注入 RuntimeStore 原子持久化输入、模型响应、工具结果和终态 |
+| AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；可选注入 RuntimeStore 原子持久化执行过程，并通过 resume() 消费恢复计划 |
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
 | ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
-| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用执行日志，running 任务恢复尚未实现 |
+| SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用执行日志和安全重放开始记录 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
-| RecoveryPlanner | 已实现第一版 | `src/forge/runtime/recovery_planner.py`；纯校验消息、工具调用关联、结果消息和预算，生成恢复动作，不执行恢复 |
-| 检查点协调与进程重启恢复 | 部分实现 | RecoveryPlanner 已核对快照与预算，RecoveryCoordinator 已安全重新入队；工具重放尚未接入 AgentRuntime |
+| RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
+| RecoveryCoordinator | 已实现 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并支持接管此前已恢复的 queued 任务 |
+| AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
-当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
+当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。恢复集成测试已覆盖 SQLite 重启后的 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断及重新入队后的幂等接管；端到端测试目录仍只有占位文件。
 
 ## 1. 设计目标
 
@@ -111,9 +112,9 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 2. **工具调用已对账：** 对每个未完成调用确认它尚未开始、已经完成且结果已持久化，或由工具实现者显式声明 `replay_safe`。结果未知且没有安全重放承诺的调用不得自动重放。
 3. **预算仍有效：** 重新计算已消耗步骤、Token、工具调用及运行时长，确认剩余预算足够继续执行。
 
-三项检查全部通过后，RecoveryCoordinator.resume() 才能将任务转为 queued，由正常调度器重新启动；任一检查失败时保持中断状态，不得提前修改运行状态。恢复过程不直接将状态改成 running。
+三项检查全部通过后，RecoveryCoordinator.resume() 才能将任务转为 queued；AgentRuntime.resume() 随后加载完整会话历史，将 queued 原子迁移为 running，并消费恢复动作。若进程在重新入队后、运行时接管前退出，下一次恢复可幂等接管 queued + resume_count 状态，不重复增加恢复次数。任一安全检查失败时，interrupted 状态保持不变。
 
-当前 RecoveryPlanner 已实现工具调用、参数摘要、结果消息和预算核对；RecoveryCoordinator 负责读取 SQLite 快照、提供 message_cursor 以内的完整会话历史校验，并在同一事务中提交 interrupted -> queued 状态变化和 RUN_STATUS_CHANGED 事件。当前仓储尚无检查点读取能力，因此非零 checkpoint_seq 会阻止自动恢复。恢复协调器只负责安全重新入队，不直接执行或重放工具；待执行的恢复动作仍需由 AgentRuntime 消费。
+当前 RecoveryPlanner 已实现工具调用、参数摘要、结果消息和预算核对；RecoveryCoordinator 负责读取 SQLite 快照、提供 message_cursor 以内的完整会话历史校验，并在同一事务中提交 interrupted -> queued 状态变化和 RUN_STATUS_CHANGED 事件。当前仓储尚无检查点读取能力，因此非零 checkpoint_seq 会阻止自动恢复。AgentRuntime.resume() 加载同一游标内的完整会话历史，并按计划顺序处理工具调用：prepared 首次执行、replay_safe executing 安全重放、终态结果复用；manual_review 会阻止重新入队。重放前还会检查当前工具注册表仍将该工具标记为 replay_safe。
 
 第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
 
@@ -402,10 +403,13 @@ result = await runtime.run(state, messages)
 - 崩溃时 `prepared` 表示处理函数尚未开始；`executing` 表示结果可能未知；`succeeded / failed` 表示结果和 tool 消息已经原子保存。
 - 正常完成、模型错误、无效响应和预算停止会保存对应终态及生命周期事件。
 - 外部 asyncio 任务取消会尝试将运行迁移为 interrupted、写入 `RUN_INTERRUPTED` 事件，然后继续向调用方传播取消异常。
-- 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
-- 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
+- 新建持久化运行仍只接受 queued 状态；恢复必须通过 AgentRuntime.resume()，不能把 interrupted 快照直接交给普通 run()。
+- resume() 只接管已持久化为 interrupted 或此前已恢复重新入队的 queued 任务，并按 message_cursor 加载完整会话历史；不会重新写入旧 user 消息。
+- interrupted -> queued 和 queued -> running 均通过 revision CAS 提交状态与生命周期事件；已重新入队任务可在运行时接管前再次启动时幂等接管。
+- 只把新运行的最新 user 消息作为新输入写入会话仓储；更早上下文只参与首次模型请求，不会重复归属到本次运行。
 
-当前已实现 RecoveryPlanner 的快照校验与动作建议，以及 RecoveryCoordinator 的安全重新入队；尚未实现 AgentRuntime 对恢复计划的消费、工具自动重放、人工对账工作流、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。RecoveryPlanner 只会将 prepared 调用标记为首次执行建议，将明确声明 replay_safe 的 executing 调用标记为重放建议；其他 executing 调用必须进入人工对账。已完成调用复用持久化结果，不应再次执行。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次执行，replay_safe executing 调用在重新验证当前注册策略后安全重放，succeeded / failed 调用复用已持久化结果。重放开始会再次写入 TOOL_CALL_STARTED 事件；结果、tool 消息、计数和完成事件仍原子提交。manual_review 会阻止自动恢复，运行保持 interrupted。已覆盖 SQLite 文件关闭后重新打开的恢复集成测试。
+当前尚未实现硬崩溃 Worker 租约/心跳检测：如果 SIGKILL 或断电发生在运行状态仍为 running 时，系统还没有机制自动将其转换为 interrupted。也未实现人工对账工作流、SSE 事件发布和 API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -638,16 +642,16 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
 - 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
-- 进程异常退出且持久化状态为 `running` 时，将任务标记为 `interrupted`；不要把它误记为 `failed`。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
+- 对 SIGKILL、断电等硬崩溃，未来由 Worker 租约/心跳检测将过期的 `running` 标记为 `interrupted`；该检测尚未实现。当前只有已持久化为 `interrupted` 的运行才能进入自动恢复流程。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
 - `RecoveryPlanner` 已提供纯恢复决策：校验消息与工具记录关联、参数摘要、结果消息、运行计数和可验证预算，并区分 `execute`、`replay`、`reuse_result` 与 `manual_review`；Planner 不执行任何副作用。
-- RecoveryCoordinator 已读取完整快照、调用 Planner，并仅在 ResumeValidation 全部通过后调用 RunState.resume()，再以 revision CAS 将任务和 RUN_STATUS_CHANGED 事件原子提交。它只负责重新入队，不执行工具。
+- RecoveryCoordinator 已读取完整快照、调用 Planner，并仅在 ResumeValidation 全部通过后调用 RunState.resume()，再以 revision CAS 将任务和 RUN_STATUS_CHANGED 事件原子提交。它只负责安全重新入队；AgentRuntime.resume() 负责接管任务并消费恢复动作。
 - 如果某个修改类工具的执行结果未知，不得自动重放该操作；无法安全消除不确定性时，保持中断并要求人工处理，或记录明确的恢复失败。
 - 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
 - 对状态和进度的并发写入必须使用 revision compare-and-swap；冲突时重新加载状态，不得最后写入者覆盖。
 
 ## 12. 测试策略
 
-当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、EventStore 和 RuntimeStore。`tests/integration/` 与 `tests/e2e/` 目前只有目录占位文件，尚无实际集成或端到端用例。
+当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore 和 RuntimeStore。`tests/integration/` 已增加 SQLite 重启恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策，以及 EventStore / RuntimeStore 的事务和并发行为。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策，以及 EventStore / RuntimeStore 的事务和并发行为。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断和重新入队后的幂等接管。上下文选择、PermissionEngine、真实执行后端和端到端代码修改流程尚无实现，因此也尚无对应测试。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
