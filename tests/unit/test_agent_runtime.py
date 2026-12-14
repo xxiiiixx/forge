@@ -1304,7 +1304,7 @@ async def test_resume_recovers_after_approval_commit_before_worker_claim(
         permission_engine=make_approval_engine("filesystem.write_file"),
     )
     state = make_state()
-    waiting = await runtime.run(state, [user_message()])
+    await runtime.run(state, [user_message()])
     approval = runtime_store.get_tool_approval_for_call(state.run_id, call.id)
     assert approval is not None
     original_run = runtime.run
