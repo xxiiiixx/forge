@@ -33,6 +33,7 @@ class RuntimeEventType(StrEnum):
     RUN_CANCELLED = "run.cancelled"  # 运行取消完成。
     ASSISTANT_DELTA = "assistant.delta"  # Assistant 流式文本片段。
     TOOL_CALL_STARTED = "tool.call_started"  # 工具开始执行。
+    TOOL_CALL_RECONCILED = "tool.call_reconciled"  # 人工核对未知工具执行结果。
     TOOL_APPROVAL_REQUIRED = "tool.approval_required"  # 工具调用需要用户审批。
     TOOL_CALL_COMPLETED = "tool.call_completed"  # 工具执行成功。
     TOOL_CALL_FAILED = "tool.call_failed"  # 工具执行失败。
@@ -200,6 +201,42 @@ class ToolCallFailedData(_EventData):
     message: str = Field(min_length=1, max_length=4000, description="经过脱敏处理的错误描述")
 
 
+class ToolCallReconciledData(_EventData):
+    """人工核对未知工具执行结果后的审计事件。"""
+
+    tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
+    name: str = Field(min_length=1, max_length=256, description="工具注册名称")
+    resolution: Literal["not_executed", "succeeded", "failed"] = Field(
+        description="人工确认的执行结果"
+    )
+    result_message_id: UUID | None = Field(
+        default=None,
+        description="已补录的 tool 结果消息；确认未执行时为空",
+    )
+    note: str | None = Field(
+        default=None,
+        max_length=512,
+        description="可选的人工核对说明",
+    )
+
+    @field_validator("note")
+    @classmethod
+    def validate_note(cls, value: str | None) -> str | None:
+        """核对说明若提供则不能只有空白字符。"""
+        if value is None:
+            return None
+        return validate_optional_non_blank(value, "note")
+
+    @model_validator(mode="after")
+    def validate_resolution(self) -> "ToolCallReconciledData":
+        """确认结果与是否存在结果消息保持一致。"""
+        if self.resolution == "not_executed" and self.result_message_id is not None:
+            raise ValueError("确认未执行时不能关联工具结果消息")
+        if self.resolution != "not_executed" and self.result_message_id is None:
+            raise ValueError("确认工具执行结果时必须关联工具结果消息")
+        return self
+
+
 class ContextCompactedData(_EventData):
     """上下文压缩完成事件的数据。"""
 
@@ -231,6 +268,7 @@ RuntimeEventData = (
     | ToolApprovalRequiredData
     | ToolCallCompletedData
     | ToolCallFailedData
+    | ToolCallReconciledData
     | ContextCompactedData
 )
 
@@ -250,6 +288,7 @@ _EVENT_DATA_TYPES: dict[RuntimeEventType, type[_EventData]] = {
     RuntimeEventType.TOOL_APPROVAL_REQUIRED: ToolApprovalRequiredData,
     RuntimeEventType.TOOL_CALL_COMPLETED: ToolCallCompletedData,
     RuntimeEventType.TOOL_CALL_FAILED: ToolCallFailedData,
+    RuntimeEventType.TOOL_CALL_RECONCILED: ToolCallReconciledData,
     RuntimeEventType.CONTEXT_COMPACTED: ContextCompactedData,
 }
 
@@ -262,6 +301,7 @@ _STATE_EVENT_TYPES = frozenset(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_CALL_RECONCILED,
     }
 )
 
