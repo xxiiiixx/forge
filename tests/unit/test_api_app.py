@@ -13,7 +13,7 @@ from forge.runtime import WorkerLeaseReaper
 
 @pytest.mark.asyncio
 async def test_app_lifespan_starts_reaper_and_closes_database(tmp_path) -> None:
-    database_path = tmp_path / "forge-api.db"
+    database_path = tmp_path / "nested" / "forge-api.db"
     app = create_app(
         ForgeApiSettings(
             database_path=database_path,
@@ -22,9 +22,11 @@ async def test_app_lifespan_starts_reaper_and_closes_database(tmp_path) -> None:
         )
     )
     assert database_path.exists() is False
+    assert database_path.parent.exists() is False
 
     async with app.router.lifespan_context(app):
         assert database_path.exists()
+        assert database_path.parent.exists()
         assert isinstance(app.state.event_store, SQLiteEventStore)
         assert isinstance(app.state.runtime_store, SQLiteRuntimeStore)
         assert isinstance(app.state.worker_lease_reaper, WorkerLeaseReaper)
