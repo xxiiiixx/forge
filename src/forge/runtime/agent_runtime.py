@@ -606,7 +606,7 @@ class AgentRuntime:
         if not plan.can_resume:
             raise RecoveryBlockedError(plan)
         transcript = self._load_session_history(state)
-        self._validate_replay_tools(plan, transcript)
+        self._validate_recovery_actions(plan, transcript)
 
         if state.status == RunStatus.INTERRUPTED:
             coordinator.resume(run_id)
@@ -643,12 +643,12 @@ class AgentRuntime:
                 break
         return [stored.message for stored in stored_messages]
 
-    def _validate_replay_tools(
+    def _validate_recovery_actions(
         self,
         plan: RecoveryPlan,
         transcript: Sequence[Message],
     ) -> None:
-        """确保当前注册的工具仍明确允许计划中的安全重放。"""
+        """在重新入队前验证动作关联，并确保当前工具策略允许安全重放。"""
         calls = {
             call.id: call
             for message in transcript
@@ -656,7 +656,7 @@ class AgentRuntime:
             for call in message.tool_calls
         }
         for action in plan.actions:
-            if action.kind != RecoveryActionKind.REPLAY:
+            if action.kind == RecoveryActionKind.REUSE_RESULT:
                 continue
             call = calls.get(action.tool_call_id)
             if call is None:
@@ -674,6 +674,8 @@ class AgentRuntime:
                     }
                 )
                 raise RecoveryBlockedError(blocked_plan)
+            if action.kind != RecoveryActionKind.REPLAY:
+                continue
             try:
                 definition = self._dispatcher.registry.get(call.name)
             except LookupError:
