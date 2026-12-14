@@ -78,7 +78,7 @@ class RecoveryPlan(ImmutableModel):
 
 
 class RecoveryPlanner:
-    """验证中断任务的持久化快照，并输出确定性的恢复动作建议。
+    """验证中断任务或已重新入队任务的持久化快照，并输出恢复动作建议。
 
     Planner 不访问数据库、不修改 RunState、不调用 ToolDispatcher。
     调用方应从 SQLiteRuntimeStore 读取同一 run 的完整消息和工具调用记录。
