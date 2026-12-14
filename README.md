@@ -21,7 +21,7 @@
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
 | AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约 | 需要宿主应用启动 WorkerLeaseReaper；没有完整人工对账工作流 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
-| RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验，并通过 revision CAS 原子重新入队；支持重复接管已恢复的 queued 任务 | 不执行工具；未知且不可安全重放的调用仍保持中断状态，等待后续人工对账能力 | 
+| RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验，并通过 revision CAS 原子重新入队；支持重复接管已恢复的 queued 任务 | 不执行工具；未知且不可安全重放的调用仍保持中断状态，等待后续人工对账能力 |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 后台循环需由应用生命周期启动；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
 | ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
