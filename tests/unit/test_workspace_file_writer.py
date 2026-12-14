@@ -30,6 +30,7 @@ def make_writer(root, *, max_write_bytes: int = 1024):
 
 def test_writer_creates_utf8_file_and_returns_content_digest(tmp_path) -> None:
     root = tmp_path / "project"
+    (root / "src").mkdir(parents=True)
     _, workspace, writer = make_writer(root)
 
     result = writer.write_text(workspace.workspace_id, "src/新文件.py", "print('你好')\n")
