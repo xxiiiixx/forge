@@ -1889,10 +1889,6 @@ class SQLiteRuntimeStore:
         drafts: tuple[ToolApprovalDraft, ...],
     ) -> None:
         """验证待审批调用的原始参数，并将请求绑定写入审批账本。"""
-        if not drafts:
-            return
-        if state.status != RunStatus.WAITING_FOR_APPROVAL:
-            raise ToolApprovalConflictError("创建审批请求时运行必须处于 waiting_for_approval")
         previous_pending = set(previous_state.pending_approvals)
         current_pending = set(state.pending_approvals)
         added_call_ids = current_pending - previous_pending
@@ -1901,6 +1897,10 @@ class SQLiteRuntimeStore:
             raise ToolApprovalConflictError(
                 "RunState 新增的待审批调用必须与本次创建的审批请求一一对应"
             )
+        if not drafts:
+            return
+        if state.status != RunStatus.WAITING_FOR_APPROVAL:
+            raise ToolApprovalConflictError("创建审批请求时运行必须处于 waiting_for_approval")
         for draft in drafts:
             binding = draft.binding
             if binding.run_id != state.run_id:
