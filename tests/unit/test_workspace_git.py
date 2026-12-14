@@ -271,7 +271,7 @@ def test_git_diff_enforces_output_limit(git_workspace) -> None:
 async def test_git_tools_are_exposed_as_read_only_replay_safe_dispatcher_tools(
     git_workspace,
 ) -> None:
-    _root, registry, workspace, _git = git_workspace
+    root, registry, workspace, _git = git_workspace
     (root / "README.md").write_text("visible change\n", encoding="utf-8")
     dispatcher = make_dispatcher(WorkspaceGitInspector(registry))
     calls = (
