@@ -1,5 +1,6 @@
 """从 SQLite 持久化快照验证 AgentRuntime 的恢复执行闭环。"""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID
@@ -52,20 +53,20 @@ class OneResponseAdapter:
         return self.response
 
 
-def make_budget() -> RunBudget:
+def make_budget(*, max_runtime_seconds: int = 600) -> RunBudget:
     return RunBudget(
         max_model_steps=5,
-        max_runtime_seconds=600,
+        max_runtime_seconds=max_runtime_seconds,
         max_tool_calls=10,
         max_concurrent_tools=1,
         max_tool_output_bytes=1024,
     )
 
 
-def make_state() -> RunState:
+def make_state(*, max_runtime_seconds: int = 600) -> RunState:
     return RunState(
         session_id=SESSION_ID,
-        budget=make_budget(),
+        budget=make_budget(max_runtime_seconds=max_runtime_seconds),
         created_at=CREATED,
         updated_at=CREATED,
     )
@@ -112,12 +113,16 @@ def make_runtime(
     *,
     replay_safe: bool,
     handler,
+    clock=None,
+    worker_lease_seconds: float = 30.0,
+    heartbeat_interval_seconds: float | None = None,
 ):
     controller = StopController(clock=lambda: NOW)
     registry = ToolRegistry((make_tool(replay_safe=replay_safe),))
+    handlers = {} if handler is None else {"filesystem.read_file": handler}
     dispatcher = ToolDispatcher(
         registry,
-        {"filesystem.read_file": handler},
+        handlers,
         authorizer=allow_all,
         stop_controller=controller,
     )
@@ -127,7 +132,9 @@ def make_runtime(
         dispatcher,
         stop_controller=controller,
         runtime_store=store,
-        clock=lambda: NOW,
+        clock=clock or (lambda: NOW),
+        worker_lease_seconds=worker_lease_seconds,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
     )
     return runtime, adapter
 
@@ -495,4 +502,138 @@ async def test_resume_blocks_replay_when_current_tool_policy_changed(tmp_path) -
     assert any(issue.code == "replay_policy_changed" for issue in error.value.plan.issues)
     assert store.get_run(interrupted.run_id).status == RunStatus.INTERRUPTED
     assert handler_calls == []
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_final_answer_commit_rolls_back_as_one_unit_and_recovers_after_restart(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    database = tmp_path / "final-answer-rollback.db"
+    event_store, store = reopen_store(database)
+    state = make_state(max_runtime_seconds=24 * 60 * 60)
+    runtime, first_adapter = make_runtime(
+        store,
+        make_response(content="第一次生成但事务回滚的回答"),
+        replay_safe=False,
+        handler=None,
+        worker_lease_seconds=1.0,
+        heartbeat_interval_seconds=0.1,
+    )
+
+    append_events = event_store.append_many_in_transaction
+
+    def fail_before_event_insert(connection, drafts):
+        items = tuple(drafts)
+        if any(item.type == RuntimeEventType.RUN_COMPLETED for item in items):
+            # 此时 commit_run_update 已执行消息和状态 SQL；
+            # 抛错应使整个 SQLite 事务回滚，而不留下部分完成记录。
+            raise RuntimeError("模拟最终回答提交期间进程崩溃")
+        return append_events(connection, items)
+
+    monkeypatch.setattr(event_store, "append_many_in_transaction", fail_before_event_insert)
+
+    user_message = Message(role=MessageRole.USER, content="请给出最终回答", created_at=NOW)
+    with pytest.raises(RuntimeError, match="模拟最终回答提交期间进程崩溃"):
+        await runtime.run(state, (user_message,))
+
+    stored = store.get_run(state.run_id)
+    assert stored is not None
+    assert stored.status == RunStatus.RUNNING
+    messages = store.list_messages(SESSION_ID, limit=100)
+    assert [item.message.role for item in messages] == [MessageRole.USER]
+    assert not any(
+        event.type == RuntimeEventType.RUN_COMPLETED
+        for event in event_store.list_events(state.run_id)
+    )
+    assert len(first_adapter.requests) == 1
+
+    # 等待原 Worker/Run 租约真实过期，再模拟回收器发现失联任务。
+    # 使用一秒租约避免依赖未来时间戳绕过数据库中的有效租约校验。
+    await asyncio.sleep(1.2)
+    interrupted = store.reap_expired_runs()
+    assert len(interrupted) == 1
+    assert interrupted[0].status == RunStatus.INTERRUPTED
+    recovered_at = interrupted[0].updated_at
+    event_store.close()
+
+    event_store, store = reopen_store(database)
+    recovery_runtime, recovery_adapter = make_runtime(
+        store,
+        make_response(content="恢复后重新生成的最终回答"),
+        replay_safe=False,
+        handler=None,
+        clock=lambda: recovered_at + timedelta(seconds=1),
+    )
+    result = await recovery_runtime.resume(state.run_id)
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.final_message is not None
+    assert result.final_message.content == "恢复后重新生成的最终回答"
+    persisted = store.list_messages(SESSION_ID, limit=100)
+    final_messages = [
+        item.message
+        for item in persisted
+        if item.message.role == MessageRole.ASSISTANT
+    ]
+    assert len(final_messages) == 1
+    assert final_messages[0].content == "恢复后重新生成的最终回答"
+    assert len(recovery_adapter.requests) == 1
+    assert sum(
+        event.type == RuntimeEventType.RUN_COMPLETED
+        for event in event_store.list_events(state.run_id)
+    ) == 1
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_process_crash_after_final_commit_keeps_completed_answer_after_restart(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    database = tmp_path / "final-answer-after-commit-crash.db"
+    event_store, store = reopen_store(database)
+    state = make_state()
+    runtime, adapter = make_runtime(
+        store,
+        make_response(content="已经提交的最终回答"),
+        replay_safe=False,
+        handler=None,
+    )
+    commit_run_update = store.commit_run_update
+
+    def commit_then_crash(next_state, **kwargs):
+        committed = commit_run_update(next_state, **kwargs)
+        if next_state.status == RunStatus.COMPLETED:
+            # 模拟 SQLite commit 已成功，但进程在收到返回值前立即退出。
+            raise RuntimeError("模拟最终事务提交后进程崩溃")
+        return committed
+
+    monkeypatch.setattr(store, "commit_run_update", commit_then_crash)
+    user_message = Message(role=MessageRole.USER, content="请完成任务", created_at=NOW)
+
+    with pytest.raises(RuntimeError, match="模拟最终事务提交后进程崩溃"):
+        await runtime.run(state, (user_message,))
+
+    event_store.close()
+    event_store, store = reopen_store(database)
+    persisted = store.get_run(state.run_id)
+    assert persisted is not None
+    assert persisted.status == RunStatus.COMPLETED
+    messages = store.list_messages(SESSION_ID, limit=100)
+    final_messages = [
+        item.message
+        for item in messages
+        if item.message.role == MessageRole.ASSISTANT
+    ]
+    assert len(final_messages) == 1
+    assert final_messages[0].content == "已经提交的最终回答"
+    completed_events = [
+        event
+        for event in event_store.list_events(state.run_id)
+        if event.type == RuntimeEventType.RUN_COMPLETED
+    ]
+    assert len(completed_events) == 1
+    assert len(adapter.requests) == 1
     event_store.close()

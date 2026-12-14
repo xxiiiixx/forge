@@ -484,6 +484,50 @@ class AgentRuntime:
                     )
                 invocation_drafts = tuple(prepared)
 
+            # 最终回答必须与 completed 状态及 RUN_COMPLETED 事件在同一事务提交。
+            # 否则进程可能在消息落库后、终态提交前崩溃，恢复时重复请求模型。
+            if response.finish_reason == FinishReason.END_TURN and response_stop is None:
+                if response.message.content is None or not response.message.content.strip():
+                    failed = self._fail(
+                        state,
+                        "empty_model_response",
+                        "模型未返回有效的最终文本",
+                    )
+                    # 模型响应与失败终态合并为一次持久化更新，只递增一个 revision。
+                    failed = RunState.model_validate(
+                        failed.model_dump(mode="python")
+                        | {"revision": previous_state.revision + 1}
+                    )
+                    state = self._commit_failure(
+                        previous_state,
+                        failed,
+                        messages=(response.message,),
+                    )
+                else:
+                    completed = state.transition(RunStatus.COMPLETED, at=self._now())
+                    # record_model_step 与终态迁移在内存中是两步，但数据库只提交一次。
+                    completed = RunState.model_validate(
+                        completed.model_dump(mode="python")
+                        | {"revision": previous_state.revision + 1}
+                    )
+                    completed_events: tuple[RuntimeEventDraft, ...] = ()
+                    if self._runtime_store is not None:
+                        completed_events = (
+                            self._event_draft(
+                                completed,
+                                RuntimeEventType.RUN_COMPLETED,
+                                RunCompletedData(final_message_id=response.message.id),
+                            ),
+                        )
+                    state = self._commit_update(
+                        previous_state,
+                        completed,
+                        messages=(response.message,),
+                        events=completed_events,
+                    )
+                    final_message = response.message
+                break
+
             state = self._commit_update(
                 previous_state,
                 state,
@@ -493,35 +537,6 @@ class AgentRuntime:
 
             if response_stop is not None:
                 state = self._finish_for_stop_persisted(state, response_stop)
-                break
-
-            if response.finish_reason == FinishReason.END_TURN:
-                if response.message.content is None or not response.message.content.strip():
-                    previous_state = state
-                    state = self._fail(
-                        state,
-                        "empty_model_response",
-                        "模型未返回有效的最终文本",
-                    )
-                    state = self._commit_failure(previous_state, state)
-                else:
-                    previous_state = state
-                    state = state.transition(RunStatus.COMPLETED, at=self._now())
-                    completed_events: tuple[RuntimeEventDraft, ...] = ()
-                    if self._runtime_store is not None:
-                        completed_events = (
-                            self._event_draft(
-                                state,
-                                RuntimeEventType.RUN_COMPLETED,
-                                RunCompletedData(final_message_id=response.message.id),
-                            ),
-                        )
-                    state = self._commit_update(
-                        previous_state,
-                        state,
-                        events=completed_events,
-                    )
-                    final_message = response.message
                 break
 
             if response.finish_reason == FinishReason.TOOL_CALLS:
@@ -1075,8 +1090,14 @@ class AgentRuntime:
         )
         return committed_state
 
-    def _commit_failure(self, previous_state: RunState, state: RunState) -> RunState:
-        """持久化失败终态及其脱敏错误事件。"""
+    def _commit_failure(
+        self,
+        previous_state: RunState,
+        state: RunState,
+        *,
+        messages: Sequence[Message] = (),
+    ) -> RunState:
+        """原子持久化失败终态、相关消息及脱敏错误事件。"""
         if self._runtime_store is None:
             return state
         if state.failure is None:
@@ -1089,7 +1110,12 @@ class AgentRuntime:
                 message=state.failure.message,
             ),
         )
-        return self._commit_update(previous_state, state, events=(event,))
+        return self._commit_update(
+            previous_state,
+            state,
+            messages=messages,
+            events=(event,),
+        )
 
     def _finish_for_stop_persisted(
         self,
