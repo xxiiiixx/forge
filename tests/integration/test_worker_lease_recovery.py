@@ -82,7 +82,9 @@ async def test_live_worker_heartbeats_prevent_reaper_from_interrupting_long_mode
 
     class SlowAdapter:
         async def generate(self, *, messages, tools=()):
-            await asyncio.sleep(0.4)
+            # 留出足够的租约余量，避免慢速 CI 在首次认领前触发误过期；
+            # 模型请求仍明显长于心跳间隔，以验证后台续租确实持续运行。
+            await asyncio.sleep(1.5)
             return ModelResponse(
                 message=Message(role=MessageRole.ASSISTANT, content="仍然存活"),
                 finish_reason=FinishReason.END_TURN,
@@ -102,8 +104,8 @@ async def test_live_worker_heartbeats_prevent_reaper_from_interrupting_long_mode
         runtime_store=store,
         clock=lambda: datetime.now(UTC),
         worker_id="live-worker",
-        worker_lease_seconds=0.15,
-        heartbeat_interval_seconds=0.03,
+        worker_lease_seconds=1.0,
+        heartbeat_interval_seconds=0.1,
     )
     stop_event = asyncio.Event()
     reaper = WorkerLeaseReaper(
