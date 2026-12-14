@@ -8,7 +8,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
-from forge.api import ApprovalDecisionRequest, create_app
+from forge.api import ApprovalDecisionRequest, ForgeApiSettings, create_app
 from forge.models import PermissionRequestBinding, RunStatus
 from forge.persistence import StoredToolApproval, ToolApprovalStatus
 
@@ -95,7 +95,7 @@ def make_approval(run_id) -> StoredToolApproval:
 
 @pytest.mark.asyncio
 async def test_approval_routes_fail_closed_without_host_authentication(tmp_path) -> None:
-    app = create_app()
+    app = create_app(ForgeApiSettings(database_path=tmp_path / "api.db"))
     run_id = uuid4()
     route = next(
         item
@@ -121,6 +121,7 @@ async def test_list_approvals_requires_authorized_principal_and_returns_safe_sum
     approval = make_approval(run_id)
     principals: list[str] = []
     app = create_app(
+        ForgeApiSettings(database_path=tmp_path / "api.db"),
         principal_resolver=lambda request: "user:alice",
         run_authorizer=lambda principal, requested_run, store: (
             principals.append(principal) or requested_run == run_id
@@ -157,6 +158,7 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
     approval_id = uuid4()
     runtime = FakeRuntime(run_id)
     app = create_app(
+        ForgeApiSettings(database_path=tmp_path / "api.db"),
         principal_resolver=lambda request: "authenticated:reviewer-7",
         run_authorizer=lambda principal, requested_run, store: principal.startswith(
             "authenticated:"
@@ -191,6 +193,7 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
 async def test_approval_routes_hide_runs_denied_by_host_access_policy(tmp_path) -> None:
     run_id = uuid4()
     app = create_app(
+        ForgeApiSettings(database_path=tmp_path / "api.db"),
         principal_resolver=lambda request: "user:alice",
         run_authorizer=lambda principal, requested_run, store: False,
     )
