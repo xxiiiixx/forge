@@ -652,6 +652,16 @@ def create_workspace_review_ledger_handlers(
     ) -> str:
         """生成快照并将其绑定到当前持久化工具调用。"""
         workspace_id = parse_workspace_id(arguments)
+        existing = await asyncio.to_thread(
+            runtime_store.get_workspace_change_review_for_tool_call,
+            context.run_id,
+            context.tool_call_id,
+        )
+        if existing is not None:
+            if existing.workspace_id != workspace_id:
+                raise ValueError("重放调用的工作区与原始审查记录不一致")
+            return existing.review_json
+
         review_id = uuid5(
             context.run_id,
             f"workspace-review:{context.tool_call_id}",
@@ -689,6 +699,16 @@ def create_workspace_review_ledger_handlers(
             review_id = UUID(review_value)
         except ValueError as error:
             raise ValueError("review_id 必须是有效 UUID") from error
+
+        existing = await asyncio.to_thread(
+            runtime_store.get_workspace_change_review_verification_for_tool_call,
+            context.run_id,
+            context.tool_call_id,
+        )
+        if existing is not None:
+            if existing.review_id != review_id:
+                raise ValueError("重放调用引用的审查记录与原始验证结果不一致")
+            return existing.verification_json
 
         original = await asyncio.to_thread(
             runtime_store.get_workspace_change_review,
