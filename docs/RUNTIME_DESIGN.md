@@ -13,11 +13,11 @@
 | ModelAdapter 协议 | 已实现 | `src/forge/runtime/model_adapter.py`；没有真实供应商适配器 |
 | AgentRuntime 核心循环 | 已实现 | `src/forge/runtime/agent_runtime.py`；持久化运行自动认领运行租约、维持 Worker 心跳，并在状态与工具执行边界验证 fencing token |
 | StopController | 已实现 | `src/forge/runtime/stop_controller.py` |
-| ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，审批流程未实现 |
+| ToolRegistry / ToolDispatcher | 已实现 | `src/forge/tools/`；没有内置工具，权限决策由 PermissionEngine 提供 |
 | SQLiteEventStore / Outbox | 已实现 | `src/forge/persistence/event_store.py` |
 | SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、审批请求与一次性决策账本（schema v5）、Worker/Run 双层租约、心跳续租和 fencing |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
-| PermissionEngine / ToolDispatcher | 已实现第一版 | `src/forge/security/permissions.py` 与 `src/forge/tools/dispatcher.py`；allow/deny 决策直接控制执行，require_approval 必须提供完全匹配的审批绑定 |
+| PermissionEngine / ToolDispatcher | 已实现第一版 | `src/forge/security/permissions.py` 与 `src/forge/tools/dispatcher.py`；allow/deny 决策直接控制执行，require_approval 必须提供完全匹配的审批绑定，并由 AgentRuntime 协调持久化审批 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
@@ -97,7 +97,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 |---|---|---|
 | `queued` | `running`、`cancelled` | 开始调度，或在尚未开始时取消 |
 | `running` | `waiting_for_approval`、`waiting_for_input`、`cancelling`、`completed`、`failed`、`interrupted` | 执行、等待、完成、失败或中断 |
-| `waiting_for_approval` | `running`、`cancelled` | 所有待审批调用都已处理后恢复；用户取消则取消运行 |
+| `waiting_for_approval` | `queued`、`cancelled` | 所有待审批调用都已处理后重新排队，等待 Worker 重新认领；用户取消则取消运行 |
 | `waiting_for_input` | `running`、`cancelled` | 用户补充消息已持久化后恢复；用户取消则取消运行 |
 | `cancelling` | `cancelled` | 停止新调度并完成正在运行的子进程或容器终止 |
 | `interrupted` | `queued`、`failed`、`cancelled` | 仅通过恢复校验重新入队；无法安全恢复时失败或由用户取消 |
@@ -105,7 +105,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 
 状态模型提供专用操作，避免绕过等待与恢复语义：
 
-- `resolve_approval(tool_call_id)` 逐个移除已处理的审批；只有最后一个审批处理完毕后才回到 `running`。用户拒绝某个工具调用时，应将拒绝记录为该调用的权限结果，再让运行时继续，而不是自动取消整个任务。
+- `resolve_tool_approval(run_id, approval_id, approved, reviewer_id)` 将用户决策与审批事件原子持久化。每次决策移除对应的待审批调用；只有最后一个审批处理完毕后才将运行重新排队，由 Worker 重新认领。用户拒绝某个调用时，将拒绝记录为该调用的失败工具结果，不执行处理函数，也不自动取消整个任务。`reviewer_id` 必须来自宿主已认证身份。
 - `provide_input(message_sequence)` 只在用户补充消息已经写入 MessageStore 后调用，并在同一数据库事务中推进 `message_cursor` 和恢复 `running`。
 - 正在执行的任务收到取消请求后先进入 `cancelling`，不再调度新工具；子进程或容器终止后再进入 `cancelled`。排队或等待中的任务可以直接取消。
 - `completed`、`failed`、`cancelled` 是终态。重试失败任务时创建新的 `run_id`，并通过 `retry_of_run_id` 关联原运行，不复用已终结的状态记录。
@@ -429,7 +429,7 @@ WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动�
 ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 的自动审批创建、暂停、用户决策接入和恢复仍未实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
-## 5. 工具调度生命周期（目标生命周期；审批协调尚未实现）
+## 5. 工具调度生命周期（已实现审批协调；宿主 API/UI 尚未实现）
 
 每次工具调用都必须遵循确定性的步骤：
 
@@ -688,4 +688,4 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 当前自动化测试主要位于 `tests/unit/`，覆盖模型校验、状态迁移、停止控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner、RecoveryCoordinator、EventStore、RuntimeStore 和 Worker 租约。`tests/integration/` 已增加 SQLite 重启恢复及 Worker 失联后恢复用例；`tests/e2e/` 仍只有目录占位文件。
 
-当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher；审批持久化原语已实现，但 AgentRuntime 审批暂停/恢复、审批人身份认证、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
+当前单元测试覆盖消息与模型响应校验、状态迁移、预算控制、工具注册与调度、AgentRuntime 闭环、RecoveryPlanner 的快照校验与恢复决策、EventStore / RuntimeStore 事务、Worker 租约 fencing，以及独立 PermissionEngine 的默认拒绝、三种决策和审批请求绑定。集成测试覆盖 prepared 首次执行、replay_safe 重放、已提交结果复用、人工核对阻断、重新入队后的幂等接管，以及 Worker 心跳续租和失联任务回收。PermissionEngine 已接入 ToolDispatcher 和 AgentRuntime 审批暂停/恢复；审批持久化与一次性消费已实现。宿主身份认证、审批 UI/API、上下文选择、真实执行后端和端到端代码修改流程仍未实现。后续集成测试应使用确定性的模拟模型和受控执行后端；端到端测试应在隔离沙箱中运行临时 Git 仓库，并验证实际代码差异和测试结果。
