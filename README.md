@@ -50,11 +50,29 @@ forge resume <session-id>
 
 - 使用支持工具调用的 Chat Completions 模型。默认地址为 `https://api.openai.com/v1`。可用 `FORGE_BASE_URL` 指定可信 HTTPS 服务或本机 HTTP 服务，路径应包含供应商所需的版本前缀。配置自定义地址时请同时设置专用密钥。客户端不使用环境代理。
 - `FORGE_TIMEOUT` 默认 60 秒，按 HTTP 操作计时。`FORGE_RETRIES` 默认 2，允许 0–5，适用于网络错误、超时、408、429 及部分 5xx。重试可能产生额外费用。每轮显示供应商返回的输入和输出 Token 用量。
-- 启动任务即授权读取当前目录。工具结果、对话和相关代码会发送给模型服务。仅在可信项目中运行。写文件和单文件补丁需要终端确认，默认拒绝，管道模式拒绝写入。没有 Shell 执行或 Docker 沙盒。
+- 启动任务即授权读取当前目录。工具结果、对话和相关代码会发送给模型服务。仅在可信项目中运行。写文件和单文件补丁需要终端确认，默认拒绝，管道模式拒绝写入。默认关闭 Docker 检查，不提供任意 Shell 命令。
 - 输入 `/exit` 退出。用 `forge resume` 继续已完成的对话或处理待审批任务。异常退出后等待租约到期，再由运行时判断能否安全恢复。失败或取消的任务请新建会话。每个目录同一时间只运行一个 CLI。
 - 会话和工具日志以明文 SQLite 文件保存在工作区外的 `~/.forge`，可通过 `FORGE_HOME` 修改。请保护该目录。恢复时会重新发送历史，切换模型服务前请确认数据授权。
 
 运行 `uv run pytest tests/integration/test_cli.py` 验证模拟 HTTP 与真实本地文件、审批、会话恢复流程。配置模型密钥后可运行 `FORGE_LIVE_TEST=1 uv run pytest tests/integration/test_cli.py -k live`，会向模型发送临时测试目录中的样例数据并产生 API 费用。
+
+## 可选 Docker 检查
+
+在 Linux 主机上使用本机 Docker Engine（`/var/run/docker.sock`）。在 Forge 源码根目录构建受信任镜像。构建需要联网，执行检查时不联网。更新 Forge 后请重新安装 CLI。
+
+```bash
+docker build -t forge-sandbox:py312 - < sandbox/Dockerfile
+uv tool install --force .
+export FORGE_SANDBOX=docker
+# 进入待检查的 Python 项目后
+forge run "用 pytest 复现失败，读取相关源码，提出最小补丁，获批后复测并报告结果"
+```
+
+- 默认关闭。启用后模型可以请求 `workspace.run_check`，仅接受 `pytest` 和 `ruff`。每次执行和修改都单独审批。模型收到退出码、检查状态和标准输出、错误输出（各最多保留前 4096 字节）。检查失败后，模型可在单次运行预算内提出修复并复测。拒绝、超时或缺少镜像时不会改在宿主执行。
+- 每次检查重新复制当前工作区中的 .py、.pyi、pyproject.toml、pytest.ini、ruff.toml、setup.cfg、tox.ini。排除隐藏路径、常见依赖和构建目录、符号链接及多硬链接文件。最多 2048 个文件、总计 16 MiB、单文件 1 MiB。不要在执行时并发修改工作区。只有 Python 3.12、pytest、Ruff 和其依赖，缺少额外依赖或数据文件的项目可能无法运行。
+- 容器非 root，文件系统只读，工作区副本放在 128 MiB 临时内存盘。限制 1 CPU、512 MiB、64 个进程及 20 秒执行时间。退出自动删除容器，超时或取消时额外请求强制删除。容器内修改不写回。宿主补丁仍经过原有工具审批。
+- 只用于可信的本地项目。pytest 会执行项目代码，日志可能包含敏感信息，并会发送给配置的模型。Docker 与宿主共享内核，不提供多租户安全保证。取消请用 Ctrl+C。宿主崩溃或 Docker 服务故障时可能需要检查残留容器。
+- `FORGE_DOCKER_TEST=1 uv run pytest tests/integration/test_docker_sandbox.py` 会重新构建上述镜像并测试隔离、超时和修复流程。GitHub Actions 自动启用，模型响应由测试提供。
 
 ## 尚未实现的主要能力
 
@@ -62,7 +80,7 @@ forge resume <session-id>
 - 多文件补丁事务；Git 提交/推送和隔离工作树。工作区登记与基础管理 API 已支持按可信 owner_id 持久化和授权。单文件严格 Unified Diff、只读 Git 状态/差异/日志及不可变变更审查均已提供工具处理函数；WorkspaceToolset 已提供完整装配，但宿主仍需按主体隔离登记表并注入权限策略。
 - 宿主 API 身份认证、Host/Origin 校验、审批 UI 和 reviewer_id 的可信身份注入；审批 API 路由已实现，AgentRuntime 已负责审批请求创建、持久化决策、暂停和恢复。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
-- Docker 或其他隔离执行后端，以及安全的命令执行工具。
+- 自定义依赖环境与多语言执行后端。
 - SSE 事件流、断线续传、本地 API 身份认证与会话/运行任务 API。
 - React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。
@@ -79,7 +97,7 @@ forge resume <session-id>
 | 测试与静态检查 | pytest、pytest-asyncio、Ruff |
 | API | FastAPI（已实现应用工厂、lifespan、`/health`、宿主注入认证/授权的审批 API 和工作区管理 API；会话与运行任务 API、内置认证和 SSE 尚未实现） |
 | 未来前端 | React、TypeScript、Vite（尚未实现） |
-| 未来执行隔离 | Docker 沙箱（尚未实现） |
+| 执行隔离 | 可选 Docker 沙箱（pytest、Ruff） |
 
 ## 仓库结构
 

@@ -37,6 +37,7 @@ from forge.workspaces.tools import (
 )
 
 if TYPE_CHECKING:
+    from forge.execution.docker import ExecutionBackend
     from forge.runtime.agent_runtime import AgentRuntime
     from forge.runtime.model_adapter import ModelAdapter
 
@@ -76,6 +77,7 @@ class WorkspaceToolset:
         authorizer: ToolAuthorizer | None = None,
         stop_controller: StopController | None = None,
         tool_timeout_seconds: float = 30.0,
+        execution_backend: ExecutionBackend | None = None,
     ) -> None:
         if not isinstance(workspace_registry, WorkspaceRegistry):
             raise TypeError("workspace_registry 必须是 WorkspaceRegistry 实例")
@@ -119,6 +121,12 @@ class WorkspaceToolset:
                 names = ", ".join(sorted(duplicate_names))
                 raise ValueError(f"工作区工具处理函数存在重复名称：{names}")
             handlers.update(handler_group)
+
+        if execution_backend is not None:
+            from forge.execution.workspace import SANDBOX, check_handler
+
+            self._tool_registry.register(SANDBOX)
+            handlers[SANDBOX.name] = check_handler(workspace_registry, execution_backend)
 
         contextual_handlers = create_workspace_review_ledger_handlers(
             self._change_reviewer,

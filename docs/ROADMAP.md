@@ -48,7 +48,7 @@
 - [x] 将审批账本接入 AgentRuntime：创建请求、进入 waiting_for_approval、处理批准/拒绝、恢复原工具调用批次，并在执行前重新验证审批绑定与策略快照。
 - [x] 提供审批查询与批准/拒绝 API；身份主体由宿主解析器注入 reviewer_id，运行访问由宿主授权器判定，缺少任一依赖时 fail closed。
 - [ ] 提供内置本地身份认证、Host/Origin 校验和审批 UI。
-- [ ] Docker 或其他隔离执行后端。
+- [x] 可选 Docker 隔离后端。CLI 按次审批 pytest 和 Ruff，检查输出可反馈给模型修复并复测。
 - [x] 增加固定子命令的只读 Git 检查器：`workspace.git_status`、`workspace.git_diff`、`workspace.git_log`；限制执行时间和输出大小，禁用外部 diff/textconv/fsmonitor/hooks/lazy fetch，并拒绝外置 gitdir、配置 include、对象 alternates 和 Git 元数据符号链接。
 - [x] Git diff 和状态输出默认排除凭据路径及常见生成目录；三个工具通过 ToolDispatcher 以只读、replay-safe 能力暴露。
 - [ ] Git 提交/推送和隔离工作树。

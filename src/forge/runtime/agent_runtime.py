@@ -214,14 +214,10 @@ class AgentRuntime:
             ):
                 raise RunConflictError("审批恢复必须引用已重新排队且包含原始工具调用的运行")
             stored_state = self._runtime_store.get_run(state.run_id)
-            approvals = self._runtime_store.list_tool_approvals(state.run_id)
-            if stored_state != state or not approvals or any(
-                approval.status == ToolApprovalStatus.PENDING
-                or (
-                    approval.status == ToolApprovalStatus.APPROVED
-                    and approval.consumed_at is not None
-                )
-                for approval in approvals
+            if (
+                stored_state != state
+                or transcript != self._load_session_history(state)
+                or not self._approval_batch_ready(state, transcript)
             ):
                 raise RunConflictError("审批恢复快照与已持久化审批账本不一致")
         elif _recovery_plan is None:
@@ -989,16 +985,8 @@ class AgentRuntime:
             and state.resume_count == 0
             and state.last_interrupted_at is None
         ):
-            approvals = self._runtime_store.list_tool_approvals(run_id)
-            if approvals and all(
-                approval.status != ToolApprovalStatus.PENDING
-                and not (
-                    approval.status == ToolApprovalStatus.APPROVED
-                    and approval.consumed_at is not None
-                )
-                for approval in approvals
-            ):
-                transcript = self._load_session_history(state)
+            transcript = self._load_session_history(state)
+            if self._approval_batch_ready(state, transcript):
                 return await self.run(state, transcript, _approval_resume=True)
 
         coordinator = RecoveryCoordinator(self._runtime_store, clock=self._clock)
@@ -1029,6 +1017,22 @@ class AgentRuntime:
         if plan.state_revision != state.revision or plan.message_cursor != state.message_cursor:
             raise RunConflictError("恢复计划与当前运行快照不一致")
         return await self.run(state, transcript, _recovery_plan=plan)
+
+    def _approval_batch_ready(self, state: RunState, transcript: Sequence[Message]) -> bool:
+        """只检查最后一个调用批次。此前批次已消费的凭据不能授权或阻塞新调用。"""
+        if (not self._runtime_store or not transcript
+                or transcript[-1].role != MessageRole.ASSISTANT):
+            return False
+        call_ids = {call.id for call in transcript[-1].tool_calls}
+        batch = [
+            entry
+            for entry in self._runtime_store.list_tool_approvals(state.run_id)
+            if entry.binding.tool_call_id in call_ids
+        ]
+        return bool(batch) and all(
+            entry.status != ToolApprovalStatus.PENDING and entry.consumed_at is None
+            for entry in batch
+        )
 
     def _load_session_history(self, state: RunState) -> list[Message]:
         """按 message_cursor 分页加载可重建的完整会话上下文。"""

@@ -17,6 +17,7 @@ import typer
 from filelock import FileLock
 from rich.console import Console
 
+from forge.execution.docker import DockerBackend
 from forge.models import Message, RunState, RunStatus
 from forge.models.run_state import RunBudget
 from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
@@ -39,6 +40,18 @@ def safe(value):
     return "".join(c if c.isprintable() or c == "\n" else repr(c)[1:-1] for c in value)
 
 
+class TerminalDockerBackend(DockerBackend):
+    async def run(self, request, snapshot):
+        result = await super().run(request, snapshot)
+        console.print(f"Docker · {request.check} · {result.status} · exit={result.exit_code}")
+        for stream in (result.stdout, result.stderr):
+            if stream:
+                console.print(safe(stream), soft_wrap=True)
+        if result.truncated:
+            console.print("输出已截断", style="yellow")
+        return result
+
+
 def history(store, sid):
     cursor = 0
     while page := store.list_messages(sid, after_sequence=cursor):
@@ -49,7 +62,12 @@ def history(store, sid):
 def confirm(call, registry):
     args = call.arguments
     console.print("待审批", call.name, safe(call.model_dump_json()), style="yellow", soft_wrap=True)
-    if call.name == "workspace.apply_patch":
+    sandbox = call.name == "workspace.run_check"
+    if sandbox:
+        if os.getenv("FORGE_SANDBOX") != "docker":
+            return False
+        preview = "在离线容器执行 " + args["check"] + "，输出会发送给模型。"
+    elif call.name == "workspace.apply_patch":
         preview = args["patch"]
     elif call.name == "workspace.write_file":
         old = ""
@@ -68,9 +86,9 @@ def confirm(call, registry):
         return False
     console.print(safe(preview), soft_wrap=True)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
-        console.print("非交互终端，拒绝写入")
+        console.print("非交互终端，拒绝执行")
         return False
-    return typer.confirm("批准本次文件修改？", default=False)
+    return typer.confirm("批准本次沙盒检查？" if sandbox else "批准本次文件修改？", default=False)
 
 
 async def finish(runtime, store, registry, state, result=None):
@@ -163,7 +181,12 @@ async def interact(store, registry, sid, state, prompt):
             ),
         )
         runtime = WorkspaceToolset(
-            registry, store, permission_engine=PermissionEngine(policy)
+            registry,
+            store,
+            permission_engine=PermissionEngine(policy),
+            execution_backend=TerminalDockerBackend()
+            if os.getenv("FORGE_SANDBOX") == "docker"
+            else None,
         ).create_agent_runtime(adapter)
         console.print("Session", str(sid), style="green", soft_wrap=True)
         if state:
