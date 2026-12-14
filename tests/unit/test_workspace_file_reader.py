@@ -9,6 +9,7 @@ from forge.workspaces import (
     WorkspaceFileNotFoundError,
     WorkspaceFileReader,
     WorkspaceFileTooLargeError,
+    WorkspaceNotFoundError,
     WorkspacePathError,
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
@@ -104,6 +105,17 @@ def test_reader_rejects_invalid_text_encoding(tmp_path) -> None:
         reader.read_text(workspace.workspace_id, "invalid.txt", encoding="not-a-codec")
 
 
+def test_reader_rejects_workspace_root_replaced_by_another_directory(tmp_path) -> None:
+    root = tmp_path / "project"
+    _, workspace, reader = make_reader(root)
+    root.rename(tmp_path / "original-project")
+    root.mkdir()
+    (root / "new.txt").write_text("not the registered root", encoding="utf-8")
+
+    with pytest.raises(WorkspaceRootUnavailableError):
+        reader.read_bytes(workspace.workspace_id, "new.txt")
+
+
 def test_reader_rejects_workspace_root_replaced_after_registration(tmp_path) -> None:
     root = tmp_path / "project"
     registry, workspace, reader = make_reader(root)
@@ -126,11 +138,11 @@ def test_reader_requires_registered_workspace_and_valid_configuration(tmp_path) 
         WorkspaceFileReader(registry, max_read_bytes=0)
     with pytest.raises(ValueError):
         WorkspaceFileReader(registry, max_read_bytes=True)
-    with pytest.raises(Exception):
+    with pytest.raises(WorkspacePathError):
         WorkspaceFileReader(registry).read_bytes(
             workspace.workspace_id,
             "../outside.txt",
         )
     registry.unregister(workspace.workspace_id)
-    with pytest.raises(Exception):
+    with pytest.raises(WorkspaceNotFoundError):
         WorkspaceFileReader(registry).read_bytes(workspace.workspace_id, "file.txt")
