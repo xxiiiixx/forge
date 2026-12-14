@@ -418,6 +418,7 @@ class WorkspaceFileWriter:
             os.unlink not in supports_dir_fd
             or os.link not in supports_dir_fd
             or os.replace not in supports_dir_fd
+            or os.link not in getattr(os, "supports_follow_symlinks", set())
         ):
             raise WorkspaceSecureOpenUnavailableError(
                 "当前平台不支持安全的原子工作区写入，已拒绝文件修改"
@@ -963,6 +964,7 @@ class WorkspaceCodeSearcher:
         return (
             normalized == ".env"
             or normalized.startswith(".env.")
+            or normalized.startswith(".forge-write-")
             or normalized in cls._IGNORED_FILENAMES
             or normalized.endswith(cls._IGNORED_SUFFIXES)
         )
