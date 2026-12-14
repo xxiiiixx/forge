@@ -1133,6 +1133,234 @@ class SQLiteRuntimeStore:
             ).fetchall()
         return tuple(self._stored_tool_invocation(row) for row in rows)
 
+    def reconcile_tool_invocation(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+        *,
+        expected_revision: int,
+        outcome: ToolCallReconciliationOutcome,
+        reviewer_id: str,
+        evidence_summary: str,
+        result: ToolResult | None = None,
+        at: datetime | None = None,
+    ) -> RunState:
+        """在同一事务中记录人工决策、工具结果、运行快照和审计事件。
+
+        只允许对已中断且租约失效的非 replay_safe executing 调用进行对账。
+        确认未执行时保留一次人工审计并允许后续首次执行；确认成功/失败时，
+        将 tool 结果消息与调用终态一起提交。
+        """
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        self._validate_non_negative_integer(expected_revision, "expected_revision")
+        if not isinstance(outcome, ToolCallReconciliationOutcome):
+            try:
+                outcome = ToolCallReconciliationOutcome(outcome)
+            except (TypeError, ValueError) as error:
+                raise ValueError("outcome 不是支持的人工对账结果") from error
+        if result is not None and not isinstance(result, ToolResult):
+            raise TypeError("result 必须是 ToolResult 或 None")
+        requires_result = outcome != ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED
+        if requires_result != (result is not None):
+            raise ValueError("确认成功或失败时必须提供 ToolResult；确认未执行时不能提供结果")
+
+        timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
+        with self._event_store.transaction() as connection:
+            run_row = self._get_run_row(connection, run_id)
+            if run_row is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            state = RunState.model_validate_json(run_row["payload_json"])
+            if state.status != RunStatus.INTERRUPTED:
+                raise RunConflictError("只有 interrupted 状态的任务才能人工核对工具结果")
+
+            # 人工操作不能与仍持有有效租约的 Worker 并行，避免覆盖正在执行的真实结果。
+            self._check_run_lease_in_transaction(
+                connection,
+                run_id,
+                None,
+                at=timestamp,
+                allow_expired=True,
+            )
+            invocation_row = connection.execute(
+                """
+                SELECT * FROM tool_invocations
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+            if invocation_row is None:
+                raise ToolInvocationConflictError(
+                    f"run_id={run_id} 的工具调用 {tool_call_id} 不存在"
+                )
+            invocation = self._stored_tool_invocation(invocation_row)
+            if (
+                invocation.status != ToolInvocationStatus.EXECUTING
+                or invocation.replay_safe
+            ):
+                raise ToolInvocationConflictError(
+                    "只有结果未知且未声明 replay_safe 的 executing 调用才能人工核对"
+                )
+            if invocation.started_at is None or timestamp < invocation.started_at:
+                raise ValueError("人工核对时间不能早于工具执行开始时间")
+
+            tool_message: Message | None = None
+            result_draft: ToolInvocationResultDraft | None = None
+            stored_message: StoredMessage | None = None
+            if result is not None:
+                if result.tool_call_id != tool_call_id or result.name != invocation.name:
+                    raise ToolInvocationConflictError("人工提供的 ToolResult 与原始调用不匹配")
+                if (
+                    outcome == ToolCallReconciliationOutcome.CONFIRMED_SUCCEEDED
+                    and result.error is not None
+                ):
+                    raise ValueError("confirmed_succeeded 必须提供成功 ToolResult")
+                if (
+                    outcome == ToolCallReconciliationOutcome.CONFIRMED_FAILED
+                    and result.error is None
+                ):
+                    raise ValueError("confirmed_failed 必须提供包含 ToolError 的 ToolResult")
+
+                content = result.error.message if result.error is not None else result.content
+                if content is None:
+                    raise ValueError("人工核对结果必须包含文本内容")
+                try:
+                    output_size = len(content.encode("utf-8"))
+                except UnicodeEncodeError as error:
+                    raise ValueError("人工核对结果不是有效的 UTF-8 文本") from error
+                if output_size > state.budget.max_tool_output_bytes:
+                    raise ValueError("人工核对结果超过 max_tool_output_bytes 限制")
+
+                tool_message = Message(
+                    role=MessageRole.TOOL,
+                    content=content,
+                    name=invocation.name,
+                    tool_call_id=tool_call_id,
+                    is_error=result.error is not None,
+                    created_at=timestamp,
+                )
+                sequence_row = connection.execute(
+                    """
+                    SELECT COALESCE(MAX(sequence), 0) AS sequence
+                    FROM session_messages
+                    WHERE session_id = ?
+                    """,
+                    (str(state.session_id),),
+                ).fetchone()
+                stored_messages = self._append_messages_in_transaction(
+                    connection,
+                    state.session_id,
+                    run_id,
+                    (tool_message,),
+                    expected_session_sequence=int(sequence_row["sequence"]),
+                )
+                stored_message = stored_messages[0]
+                result_draft = ToolInvocationResultDraft(
+                    tool_call_id=tool_call_id,
+                    result_message_id=tool_message.id,
+                    result=result,
+                    finished_at=timestamp,
+                )
+                self._complete_tool_invocations_in_transaction(
+                    connection,
+                    run_id,
+                    (result_draft,),
+                    (tool_message,),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE tool_invocations
+                    SET status = ?, finished_at = ?
+                    WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                    """,
+                    (
+                        ToolInvocationStatus.NOT_EXECUTED.value,
+                        timestamp.isoformat(),
+                        str(run_id),
+                        str(tool_call_id),
+                        ToolInvocationStatus.EXECUTING.value,
+                    ),
+                )
+
+            next_state = state.record_tool_reconciliation(
+                at=timestamp,
+                result_message_sequence=(
+                    stored_message.sequence if stored_message is not None else None
+                ),
+            )
+            self._validate_next_revision(next_state, expected_revision)
+            self._check_run_revision(run_row, next_state, expected_revision)
+            self._check_message_cursor(connection, next_state)
+            connection.execute(
+                """
+                UPDATE runtime_runs
+                SET revision = ?, status = ?, payload_json = ?
+                WHERE run_id = ? AND revision = ?
+                """,
+                (
+                    next_state.revision,
+                    next_state.status.value,
+                    next_state.model_dump_json(),
+                    str(run_id),
+                    expected_revision,
+                ),
+            )
+
+            reconciliation_event = RuntimeEventDraft(
+                run_id=run_id,
+                session_id=state.session_id,
+                type=RuntimeEventType.TOOL_CALL_RECONCILED,
+                created_at=timestamp,
+                state_revision=next_state.revision,
+                data=ToolCallReconciledData(
+                    tool_call_id=tool_call_id,
+                    name=invocation.name,
+                    outcome=outcome,
+                    reviewer_id=reviewer_id,
+                    evidence_summary=evidence_summary,
+                    result_message_id=(
+                        stored_message.message.id if stored_message is not None else None
+                    ),
+                ),
+            )
+            events = [reconciliation_event]
+            if result is not None and stored_message is not None:
+                if result.error is None:
+                    events.append(
+                        RuntimeEventDraft(
+                            run_id=run_id,
+                            session_id=state.session_id,
+                            type=RuntimeEventType.TOOL_CALL_COMPLETED,
+                            created_at=timestamp,
+                            state_revision=next_state.revision,
+                            data=ToolCallCompletedData(
+                                tool_call_id=tool_call_id,
+                                result_message_id=stored_message.message.id,
+                                name=invocation.name,
+                            ),
+                        )
+                    )
+                else:
+                    events.append(
+                        RuntimeEventDraft(
+                            run_id=run_id,
+                            session_id=state.session_id,
+                            type=RuntimeEventType.TOOL_CALL_FAILED,
+                            created_at=timestamp,
+                            state_revision=next_state.revision,
+                            data=ToolCallFailedData(
+                                tool_call_id=tool_call_id,
+                                name=invocation.name,
+                                error_code=result.error.code,
+                                message=result.error.message,
+                            ),
+                        )
+                    )
+            self._event_store.append_many_in_transaction(connection, events)
+
+        return next_state
+
     def mark_tool_invocation_started(
         self,
         run_id: UUID,
