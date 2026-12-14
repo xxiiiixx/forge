@@ -13,6 +13,13 @@ from forge.workspaces.file_access import (
     WorkspaceWriteResult,
     WorkspaceWriteTooLargeError,
 )
+from forge.workspaces.patching import (
+    WorkspacePatchApplier,
+    WorkspacePatchConflictError,
+    WorkspacePatchError,
+    WorkspacePatchResult,
+    WorkspacePatchTooLargeError,
+)
 from forge.workspaces.registry import (
     Workspace,
     WorkspaceConflictError,
@@ -27,18 +34,23 @@ from forge.workspaces.registry import (
     WorkspaceSecureOpenUnavailableError,
 )
 from forge.workspaces.tools import (
+    WORKSPACE_APPLY_PATCH,
+    WORKSPACE_APPLY_PATCH_DEFINITION,
     WORKSPACE_READ_FILE,
     WORKSPACE_READ_FILE_DEFINITION,
     WORKSPACE_SEARCH,
     WORKSPACE_SEARCH_DEFINITION,
     WORKSPACE_WRITE_FILE,
     WORKSPACE_WRITE_FILE_DEFINITION,
+    create_workspace_patch_handlers,
     create_workspace_read_handlers,
     create_workspace_search_handlers,
     create_workspace_write_handlers,
 )
 
 __all__ = [
+    "WORKSPACE_APPLY_PATCH",
+    "WORKSPACE_APPLY_PATCH_DEFINITION",
     "WORKSPACE_READ_FILE",
     "WORKSPACE_READ_FILE_DEFINITION",
     "WORKSPACE_SEARCH",
@@ -46,6 +58,11 @@ __all__ = [
     "WORKSPACE_WRITE_FILE",
     "WORKSPACE_WRITE_FILE_DEFINITION",
     "WorkspaceCodeSearcher",
+    "WorkspacePatchApplier",
+    "WorkspacePatchConflictError",
+    "WorkspacePatchError",
+    "WorkspacePatchResult",
+    "WorkspacePatchTooLargeError",
     "WorkspaceSearchMatch",
     "WorkspaceSearchResult",
     "Workspace",
@@ -67,6 +84,7 @@ __all__ = [
     "WorkspaceSpecialFileError",
     "WorkspaceWriteResult",
     "WorkspaceWriteTooLargeError",
+    "create_workspace_patch_handlers",
     "create_workspace_read_handlers",
     "create_workspace_search_handlers",
     "create_workspace_write_handlers",

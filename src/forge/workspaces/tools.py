@@ -1,6 +1,8 @@
-"""将已授权工作区的安全只读文件读取能力注册为模型工具。"""
+"""将已授权工作区的安全文件操作能力注册为模型工具。"""
 
 from collections.abc import Mapping  # noqa: I001
+import hashlib
+import json
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +13,7 @@ from forge.workspaces.file_access import (
     WorkspaceFileReader,
     WorkspaceFileWriter,
 )
+from forge.workspaces.patching import WorkspacePatchApplier
 
 
 WORKSPACE_READ_FILE = "workspace.read_file"
@@ -37,6 +40,11 @@ WORKSPACE_READ_FILE_DEFINITION = ToolDefinition(
                 "minLength": 1,
                 "maxLength": 4096,
                 "description": "相对于工作区根目录的文件路径",
+            },
+            "include_metadata": {
+                "type": "boolean",
+                "default": False,
+                "description": "设为 true 时返回 JSON，包含 content、sha256 和 bytes_read",
             },
         },
         "required": ["workspace_id", "path"],
@@ -142,6 +150,58 @@ WORKSPACE_WRITE_FILE_DEFINITION = ToolDefinition(
 )
 
 
+WORKSPACE_APPLY_PATCH = "workspace.apply_patch"
+
+# 补丁只允许精确修改一个现有文件；调用方必须绑定读取时得到的 SHA-256。
+WORKSPACE_APPLY_PATCH_DEFINITION = ToolDefinition(
+    name=WORKSPACE_APPLY_PATCH,
+    description=(
+        "将标准 Unified Diff 应用到一个已登记且已授权工作区中的现有 UTF-8 文件。"
+        "先调用 workspace.read_file 并设置 include_metadata=true，"
+        "将返回的 sha256 作为 expected_sha256。"
+        "补丁的 --- a/path 与 +++ b/path 必须与 path 完全一致；"
+        "只支持单文件内容修改，不支持新增、删除、重命名、二进制或文件模式变更。"
+        "不做模糊匹配；文件版本或上下文不一致时拒绝修改。"
+        "这是有副作用的工具，必须通过宿主权限策略获得明确授权或用户审批。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "workspace_id": {
+                "type": "string",
+                "minLength": 36,
+                "maxLength": 36,
+                "pattern": "^[0-9a-fA-F-]{36}$",
+                "description": "用户已登记工作区的 UUID",
+            },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "补丁目标文件的工作区相对路径",
+            },
+            "expected_sha256": {
+                "type": "string",
+                "minLength": 64,
+                "maxLength": 64,
+                "pattern": "^[0-9a-fA-F]{64}$",
+                "description": "workspace.read_file include_metadata=true 返回的原文件 SHA-256",
+            },
+            "patch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1_048_576,
+                "description": "只包含一个现有文件修改的标准 Unified Diff",
+            },
+        },
+        "required": ["workspace_id", "path", "expected_sha256", "patch"],
+        "additionalProperties": False,
+    },
+    read_only=False,
+    replay_safe=False,
+)
+
+
 def create_workspace_read_handlers(
     reader: WorkspaceFileReader,
 ) -> Mapping[str, ToolHandler]:
@@ -157,15 +217,31 @@ def create_workspace_read_handlers(
         """读取 UTF-8 文本；路径和工作区边界由 WorkspaceFileReader 强制校验。"""
         workspace_value = arguments.get("workspace_id")
         path_value = arguments.get("path")
+        include_metadata = arguments.get("include_metadata", False)
         if not isinstance(workspace_value, str):
             raise ValueError("workspace_id 必须是 UUID 文本")
         if not isinstance(path_value, str):
             raise ValueError("path 必须是文本路径")
+        if not isinstance(include_metadata, bool):
+            raise ValueError("include_metadata 必须是布尔值")
         try:
             workspace_id = UUID(workspace_value)
         except ValueError as error:
             raise ValueError("workspace_id 必须是有效 UUID") from error
-        return reader.read_text(workspace_id, path_value)
+        text = reader.read_text(workspace_id, path_value)
+        if not include_metadata:
+            return text
+        encoded = text.encode("utf-8")
+        return json.dumps(
+            {
+                "path": path_value,
+                "content": text,
+                "sha256": hashlib.sha256(encoded).hexdigest(),
+                "bytes_read": len(encoded),
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
     return {WORKSPACE_READ_FILE: read_file}
 
@@ -208,6 +284,47 @@ def create_workspace_write_handlers(
         return result.model_dump_json()
 
     return {WORKSPACE_WRITE_FILE: write_file}
+
+
+def create_workspace_patch_handlers(
+    applier: WorkspacePatchApplier,
+) -> Mapping[str, ToolHandler]:
+    """为 ToolDispatcher 创建需显式授权的单文件补丁处理函数。
+
+    工厂只绑定补丁应用器，不授予执行权限。宿主应为 workspace.apply_patch
+    配置 require_approval 或其他明确授权规则。
+    """
+    if not isinstance(applier, WorkspacePatchApplier):
+        raise TypeError("applier 必须是 WorkspacePatchApplier 实例")
+
+    async def apply_patch(arguments: Mapping[str, Any]) -> str:
+        """校验工具参数并返回补丁审计摘要，不返回修改后的文件内容。"""
+        workspace_value = arguments.get("workspace_id")
+        path_value = arguments.get("path")
+        expected_sha256 = arguments.get("expected_sha256")
+        patch_value = arguments.get("patch")
+        if not isinstance(workspace_value, str):
+            raise ValueError("workspace_id 必须是 UUID 文本")
+        if not isinstance(path_value, str):
+            raise ValueError("path 必须是文本路径")
+        if not isinstance(expected_sha256, str):
+            raise ValueError("expected_sha256 必须是 SHA-256 文本")
+        if not isinstance(patch_value, str):
+            raise ValueError("patch 必须是 Unified Diff 文本")
+        try:
+            workspace_id = UUID(workspace_value)
+        except ValueError as error:
+            raise ValueError("workspace_id 必须是有效 UUID") from error
+
+        result = applier.apply_unified_diff(
+            workspace_id,
+            path_value,
+            patch_value,
+            expected_sha256=expected_sha256,
+        )
+        return result.model_dump_json()
+
+    return {WORKSPACE_APPLY_PATCH: apply_patch}
 
 
 def create_workspace_search_handlers(
