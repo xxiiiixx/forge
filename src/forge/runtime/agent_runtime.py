@@ -1,6 +1,7 @@
 """连接模型适配器、工具调度与持久化仓储的智能体执行循环。"""
 
 import asyncio
+import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -119,7 +120,7 @@ class AgentRuntime:
             worker_lease_seconds, (int, float)
         ):
             raise TypeError("worker_lease_seconds 必须是数字")
-        if worker_lease_seconds <= 0:
+        if not math.isfinite(worker_lease_seconds) or worker_lease_seconds <= 0:
             raise ValueError("worker_lease_seconds 必须大于 0")
         heartbeat_interval = (
             worker_lease_seconds / 3
@@ -130,7 +131,11 @@ class AgentRuntime:
             heartbeat_interval, (int, float)
         ):
             raise TypeError("heartbeat_interval_seconds 必须是数字")
-        if heartbeat_interval <= 0 or heartbeat_interval >= worker_lease_seconds:
+        if (
+            not math.isfinite(heartbeat_interval)
+            or heartbeat_interval <= 0
+            or heartbeat_interval >= worker_lease_seconds
+        ):
             raise ValueError("heartbeat_interval_seconds 必须大于 0 且小于租约时长")
         if worker_id is not None and (
             not isinstance(worker_id, str)
@@ -192,7 +197,9 @@ class AgentRuntime:
         if run_task is None:
             self._run_leases.pop(state.run_id, None)
             raise RuntimeError("AgentRuntime 必须在 asyncio Task 中运行")
-        heartbeat_task = asyncio.create_task(self._heartbeat_worker(run_task))
+        heartbeat_task = asyncio.create_task(
+            self._heartbeat_worker(run_task, worker_lease)
+        )
         try:
             result = await self._run_owned(
                 state,
@@ -220,12 +227,17 @@ class AgentRuntime:
             raise RuntimeError("Worker 租约需要 SQLiteRuntimeStore")
         if self._worker_lease is not None:
             try:
-                self._worker_lease = self._runtime_store.heartbeat_worker(
+                renewed = self._runtime_store.heartbeat_worker(
                     self._worker_id,
-                    self._worker_lease.lease_token,
+                    worker_lease.lease_token,
                     lease_seconds=self._worker_lease_seconds,
                     now=self._now(),
                 )
+                if (
+                    self._worker_lease is not None
+                    and self._worker_lease.lease_token == worker_lease.lease_token
+                ):
+                    self._worker_lease = renewed
                 return self._worker_lease
             except WorkerLeaseLostError:
                 self._worker_lease = None
@@ -236,9 +248,13 @@ class AgentRuntime:
         )
         return self._worker_lease
 
-    async def _heartbeat_worker(self, run_task: asyncio.Task[object]) -> None:
+    async def _heartbeat_worker(
+        self,
+        run_task: asyncio.Task[object],
+        worker_lease: WorkerLease,
+    ) -> None:
         """持续续租；租约丢失时取消当前执行，避免失去所有权后继续写入。"""
-        if self._runtime_store is None or self._worker_lease is None:
+        if self._runtime_store is None:
             return
         while True:
             await asyncio.sleep(self._heartbeat_interval_seconds)
