@@ -1431,6 +1431,109 @@ class SQLiteRuntimeStore:
                 )
                 connection.execute(
                     """
+                    CREATE TRIGGER workspace_patch_transactions_owner_active
+                    BEFORE INSERT ON workspace_patch_transactions
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM workspace_registrations
+                        WHERE workspace_id = NEW.workspace_id
+                          AND owner_id = NEW.owner_id
+                          AND unregistered_at IS NULL
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'patch transaction workspace owner is inactive');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transactions_identity_immutable
+                    BEFORE UPDATE OF
+                        transaction_id, owner_id, workspace_id, item_count,
+                        total_bytes, manifest_sha256, created_at
+                    ON workspace_patch_transactions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace patch transaction identity is immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transactions_status_transition
+                    BEFORE UPDATE OF status ON workspace_patch_transactions
+                    WHEN NOT (
+                        (OLD.status = 'prepared'
+                         AND NEW.status IN ('recovery_required', 'committed', 'rolled_back'))
+                        OR
+                        (OLD.status = 'recovery_required'
+                         AND NEW.status IN ('recovery_required', 'committed', 'rolled_back'))
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'invalid workspace patch transaction transition');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transactions_complete_items
+                    BEFORE UPDATE OF status ON workspace_patch_transactions
+                    WHEN NEW.status IN ('committed', 'rolled_back')
+                      AND (
+                          SELECT COUNT(*) FROM workspace_patch_transaction_items
+                          WHERE transaction_id = OLD.transaction_id
+                      ) <> OLD.item_count
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace patch transaction item count is incomplete');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transactions_no_delete
+                    BEFORE DELETE ON workspace_patch_transactions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace patch transaction history is immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transaction_items_insert_prepared
+                    BEFORE INSERT ON workspace_patch_transaction_items
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM workspace_patch_transactions
+                        WHERE transaction_id = NEW.transaction_id
+                          AND status = 'prepared'
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'patch items require prepared transaction');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transaction_items_no_update
+                    BEFORE UPDATE ON workspace_patch_transaction_items
+                    BEGIN
+                        SELECT RAISE(ABORT, 'workspace patch transaction items are immutable');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TRIGGER workspace_patch_transaction_items_delete_terminal
+                    BEFORE DELETE ON workspace_patch_transaction_items
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM workspace_patch_transactions
+                        WHERE transaction_id = OLD.transaction_id
+                          AND status IN ('committed', 'rolled_back')
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'active patch recovery data cannot be deleted');
+                    END
+                    """
+                )
+                connection.execute(
+                    """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (8, ?)
                     """,
