@@ -109,11 +109,12 @@
 
 ## 最近一次验证
 
-- 对应合并提交：`808d4ce`（PR #22：Worker 租约、心跳、fencing 与失联恢复）
-- GitHub Actions：main Push #49269978099
-- pytest：`439 passed`
+- 对应合并提交：`ab27793`（PR #24：最终回答原子提交与进程崩溃恢复）
+- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳集成测试时序稳定性）
+- GitHub Actions：main Push #49273498108
+- pytest：`441 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次验证覆盖 Worker schema version 3 迁移、心跳续租、重复认领冲突、过期 token 拒绝、运行 fencing、失联回收、后台回收循环，以及 SQLite 重启后的 AgentRuntime 恢复。
+- 本次验证覆盖最终回答事务提交前回滚、提交后进程崩溃、SQLite 重启恢复，以及既有 Worker schema version 3 迁移、心跳续租、fencing、失联回收和恢复执行链路。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
