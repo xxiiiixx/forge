@@ -170,9 +170,14 @@ class AgentRuntime:
         messages: Sequence[Message],
         *,
         _recovery_plan: RecoveryPlan | None = None,
+        _approval_resume: bool = False,
     ) -> AgentRunResult:
         """认领持久化任务并维持 Worker 心跳；内存模式直接执行。"""
+        if not isinstance(_approval_resume, bool):
+            raise TypeError("_approval_resume 必须是布尔值")
         if self._runtime_store is None:
+            if _approval_resume:
+                raise ValueError("审批恢复必须配置 SQLiteRuntimeStore")
             return await self._run_owned(
                 state,
                 messages,
@@ -186,7 +191,16 @@ class AgentRuntime:
             raise ValueError("运行至少需要一条输入消息")
         if any(not isinstance(message, Message) for message in transcript):
             raise TypeError("messages 中的每一项都必须是 Message")
-        if _recovery_plan is None:
+        if _approval_resume:
+            if (
+                _recovery_plan is not None
+                or state.status != RunStatus.QUEUED
+                or state.pending_approvals
+                or transcript[-1].role != MessageRole.ASSISTANT
+                or not transcript[-1].tool_calls
+            ):
+                raise RunConflictError("审批恢复必须引用已重新排队且包含原始工具调用的运行")
+        elif _recovery_plan is None:
             if state.status != RunStatus.QUEUED:
                 raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
             if transcript[-1].role != MessageRole.USER:
@@ -212,6 +226,7 @@ class AgentRuntime:
                 state,
                 messages,
                 _recovery_plan=_recovery_plan,
+                _approval_resume=_approval_resume,
             )
         except BaseException:
             self._release_run_lease_if_stopped(state.run_id, run_lease.lease_token)
