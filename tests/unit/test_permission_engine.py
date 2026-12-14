@@ -252,6 +252,28 @@ def test_permission_decision_requires_binding_only_for_approval() -> None:
         )
 
 
+def test_permission_decision_rejects_binding_for_another_tool_or_run() -> None:
+    state = make_state()
+    call = make_call()
+    engine = PermissionEngine(
+        PermissionPolicy(default_action=PermissionAction.REQUIRE_APPROVAL)
+    )
+    decision = engine.evaluate(state, make_tool(), call)
+    assert decision.approval_binding is not None
+
+    with pytest.raises(ValidationError, match="必须与决策的运行"):
+        PermissionDecision(
+            run_id=uuid4(),
+            tool_call_id=call.id,
+            tool_name=call.name,
+            action=PermissionAction.REQUIRE_APPROVAL,
+            reason=decision.reason,
+            policy_id=decision.policy_id,
+            policy_version=decision.policy_version,
+            approval_binding=decision.approval_binding,
+        )
+
+
 def test_permission_engine_rejects_mismatched_tool_and_call() -> None:
     engine = PermissionEngine(PermissionPolicy())
 
