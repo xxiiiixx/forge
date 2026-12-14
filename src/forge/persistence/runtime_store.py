@@ -25,8 +25,8 @@ from forge.events import (
     ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
-from forge.models.approval import PermissionRequestBinding
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
+from forge.models.approval import PermissionRequestBinding
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
