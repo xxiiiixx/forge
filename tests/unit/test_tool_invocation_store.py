@@ -781,6 +781,7 @@ def test_runtime_store_v5_migration_preserves_existing_tool_invocations(tmp_path
 
     # 删除 v5 审批表，并将调用表降为真实 v3 约束，模拟旧版 SQLite 数据库。
     with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE workspace_registrations")
         connection.execute("DROP TABLE workspace_change_review_verifications")
         connection.execute("DROP TABLE workspace_change_reviews")
         connection.execute("DROP TABLE tool_approvals")
