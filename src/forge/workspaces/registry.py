@@ -251,9 +251,9 @@ class WorkspaceRegistry:
         """同步当前主体的活动登记，支持同一主体的其他进程注册/注销。"""
         if self._runtime_store is None or self._owner_id is None:
             return
-        records = self._runtime_store.list_workspace_registrations(self._owner_id)
-        active_ids = {record.workspace_id for record in records}
         with self._lock:
+            records = self._runtime_store.list_workspace_registrations(self._owner_id)
+            active_ids = {record.workspace_id for record in records}
             for workspace_id in tuple(self._by_id):
                 if workspace_id not in active_ids:
                     self._remove_workspace(workspace_id)
@@ -288,6 +288,8 @@ class WorkspaceRegistry:
         name: str | None = None,
     ) -> Workspace:
         """登记一个已存在的目录；重复根路径和名称都会被拒绝。"""
+        # 先清理其他进程已经注销的缓存，避免旧索引阻止合法的重新登记。
+        self._refresh_persistent_registrations()
         try:
             raw_path = fspath(root_path)
         except TypeError as error:
