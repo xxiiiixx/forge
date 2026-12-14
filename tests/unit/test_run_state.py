@@ -208,7 +208,7 @@ def test_approvals_are_resolved_one_at_a_time() -> None:
 
     assert still_waiting.status == RunStatus.WAITING_FOR_APPROVAL
     assert still_waiting.pending_approvals == (second_call_id,)
-    assert resumed.status == RunStatus.RUNNING
+    assert resumed.status == RunStatus.QUEUED
     assert resumed.pending_approvals == ()
     assert resumed.revision == waiting.revision + 2
 
