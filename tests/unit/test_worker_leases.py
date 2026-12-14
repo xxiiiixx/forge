@@ -234,6 +234,29 @@ def test_expired_lease_reaper_atomically_marks_run_interrupted(stores) -> None:
     assert store.reap_expired_runs(now=expired_at + timedelta(seconds=1)) == ()
 
 
+def test_worker_heartbeat_rejects_a_run_that_is_no_longer_running(stores) -> None:
+    store, _ = stores
+    running, worker, lease = start_claimed_run(store)
+    interrupted_at = STARTED + timedelta(seconds=1)
+    interrupted = running.transition(RunStatus.INTERRUPTED, at=interrupted_at)
+    store.save_run(
+        interrupted,
+        expected_revision=running.revision,
+        lease_token=lease.lease_token,
+        lease_at=interrupted_at,
+    )
+
+    with pytest.raises(RunLeaseLostError):
+        store.heartbeat_worker(
+            worker.worker_id,
+            worker.lease_token,
+            lease_seconds=10,
+            now=interrupted_at + timedelta(seconds=1),
+            run_id=running.run_id,
+            run_lease_token=lease.lease_token,
+        )
+
+
 def test_fencing_rejects_old_worker_after_lease_expiration(stores) -> None:
     store, _ = stores
     running, worker, lease = start_claimed_run(store, lease_seconds=2)
@@ -269,6 +292,16 @@ def test_missing_fencing_token_cannot_write_a_claimed_run(stores) -> None:
             next_state,
             expected_revision=running.revision,
             lease_at=STARTED + timedelta(seconds=1),
+        )
+    expired_interruption = running.transition(
+        RunStatus.INTERRUPTED,
+        at=CREATED + timedelta(seconds=20),
+    )
+    with pytest.raises(RunLeaseLostError):
+        store.commit_run_update(
+            expired_interruption,
+            expected_revision=running.revision,
+            lease_at=CREATED + timedelta(seconds=20),
         )
     assert store.get_run(running.run_id) == running
 
