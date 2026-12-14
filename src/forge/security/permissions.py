@@ -74,7 +74,7 @@ class PermissionPolicy(ImmutableModel):
         return validate_non_blank(value, "default_reason")
 
     @model_validator(mode="after")
-    def validate_policy(self) -> "PermissionPolicy":
+    def validate_policy(self) -> PermissionPolicy:
         """拒绝重复规则和默认 allow，避免意外扩大权限。"""
         if self.default_action == PermissionAction.ALLOW:
             raise ValueError("默认权限策略不能是 allow；必须逐个工具显式授权")
@@ -112,7 +112,7 @@ class PermissionDecision(ImmutableModel):
         return validate_non_blank(value, "reason")
 
     @model_validator(mode="after")
-    def validate_approval_binding(self) -> "PermissionDecision":
+    def validate_approval_binding(self) -> PermissionDecision:
         """审批绑定只能伴随 require_approval 决策，并且版本必须一致。"""
         if self.action == PermissionAction.REQUIRE_APPROVAL:
             if self.approval_binding is None:
