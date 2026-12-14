@@ -253,7 +253,7 @@ class ToolDispatcher:
                 return self._error(
                     call,
                     "approval_binding_unexpected",
-                    "当前工具调用不需要审批，拒绝使用额外审批凭据",
+                    "当前策略不需要审批，拒绝使用额外审批凭据",
                 )
         elif approved_binding is not None:
             return self._error(
