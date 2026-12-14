@@ -1,6 +1,6 @@
 """工作区只读文件工具与 ToolDispatcher 的集成测试。"""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
