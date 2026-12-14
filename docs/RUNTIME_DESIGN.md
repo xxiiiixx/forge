@@ -600,11 +600,11 @@ Outbox Publisher 的工作流程：
 - 最终回答专用路径在一次 `commit_run_update` 中提交 assistant 消息、`completed` RunState、`RUN_COMPLETED` 事件和 Outbox；最终文本为空时，则原子提交 assistant 消息、`failed` 状态与 `RUN_FAILED` 事件。提交前任何一步失败都会整体回滚；事务提交后即使进程在收到返回值前崩溃，重启后仍能直接读取一致的终态和最终消息，不会重新请求模型。
 - `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
 
-单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
+单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；若调用存在审批记录，则必须提供完全匹配的批准绑定，并在同一事务中将 `consumed_at` 写入；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
 
 #### Worker 租约、心跳与 fencing
 
-RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态；schema version 5 新增工具审批账本并保留既有运行和调用记录。审批决策只能从 pending 转换一次为 approved 或 rejected。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
+RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态；schema version 5 新增工具审批账本并保留既有运行和调用记录。审批决策只能从 pending 转换一次为 approved 或 rejected；approved 凭据只能在工具执行开始边界消费一次。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
 
 - `register_worker` 创建 Worker 租约。相同 worker_id 在租约有效时不能被第二个进程注册；过期后重新注册会轮换 Worker token。
 - `claim_run` 只允许有效 Worker 认领 queued 任务，并为每次认领生成独立 Run token 和递增 generation。已有有效租约时拒绝第二个 Worker。
