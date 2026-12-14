@@ -1,5 +1,6 @@
 """Worker 心跳、运行租约、fencing 与失联任务回收测试。"""
 
+import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -19,6 +20,7 @@ from forge.persistence import (
     WorkerLeaseConflictError,
     WorkerLeaseLostError,
 )
+from forge.runtime import WorkerLeaseReaper
 
 CREATED = datetime(2026, 12, 14, 8, 0, tzinfo=UTC)
 STARTED = CREATED + timedelta(seconds=1)
@@ -294,6 +296,44 @@ def test_run_lease_generation_increments_after_reclaiming_queued_run(stores) -> 
     assert second.generation == first.generation + 1
     assert second.lease_token != first.lease_token
 
+
+
+def test_reaper_service_marks_legacy_running_run_without_a_lease(stores) -> None:
+    store, _ = stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=queued.revision)
+    reaper = WorkerLeaseReaper(
+        store,
+        clock=lambda: STARTED + timedelta(seconds=5),
+    )
+
+    recovered = reaper.reap_once()
+
+    assert len(recovered) == 1
+    assert recovered[0].run_id == queued.run_id
+    assert recovered[0].status == RunStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_reaper_background_loop_runs_until_stop_event(stores) -> None:
+    store, _ = stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=queued.revision)
+    reaper = WorkerLeaseReaper(
+        store,
+        interval_seconds=10,
+        clock=lambda: STARTED + timedelta(seconds=5),
+    )
+    stop_event = asyncio.Event()
+    asyncio.get_running_loop().call_soon(stop_event.set)
+
+    await reaper.run(stop_event)
+
+    assert store.get_run(queued.run_id).status == RunStatus.INTERRUPTED
 
 def test_reaper_does_not_interrupt_runs_without_a_worker_lease(stores) -> None:
     store, _ = stores
