@@ -126,7 +126,7 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 - `executing + !replay_safe` → `manual_review`：副作用结果未知，阻止自动恢复。
 - `succeeded / failed` → `reuse_result`：复用已经与 tool 消息原子提交的结果。
 
-若最后一条 assistant 消息没有工具调用，Planner 会因当前持久化协议没有保存模型 `finish_reason` 而拒绝自动恢复，避免把可能的最终回答或失败响应误当成可继续的对话。已配置费用上限但缺少累计费用账本时，也会判定预算无法验证。Planner 只返回 `RecoveryPlan` 和 `ResumeValidation`，不会修改数据库、重放工具或调用 `RunState.resume()`；这些动作留给后续 RecoveryCoordinator。
+若最后一条 assistant 消息没有工具调用，Planner 会因持久化协议没有保存模型 `finish_reason` 而拒绝自动恢复，避免把旧版本遗留或异常写入的最终回答误当成可继续的对话。当前 AgentRuntime 已将最终 assistant 消息、completed 状态、`RUN_COMPLETED` 事件及 Outbox 放入同一 SQLite 事务；正常的新版本执行不会留下“最终回答已保存但运行仍为 running”的中间状态。已配置费用上限但缺少累计费用账本时，也会判定预算无法验证。Planner 只返回 `RecoveryPlan` 和 `ResumeValidation`，不会修改数据库、重放工具或调用 `RunState.resume()`；这些动作留给后续 RecoveryCoordinator。
 
 #### 3.1.4 消息、检查点与并发写入
 
@@ -385,7 +385,7 @@ result = await runtime.run(state, messages)
 4. 收到响应后记录模型轮数和可确认的累计 Token 用量，并再次检查墙钟预算，避免超时返回的响应继续驱动后续操作。
 5. finish_reason 为 tool_calls 时，先持久化 assistant 调用消息和 prepared 执行记录；ToolDispatcher 在处理函数启动前通过回调原子记录 executing 阶段与 `TOOL_CALL_STARTED` 事件。
 6. 工具结果追加到消息历史后，将调用结果、tool 消息、RunState 结果计数和完成 / 失败事件原子提交，再回到模型请求步骤。
-7. finish_reason 为 end_turn 且最终文本非空时，将运行迁移为 completed；模型错误、无效响应、未知结束原因或预算耗尽则迁移为 failed。
+7. finish_reason 为 end_turn 且最终文本非空时，在同一事务中提交最终 assistant 消息、completed 状态、`RUN_COMPLETED` 事件及 Outbox；最终文本为空时，也将响应消息与 failed 状态及 `RUN_FAILED` 事件原子提交。模型错误、无效响应、未知结束原因或预算耗尽则迁移为 failed。
 8. 外部 asyncio 任务取消向上传播，不会被伪装成普通模型或工具错误。
 
 `AgentRuntime` 与 `ToolDispatcher` 必须共享同一个 StopController，确保模型请求和工具调用使用同一套运行预算时钟。模型请求和工具执行异常只写入经过脱敏的稳定错误摘要，不把异常原文暴露给模型或用户。
@@ -582,6 +582,7 @@ Outbox Publisher 的工作流程：
 - `save_run` 使用 `WHERE run_id = ? AND revision = ?` 执行 compare-and-swap；新快照 revision 必须恰好递增 1。
 - `append_messages` 在 `BEGIN IMMEDIATE` 事务中分配连续会话序号；可传入 `expected_session_sequence` 拒绝过期写入。相同 message_id 和相同内容的重试返回原记录，不重复插入；内容或归属不同则冲突。
 - `commit_run_update` 在同一个 SQLite 写事务中提交 RunState、消息、RuntimeEvent 和 Outbox，并将本次运行最后一条消息的 session sequence 写入 message_cursor。任何一步失败都会整体回滚。
+- 最终回答专用路径在一次 `commit_run_update` 中提交 assistant 消息、`completed` RunState、`RUN_COMPLETED` 事件和 Outbox；最终文本为空时，则原子提交 assistant 消息、`failed` 状态与 `RUN_FAILED` 事件。提交前任何一步失败都会整体回滚；事务提交后即使进程在收到返回值前崩溃，重启后仍能直接读取一致的终态和最终消息，不会重新请求模型。
 - `RuntimeStore` 使用独立的 schema migration 表，避免与 EventStore 的迁移版本耦合。RuntimeStore 不拥有 EventStore；应用关闭时由最外层统一关闭数据库仓储。
 
 单独调用 `append_message` 不会自动推进 RunState.message_cursor。需要保证状态、消息、工具调用记录、事件和 Outbox 一致时，应使用 `commit_run_update`。工具调用的 `prepared` 记录与 assistant 消息一起创建；`executing` 标记与开始事件一起提交；最终结果记录与 tool 消息及完成 / 失败事件一起提交。持久化模式逐个调度调用，并在启动下一项前保存上一项结果；`mark_tool_invocation_started` 负责处理函数启动前的执行边界。
