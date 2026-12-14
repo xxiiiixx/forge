@@ -6,7 +6,11 @@ from uuid import UUID
 
 from forge.tools.dispatcher import ToolHandler
 from forge.tools.registry import ToolDefinition
-from forge.workspaces.file_access import WorkspaceCodeSearcher, WorkspaceFileReader
+from forge.workspaces.file_access import (
+    WorkspaceCodeSearcher,
+    WorkspaceFileReader,
+    WorkspaceFileWriter,
+)
 
 
 WORKSPACE_READ_FILE = "workspace.read_file"
@@ -92,6 +96,52 @@ WORKSPACE_SEARCH_DEFINITION = ToolDefinition(
 )
 
 
+WORKSPACE_WRITE_FILE = "workspace.write_file"
+
+# 写入会改变工作区内容；工具本身不授予权限，宿主应为它配置 require_approval 规则。
+WORKSPACE_WRITE_FILE_DEFINITION = ToolDefinition(
+    name=WORKSPACE_WRITE_FILE,
+    description=(
+        "在一个已登记且已授权的工作区中原子创建或替换 UTF-8 文本文件。"
+        "不会创建父目录，不跟随符号链接，拒绝常见凭据文件和依赖/构建目录。"
+        "目标文件已存在时必须显式设置 overwrite=true。"
+        "这是有副作用的工具，必须通过宿主权限策略获得明确授权或用户审批后才能执行。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "workspace_id": {
+                "type": "string",
+                "minLength": 36,
+                "maxLength": 36,
+                "pattern": "^[0-9a-fA-F-]{36}$",
+                "description": "用户已登记工作区的 UUID",
+            },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096,
+                "description": "相对于工作区根目录的文件路径",
+            },
+            "content": {
+                "type": "string",
+                "maxLength": 1_048_576,
+                "description": "要写入的 UTF-8 文本内容",
+            },
+            "overwrite": {
+                "type": "boolean",
+                "default": False,
+                "description": "目标文件存在时是否原子替换；默认拒绝覆盖",
+            },
+        },
+        "required": ["workspace_id", "path", "content"],
+        "additionalProperties": False,
+    },
+    read_only=False,
+    replay_safe=False,
+)
+
+
 def create_workspace_read_handlers(
     reader: WorkspaceFileReader,
 ) -> Mapping[str, ToolHandler]:
@@ -118,6 +168,46 @@ def create_workspace_read_handlers(
         return reader.read_text(workspace_id, path_value)
 
     return {WORKSPACE_READ_FILE: read_file}
+
+
+def create_workspace_write_handlers(
+    writer: WorkspaceFileWriter,
+) -> Mapping[str, ToolHandler]:
+    """为 ToolDispatcher 创建有副作用的工作区文件写入处理函数。
+
+    工厂只绑定安全写入器，不授予执行权限。宿主应通过 PermissionEngine
+    为 workspace.write_file 配置 require_approval 或其他明确授权规则。
+    """
+    if not isinstance(writer, WorkspaceFileWriter):
+        raise TypeError("writer 必须是 WorkspaceFileWriter 实例")
+
+    async def write_file(arguments: Mapping[str, Any]) -> str:
+        """执行受限 UTF-8 文件写入并返回内容摘要，不返回完整文件内容。"""
+        workspace_value = arguments.get("workspace_id")
+        path_value = arguments.get("path")
+        content_value = arguments.get("content")
+        overwrite_value = arguments.get("overwrite", False)
+        if not isinstance(workspace_value, str):
+            raise ValueError("workspace_id 必须是 UUID 文本")
+        if not isinstance(path_value, str):
+            raise ValueError("path 必须是文本路径")
+        if not isinstance(content_value, str):
+            raise ValueError("content 必须是文本")
+        if not isinstance(overwrite_value, bool):
+            raise ValueError("overwrite 必须是布尔值")
+        try:
+            workspace_id = UUID(workspace_value)
+        except ValueError as error:
+            raise ValueError("workspace_id 必须是有效 UUID") from error
+        result = writer.write_text(
+            workspace_id,
+            path_value,
+            content_value,
+            overwrite=overwrite_value,
+        )
+        return result.model_dump_json()
+
+    return {WORKSPACE_WRITE_FILE: write_file}
 
 
 def create_workspace_search_handlers(
