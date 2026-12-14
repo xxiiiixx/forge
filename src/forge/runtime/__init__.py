@@ -2,11 +2,23 @@
 
 from forge.runtime.agent_runtime import AgentRunResult, AgentRuntime
 from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError, ToolSchema
+from forge.runtime.recovery_planner import (
+    RecoveryAction,
+    RecoveryActionKind,
+    RecoveryIssue,
+    RecoveryPlan,
+    RecoveryPlanner,
+)
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
 
 __all__ = [
     "AgentRunResult",
     "AgentRuntime",
+    "RecoveryAction",
+    "RecoveryActionKind",
+    "RecoveryIssue",
+    "RecoveryPlan",
+    "RecoveryPlanner",
     "ModelAdapter",
     "ModelAdapterError",
     "StopController",
