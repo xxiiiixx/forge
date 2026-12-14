@@ -38,6 +38,7 @@ WorkspaceChangeKind = Literal[
     "modified",
     "deleted",
     "untracked",
+    "replaced",
     "conflicted",
     "type_changed",
 ]
@@ -164,7 +165,9 @@ class WorkspaceChangeReview(ImmutableModel):
             "files_changed": len(self.files),
             "staged_files": sum(item.staged for item in self.files),
             "unstaged_files": sum(item.unstaged for item in self.files),
-            "untracked_files": sum(item.change_type == "untracked" for item in self.files),
+            "untracked_files": sum(
+                item.change_type in {"untracked", "replaced"} for item in self.files
+            ),
             "conflicted_files": sum(item.conflicted for item in self.files),
             "sensitive_files": sum(item.sensitive for item in self.files),
             "high_risk_files": sum(_is_high_risk(item.risk_flags) for item in self.files),
@@ -371,7 +374,8 @@ class WorkspaceChangeReviewer:
                 include_sensitive_metadata=True,
                 include_untracked_files=True,
             )
-            if len(status.changes) > self._max_review_files:
+            changes = self._coalesce_changes(status.changes)
+            if len(changes) > self._max_review_files:
                 raise WorkspaceChangeReviewLimitError(
                     "变更文件数量超过单次审查上限；请拆分变更后再审查"
                 )
@@ -391,7 +395,7 @@ class WorkspaceChangeReviewer:
                     staged_stats.get(change.path),
                     unstaged_stats.get(change.path),
                 )
-                for change in sorted(status.changes, key=lambda item: item.path)
+                for change in sorted(changes, key=lambda item: item.path)
             )
             warnings = set()
             if any(item.hash_state == "skipped_sensitive" for item in files):
@@ -496,6 +500,48 @@ class WorkspaceChangeReviewer:
             checked_at=checked_at,
         )
 
+    @staticmethod
+    def _coalesce_changes(
+        changes: tuple[WorkspaceGitChange, ...],
+    ) -> tuple[WorkspaceGitChange, ...]:
+        """合并 Git 对已暂存删除后重新创建的同名路径产生的双状态记录。"""
+        grouped: dict[str, list[WorkspaceGitChange]] = {}
+        for change in changes:
+            grouped.setdefault(change.path, []).append(change)
+
+        combined: list[WorkspaceGitChange] = []
+        for path, records in grouped.items():
+            if len(records) == 1:
+                combined.append(records[0])
+                continue
+            tracked = [item for item in records if not item.untracked]
+            untracked = [item for item in records if item.untracked]
+            if (
+                len(records) != 2
+                or len(tracked) != 1
+                or len(untracked) != 1
+                or tracked[0].index_status != "D"
+            ):
+                raise WorkspaceChangeReviewError(
+                    "Git status 为同一路径返回无法安全合并的多条记录"
+                )
+            original = tracked[0]
+            combined.append(
+                WorkspaceGitChange(
+                    path=path,
+                    index_status=original.index_status,
+                    worktree_status=original.worktree_status,
+                    untracked=True,
+                    conflicted=original.conflicted or untracked[0].conflicted,
+                    head_mode=original.head_mode,
+                    index_mode=original.index_mode,
+                    worktree_mode=original.worktree_mode,
+                    head_blob_oid=original.head_blob_oid,
+                    index_blob_oid=original.index_blob_oid,
+                )
+            )
+        return tuple(combined)
+
     def _has_gitmodules(
         self,
         workspace_id: UUID,
@@ -585,6 +631,8 @@ class WorkspaceChangeReviewer:
         statuses = change.index_status + change.worktree_status
         if change.conflicted:
             return "conflicted"
+        if change.untracked and change.index_status == "D":
+            return "replaced"
         if change.untracked:
             return "untracked"
         if "D" in statuses:
@@ -615,7 +663,7 @@ class WorkspaceChangeReviewer:
             flags.add("sensitive_path")
         if change.conflicted:
             flags.add("merge_conflict")
-        if change_type == "deleted":
+        if change_type in {"deleted", "replaced"}:
             flags.add("deleted_file")
         if change.untracked:
             flags.add("untracked_file")
