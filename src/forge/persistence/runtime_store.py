@@ -1970,7 +1970,7 @@ class SQLiteRuntimeStore:
                     str(binding.tool_call_id),
                     binding.model_dump_json(),
                     ToolApprovalStatus.PENDING.value,
-                    draft.created_at.isoformat(),
+                    draft.created_at.isoformat(timespec="microseconds"),
                 ),
             )
 
