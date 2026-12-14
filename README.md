@@ -4,7 +4,7 @@
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
 > RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
-> 当前已提供 FastAPI 应用工厂、`/health` 健康检查，以及列出审批记录和提交批准/拒绝决定的 API；审批 API 要求宿主注入身份解析、运行访问授权和 AgentRuntime 提供器，未配置时默认拒绝。应用 lifespan 会启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和安全只读文件读取器；`workspace.read_file` 已通过 ToolDispatcher 暴露给模型，仍使用目录文件描述符及 O_NOFOLLOW 拒绝符号链接和特殊文件，并限制读取字节数。受限只读代码搜索工具 `workspace.search` 已通过 ToolDispatcher 接入；工作区持久化登记和文件写入尚未实现。会话和运行任务 API、内置本地身份认证与 Host/Origin 防护、审批 UI、人工对账 UI/API、真实模型供应商、文件写入/补丁、Git、Shell 等其他编程工具、执行沙箱及 Web 前端仍未实现。RecoveryCoordinator 已提供默认拒绝且可注入授权策略的人工工具结果核对服务；宿主仍需接入真实身份认证与操作界面。
+> 当前已提供 FastAPI 应用工厂、`/health` 健康检查，以及列出审批记录和提交批准/拒绝决定的 API；审批 API 要求宿主注入身份解析、运行访问授权和 AgentRuntime 提供器，未配置时默认拒绝。应用 lifespan 会启动/停止 WorkerLeaseReaper。工作区已实现进程内登记、跨平台路径边界解析和安全只读文件读取器；`workspace.read_file` 通过 ToolDispatcher 暴露给模型，并使用目录文件描述符及 O_NOFOLLOW 拒绝符号链接和特殊文件。受限只读代码搜索工具 `workspace.search` 和安全原子写入工具 `workspace.write_file` 已接入 ToolDispatcher；写入工具不授予自身权限，宿主必须配置明确的 PermissionEngine 规则。工作区持久化登记、补丁应用、Git、Shell 等能力尚未实现。会话和运行任务 API、内置身份认证与 Host/Origin 防护、审批 UI、人工对账 UI、真实模型供应商、执行沙箱及 Web 前端仍未实现。
 
 ## 项目方向
 
@@ -19,14 +19,14 @@
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
-| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主身份认证与审批 UI 尚未实现；审批 API 已提供宿主注入点 |
+| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主审批 API/UI 与身份认证尚未实现 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
-| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher | 进程内登记授权目录；`workspace.read_file` 安全读取普通文件；`workspace.search` 通过目录文件描述符进行受限字面文本搜索 | 尚无持久化和文件写入；读取与搜索均不跟随符号链接，仍需防护并发目录重命名 |
+| WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher / WorkspaceFileWriter | 进程内登记授权目录；`workspace.read_file`、`workspace.search` 和安全原子 `workspace.write_file` 已接入 ToolDispatcher | 尚无持久化和补丁应用；读写与搜索均不跟随符号链接，仍需防护并发目录重命名 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：提供应用工厂、健康检查、审批记录查询和批准/拒绝接口，并在 lifespan 中管理 SQLite 仓储与 WorkerLeaseReaper | 尚无会话/运行任务 API、内置身份认证或 SSE endpoint；审批路由依赖宿主注入认证/授权回调 |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 由 FastAPI lifespan 启动和停止；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
-| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已接入；尚无写入、Shell 或 Git 工具 |
+| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file`、`workspace.search` 和非 replay-safe 的 `workspace.write_file` 已接入；尚无补丁、Shell 或 Git 工具 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
 | SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求、一次性决策及执行边界消费记录；批准凭据与工具开始事件原子消费，支持状态、消息、事件、审批与 Outbox 的事务提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现 |
 
@@ -35,11 +35,11 @@
 ## 尚未实现的主要能力
 
 - 真实模型供应商适配器和流式生成。
-- 工作区持久化登记、文件写入与补丁应用；安全只读文件读取和受限代码搜索已通过 `workspace.read_file`、`workspace.search` 接入 ToolDispatcher。
+- 工作区持久化登记、补丁应用与变更审查；安全读取、搜索和原子文件写入已通过 `workspace.read_file`、`workspace.search`、`workspace.write_file` 接入 ToolDispatcher。
 - 宿主 API 身份认证、Host/Origin 校验、审批 UI 和 reviewer_id 的可信身份注入；审批 API 路由已实现，AgentRuntime 已负责审批请求创建、持久化决策、暂停和恢复。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
 - Docker 或其他隔离执行后端，以及安全的命令执行工具。
-- SSE 事件流、断线续传、内置本地 API 身份认证与会话/运行任务 API。
+- SSE 事件流、断线续传、本地 API 身份认证与会话/运行任务 API。
 - React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。
 
