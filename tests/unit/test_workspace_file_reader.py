@@ -133,7 +133,7 @@ def test_search_reports_file_count_and_file_size_limits(tmp_path) -> None:
     root.mkdir()
     (root / "a.txt").write_text("needle", encoding="utf-8")
     (root / "b.txt").write_text("needle", encoding="utf-8")
-    _, workspace, searcher = make_searcher(root, max_files=1)
+    registry, workspace, searcher = make_searcher(root, max_files=1)
 
     result = searcher.search(workspace.workspace_id, "needle")
 
@@ -159,14 +159,14 @@ def test_search_reports_total_byte_depth_and_result_limits(tmp_path) -> None:
     (root / "a.txt").write_text("hit!", encoding="utf-8")
     (root / "b.txt").write_text("hit!", encoding="utf-8")
     (nested / "c.txt").write_text("hit!", encoding="utf-8")
-    _, workspace, searcher = make_searcher(root, max_total_bytes=4)
+    registry, workspace, searcher = make_searcher(root, max_total_bytes=4)
 
     byte_limited = searcher.search(workspace.workspace_id, "hit")
     assert byte_limited.bytes_scanned == 4
     assert "total_byte_limit" in byte_limited.truncation_reasons
 
     depth_limited = WorkspaceCodeSearcher(
-        searcher._registry,
+        registry,
         max_total_bytes=64,
         max_depth=1,
     ).search(workspace.workspace_id, "hit")
