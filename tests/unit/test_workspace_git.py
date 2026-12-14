@@ -260,7 +260,10 @@ def test_git_inspector_rejects_symlinks_inside_git_metadata(git_workspace, tmp_p
 
 
 @pytest.mark.skipif(os.name == "nt", reason="外部可执行文件测试仅在 POSIX 环境运行")
-def test_git_diff_never_runs_repository_configured_external_diff(git_workspace, tmp_path) -> None:
+def test_git_diff_never_runs_repository_configured_external_diff(
+    git_workspace,
+    tmp_path,
+) -> None:
     root, registry, workspace, git = git_workspace
     marker = tmp_path / "external-diff-was-run"
     external_diff = tmp_path / "external_diff.py"
