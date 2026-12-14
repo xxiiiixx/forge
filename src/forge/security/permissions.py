@@ -100,6 +100,12 @@ class PermissionRequestBinding(ImmutableModel):
     policy_id: UUID = Field(description="作出决策时的策略快照 ID")
     policy_version: int = Field(gt=0, strict=True, description="作出决策时的策略版本")
 
+    @field_validator("tool_name")
+    @classmethod
+    def validate_tool_name(cls, value: str) -> str:
+        """工具名称必须规范化且不能包含首尾空白。"""
+        return validate_trimmed_name(value)
+
 
 class PermissionDecision(ImmutableModel):
     """权限引擎对单次工具调用给出的纯决策结果。"""
@@ -115,6 +121,12 @@ class PermissionDecision(ImmutableModel):
         default=None,
         description="仅 require_approval 决策包含的请求绑定",
     )
+
+    @field_validator("tool_name")
+    @classmethod
+    def validate_tool_name(cls, value: str) -> str:
+        """工具名称必须规范化且不能包含首尾空白。"""
+        return validate_trimmed_name(value)
 
     @field_validator("reason")
     @classmethod
