@@ -8,7 +8,7 @@ from uuid import UUID
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
-from pydantic import JsonValue
+from pydantic import Field, JsonValue
 
 from forge.base import ImmutableModel
 from forge.models import (
