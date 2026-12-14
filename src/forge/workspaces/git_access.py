@@ -86,6 +86,15 @@ class WorkspaceGitDiff(ImmutableModel):
     bytes_read: int = Field(ge=0, strict=True, description="Git 原始差异输出字节数")
 
 
+class WorkspaceGitFileStat(ImmutableModel):
+    """单个文件在暂存区或工作区差异中的行数摘要。"""
+
+    path: str = Field(min_length=1, description="工作区内相对文件路径")
+    additions: int | None = Field(default=None, ge=0, strict=True, description="新增行数；二进制文件为空")
+    deletions: int | None = Field(default=None, ge=0, strict=True, description="删除行数；二进制文件为空")
+    binary: bool = Field(description="Git 是否将该文件识别为二进制")
+
+
 class WorkspaceGitCommit(ImmutableModel):
     """Git 提交历史中的一条提交摘要。"""
 
@@ -176,8 +185,20 @@ class WorkspaceGitInspector:
         """返回单次 Git 命令允许的最大标准输出字节数。"""
         return self._max_output_bytes
 
-    def status(self, workspace_id: UUID) -> WorkspaceGitStatus:
-        """读取分支、暂存/未暂存、未跟踪和冲突状态。"""
+    @property
+    def registry(self) -> WorkspaceRegistry:
+        """返回该检查器使用的工作区登记表，供同边界服务组合使用。"""
+        return self._registry
+
+    def status(
+        self,
+        workspace_id: UUID,
+        *,
+        include_sensitive_metadata: bool = False,
+    ) -> WorkspaceGitStatus:
+        """读取分支和文件状态；默认隐藏敏感路径，只允许内部审查读取其元数据。"""
+        if not isinstance(include_sensitive_metadata, bool):
+            raise ValueError("include_sensitive_metadata 必须是布尔值")
         with self._registered_repository(workspace_id) as root:
             output = self._run_git(
                 root,
@@ -191,7 +212,38 @@ class WorkspaceGitInspector:
                     "--ignore-submodules=all",
                 ],
             )
-        return self._parse_status(output)
+        return self._parse_status(
+            output,
+            include_sensitive_metadata=include_sensitive_metadata,
+        )
+
+    def diff_stats(
+        self,
+        workspace_id: UUID,
+        *,
+        staged: bool = False,
+    ) -> tuple[WorkspaceGitFileStat, ...]:
+        """返回每个文件的增删行数，不读取或输出文件内容。"""
+        if not isinstance(staged, bool):
+            raise ValueError("staged 必须是布尔值")
+        arguments = [
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+        ]
+        if staged:
+            arguments.append("--cached")
+        arguments.append("--")
+        arguments.append(".")
+        arguments.extend(self._sensitive_pathspec_exclusions())
+
+        with self._registered_repository(workspace_id) as root:
+            output = self._run_git(root, arguments)
+        return self._parse_numstat(output)
 
     def diff(self, workspace_id: UUID, *, staged: bool = False) -> WorkspaceGitDiff:
         """读取暂存区或工作区差异；默认排除敏感路径和生成目录。"""
@@ -279,8 +331,61 @@ class WorkspaceGitInspector:
             patterns.extend((f"*{suffix}", f"**/*{suffix}"))
         return [f":(exclude,glob){pattern}" for pattern in patterns]
 
+    @staticmethod
+    def _normalize_mode(value: bytes) -> str | None:
+        """验证 Git 文件模式；全零表示该状态层中不存在文件。"""
+        if value == b"000000":
+            return None
+        if re.fullmatch(rb"[0-7]{6}", value) is None:
+            raise WorkspaceGitCommandError("Git status 返回无效的文件模式")
+        return value.decode("ascii")
+
+    @staticmethod
+    def _normalize_blob_oid(value: bytes) -> str | None:
+        """验证 Git blob object ID；全零表示该状态层中不存在 blob。"""
+        if value and not value.strip(b"0"):
+            return None
+        decoded = value.decode("ascii", errors="replace")
+        if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", decoded) is None:
+            raise WorkspaceGitCommandError("Git status 返回无效的 blob object ID")
+        return decoded
+
     @classmethod
-    def _parse_status(cls, output: bytes) -> WorkspaceGitStatus:
+    def _parse_numstat(cls, output: bytes) -> tuple[WorkspaceGitFileStat, ...]:
+        """解析 NUL 分隔的 numstat，兼容文件名中的空格、制表符和换行。"""
+        results: list[WorkspaceGitFileStat] = []
+        for record in output.split(b"\\x00"):
+            if not record:
+                continue
+            fields = record.split(b"\\t", 2)
+            if len(fields) != 3 or not fields[2]:
+                raise WorkspaceGitCommandError("Git numstat 返回无法识别的文件记录")
+            try:
+                additions = None if fields[0] == b"-" else int(fields[0])
+                deletions = None if fields[1] == b"-" else int(fields[1])
+            except ValueError as error:
+                raise WorkspaceGitCommandError("Git numstat 返回无效的行数") from error
+            binary = additions is None or deletions is None
+            if binary:
+                additions = None
+                deletions = None
+            results.append(
+                WorkspaceGitFileStat(
+                    path=fields[2].decode("utf-8", errors="replace"),
+                    additions=additions,
+                    deletions=deletions,
+                    binary=binary,
+                )
+            )
+        return tuple(results)
+
+    @classmethod
+    def _parse_status(
+        cls,
+        output: bytes,
+        *,
+        include_sensitive_metadata: bool = False,
+    ) -> WorkspaceGitStatus:
         """解析 Git porcelain v2 -z 输出；不解析含义不明的状态记录。"""
         branch: str | None = None
         head_sha: str | None = None
@@ -318,21 +423,36 @@ class WorkspaceGitInspector:
                 if len(fields) != 9 or len(fields[1]) != 2:
                     raise WorkspaceGitCommandError("Git status 返回格式错误")
                 xy = fields[1].decode("ascii", errors="replace")
+                head_mode = cls._normalize_mode(fields[3])
+                index_mode = cls._normalize_mode(fields[4])
+                worktree_mode = cls._normalize_mode(fields[5])
+                head_blob_oid = cls._normalize_blob_oid(fields[6])
+                index_blob_oid = cls._normalize_blob_oid(fields[7])
                 path = fields[8].decode("utf-8", errors="replace")
             elif record.startswith(b"u "):
                 fields = record.split(b" ", 10)
                 if len(fields) != 11 or len(fields[1]) != 2:
                     raise WorkspaceGitCommandError("Git status 冲突记录格式错误")
                 xy = fields[1].decode("ascii", errors="replace")
+                head_mode = None
+                index_mode = None
+                worktree_mode = cls._normalize_mode(fields[6])
+                head_blob_oid = None
+                index_blob_oid = None
                 path = fields[10].decode("utf-8", errors="replace")
             elif record.startswith(b"? "):
                 xy = "??"
+                head_mode = None
+                index_mode = None
+                worktree_mode = None
+                head_blob_oid = None
+                index_blob_oid = None
                 path = record[2:].decode("utf-8", errors="replace")
             else:
                 # --no-renames 应避免 type 2；未知记录一律失败关闭。
                 raise WorkspaceGitCommandError("Git status 返回不支持的文件状态记录")
 
-            if cls._is_sensitive_path(path):
+            if cls._is_sensitive_path(path) and not include_sensitive_metadata:
                 sensitive_omitted += 1
                 continue
             changes.append(
@@ -342,6 +462,11 @@ class WorkspaceGitInspector:
                     worktree_status=xy[1],
                     untracked=xy == "??",
                     conflicted=xy in cls._CONFLICT_CODES or "U" in xy,
+                    head_mode=head_mode,
+                    index_mode=index_mode,
+                    worktree_mode=worktree_mode,
+                    head_blob_oid=head_blob_oid,
+                    index_blob_oid=index_blob_oid,
                 )
             )
 
