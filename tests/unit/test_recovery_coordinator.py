@@ -530,3 +530,50 @@ def test_reconciliation_rejects_replay_safe_or_non_executing_calls(stores) -> No
             evidence_summary="不应进入人工对账",
         )
 
+def test_reconciliation_rolls_back_result_message_state_and_audit_together(
+    stores,
+    monkeypatch,
+) -> None:
+    runtime_store, event_store = stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = persist_interrupted_run(
+        runtime_store,
+        call=call,
+        replay_safe=False,
+        executing=True,
+    )
+    invocation_before = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+    messages_before = runtime_store.list_messages(SESSION_ID, run_id=interrupted.run_id)
+    events_before = event_store.list_events(interrupted.run_id)
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
+    )
+
+    def fail_audit_insert(connection, events):
+        raise RuntimeError("模拟人工对账审计事件写入失败")
+
+    monkeypatch.setattr(event_store, "append_many_in_transaction", fail_audit_insert)
+    result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        content="人工确认文件已写入",
+    )
+    with pytest.raises(RuntimeError, match="审计事件写入失败"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            outcome=ToolCallReconciliationOutcome.CONFIRMED_SUCCEEDED,
+            reviewer_id="operator-rollback",
+            evidence_summary="外部文件校验确认写入成功",
+            result=result,
+        )
+
+    assert runtime_store.get_run(interrupted.run_id) == interrupted
+    assert runtime_store.get_tool_invocation(interrupted.run_id, call.id) == invocation_before
+    assert runtime_store.list_messages(SESSION_ID, run_id=interrupted.run_id) == messages_before
+    assert event_store.list_events(interrupted.run_id) == events_before
+
