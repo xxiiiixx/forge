@@ -426,7 +426,7 @@ AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次�
 AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
 WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
-ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 的自动审批创建、暂停、用户决策接入和恢复仍未实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
+ToolDispatcher 已使用 PermissionEngine 执行 allow/deny/require_approval 决策；SQLiteRuntimeStore 已持久化审批请求和一次性决策，并在工具执行边界原子消费批准凭据。AgentRuntime 已接通自动审批创建、暂停、批准/拒绝决策、原始工具批次恢复和崩溃后重新入队。宿主审批 API/UI、身份认证、上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
 
 ## 5. 工具调度生命周期（已实现审批协调；宿主 API/UI 尚未实现）
