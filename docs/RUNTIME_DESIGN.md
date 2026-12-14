@@ -23,6 +23,7 @@
 | RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
 | AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
 | WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
+| FastAPI 应用入口 | 已实现第一版 | `src/forge/api/app.py`；应用 lifespan 打开/关闭 SQLite 仓储，并管理 WorkerLeaseReaper 后台 Task |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。恢复集成测试已覆盖 SQLite 重启后的工具恢复；Worker 租约测试覆盖心跳续租、fencing、过期回收、后台扫描，以及失联任务重新进入 AgentRuntime.resume() 的完整链路；端到端测试目录仍只有占位文件。
@@ -419,7 +420,7 @@ result = await runtime.run(state, messages)
 
 AgentRuntime 已消费 RecoveryPlanner 的动作建议：prepared 调用首次执行，replay_safe executing 调用在重新验证当前注册策略后安全重放，succeeded / failed 调用复用已持久化结果。重放开始会再次写入 TOOL_CALL_STARTED 事件；结果、tool 消息、计数和完成事件仍原子提交。manual_review 会阻止自动恢复，运行保持 interrupted。
 AgentRuntime 在持久化模式下先注册 Worker 心跳租约，再认领 queued 运行并取得独立的 RunLease。心跳会同步续租该 Worker 当前所有 running 任务；状态提交和工具处理函数启动前均在同一 SQLite 写事务中验证 Worker token、Run token 与过期时间。租约释放后保留 generation；再次认领会递增 generation，旧 Worker 的 fencing token 无法继续写入。
-WorkerLeaseReaper 可由宿主应用作为后台 asyncio Task 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前没有 API/Worker 应用入口，因此后台循环仍需未来宿主负责启动和停止。也未实现人工对账工作流、SSE 事件发布和 API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+WorkerLeaseReaper 作为后台 asyncio Task 由 FastAPI 应用 lifespan 启动，周期检查过期租约、失效 Worker token，以及迁移前遗留的无租约 running 任务；回收时将 RunState 转为 interrupted，并与 RUN_INTERRUPTED 事件及 Outbox 原子提交。应用关闭时先设置 stop_event 并等待回收循环退出，再关闭 EventStore。queued 任务不被误判为中断，等待审批/输入的状态不由该回收器处理。当前尚未实现会话/运行任务 API、SSE 事件发布和人工对账 UI/API。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing；系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -605,7 +606,7 @@ RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 
 - AgentRuntime 在每个持久化运行期间启动心跳协程。心跳丢失时取消当前执行；所有状态提交和工具执行开始标记都会在 SQLite 写事务内验证 Worker token、Run token 与租约有效期，形成 fencing 边界。
 - `release_run_lease` 只允许非 running 状态释放租约，并保留 generation 历史；下一次认领会递增 generation。终态和 interrupted 状态不会被心跳重新续租。
 - `reap_expired_runs` 在一个事务中扫描租约过期、Worker token 已轮换或缺少租约的 running 任务，将其迁移为 interrupted，并追加 RUN_INTERRUPTED 事件和 Outbox。扫描不会修改 queued、waiting_for_approval 或 waiting_for_input 任务。
-- `WorkerLeaseReaper.run(stop_event)` 提供周期扫描后台循环。当前没有 API/Worker 应用入口，宿主进程需要负责创建该后台 Task，并在关闭时设置 stop_event。
+- `WorkerLeaseReaper.run(stop_event)` 提供周期扫描后台循环；FastAPI lifespan 创建该 Task，并在应用关闭时设置 stop_event、等待 Task 退出后关闭数据库。
 
 租约提供的是数据库写入 fencing 和失联检测，不代表外部工具副作用 exactly-once。若旧 Worker 已经向外部系统发送请求，租约过期无法撤销该请求；未知结果仍按既有 replay_safe / manual_review 规则处理。
 
@@ -669,7 +670,7 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
 - 在重要状态变化和工具执行结果产生后写入检查点，只有检查点内容持久化成功后才递增 `checkpoint_seq`。
-- WorkerLeaseReaper 根据 Worker 心跳、Run 租约过期或 fencing token 失效，将失联的 `running` 标记为 `interrupted`；宿主应用必须启动回收后台循环。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
+- WorkerLeaseReaper 根据 Worker 心跳、Run 租约过期或 fencing token 失效，将失联的 `running` 标记为 `interrupted`；FastAPI lifespan 负责启动和停止回收后台循环。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
 - `RecoveryPlanner` 已提供纯恢复决策：校验消息与工具记录关联、参数摘要、结果消息、运行计数和可验证预算，并区分 `execute`、`replay`、`reuse_result` 与 `manual_review`；Planner 不执行任何副作用。
 - RecoveryCoordinator 已读取完整快照、调用 Planner，并仅在 ResumeValidation 全部通过后调用 RunState.resume()，再以 revision CAS 将任务和 RUN_STATUS_CHANGED 事件原子提交。它只负责安全重新入队；AgentRuntime.resume() 负责接管任务并消费恢复动作。
