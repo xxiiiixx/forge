@@ -552,13 +552,18 @@ def test_approval_decision_is_atomically_persisted_and_one_time(stores) -> None:
     assert events[-1].data.outcome == ToolApprovalOutcome.APPROVED
 
     started_at = STARTED + timedelta(seconds=4)
+    running_state = approved_state.transition(RunStatus.RUNNING, at=started_at)
+    runtime_store.commit_run_update(
+        running_state,
+        expected_revision=approved_state.revision,
+    )
     start_event = RuntimeEventDraft(
         run_id=state.run_id,
         session_id=state.session_id,
         type=RuntimeEventType.TOOL_CALL_STARTED,
         data=ToolCallStartedData(tool_call_id=call.id, name=call.name),
         created_at=started_at,
-        state_revision=approved_state.revision,
+        state_revision=running_state.revision,
     )
     runtime_store.mark_tool_invocation_started(
         state.run_id,
