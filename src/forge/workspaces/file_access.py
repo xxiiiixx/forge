@@ -321,6 +321,8 @@ class WorkspaceCodeSearcher:
     _MAX_RESULTS = 50
     _READ_CHUNK_BYTES = 64 * 1_024
     _MAX_SNIPPET_CHARS = 240
+    _MAX_DIRECTORY_ENTRIES = 10_000
+    _MAX_TOTAL_DIRECTORY_ENTRIES = 50_000
 
     _IGNORED_DIRECTORIES = frozenset(
         {
@@ -424,6 +426,7 @@ class WorkspaceCodeSearcher:
         reasons: set[str] = set()
         state = {
             "files_considered": 0,
+            "entries_seen": 0,
             "files_scanned": 0,
             "skipped_files": 0,
             "bytes_scanned": 0,
@@ -444,9 +447,9 @@ class WorkspaceCodeSearcher:
 
         with self._registry.access(workspace_id) as workspace:
             WorkspaceFileReader._require_secure_open_support()
-            if os.listdir not in getattr(os, "supports_fd", set()):
+            if os.scandir not in getattr(os, "supports_fd", set()):
                 raise WorkspaceSecureOpenUnavailableError(
-                    "当前平台不支持通过目录文件描述符枚举目录，已拒绝代码搜索"
+                    "当前平台不支持通过目录文件描述符扫描目录，已拒绝代码搜索"
                 )
             root_fd = WorkspaceFileReader._open_root_directory(workspace, directory_flags)
             try:
@@ -488,11 +491,23 @@ class WorkspaceCodeSearcher:
         state: dict[str, int | bool],
     ) -> None:
         """只通过已打开的目录描述符递归；任何目录项都先以 no-follow 检查。"""
+        names: list[str] = []
         try:
-            names = sorted(os.listdir(directory_fd))
+            with os.scandir(directory_fd) as entries:
+                for entry in entries:
+                    if (
+                        len(names) >= self._MAX_DIRECTORY_ENTRIES
+                        or int(state["entries_seen"]) >= self._MAX_TOTAL_DIRECTORY_ENTRIES
+                    ):
+                        reasons.add("directory_entry_limit")
+                        state["stop"] = True
+                        break
+                    names.append(entry.name)
+                    state["entries_seen"] = int(state["entries_seen"]) + 1
         except OSError:
             reasons.add("directory_unavailable")
             return
+        names.sort()
 
         for name in names:
             if state["stop"]:
@@ -671,6 +686,10 @@ class WorkspaceCodeSearcher:
 
     @staticmethod
     def _validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
-        if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not minimum <= value <= maximum
+        ):
             raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
 
