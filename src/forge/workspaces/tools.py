@@ -1,9 +1,8 @@
 """将已授权工作区的安全只读文件读取能力注册为模型工具。"""
 
 from collections.abc import Mapping
+from typing import Any
 from uuid import UUID
-
-from pydantic import JsonValue
 
 from forge.tools.dispatcher import ToolHandler
 from forge.tools.registry import ToolDefinition
@@ -55,7 +54,7 @@ def create_workspace_read_handlers(
     if not isinstance(reader, WorkspaceFileReader):
         raise TypeError("reader 必须是 WorkspaceFileReader 实例")
 
-    async def read_file(arguments: Mapping[str, JsonValue]) -> str:
+    async def read_file(arguments: Mapping[str, Any]) -> str:
         """读取 UTF-8 文本；路径和工作区边界由 WorkspaceFileReader 强制校验。"""
         workspace_value = arguments.get("workspace_id")
         path_value = arguments.get("path")
