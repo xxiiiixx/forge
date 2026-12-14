@@ -1179,6 +1179,7 @@ async def test_multiple_approvals_hold_the_whole_batch_until_every_decision(
     state = make_state()
     waiting = await runtime.run(state, [user_message()])
     approvals = runtime_store.list_tool_approvals(state.run_id)
+    approvals_by_call = {item.binding.tool_call_id: item for item in approvals}
 
     assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
     assert waiting.state.pending_approvals == tuple(call.id for call in calls)
@@ -1188,7 +1189,7 @@ async def test_multiple_approvals_hold_the_whole_batch_until_every_decision(
 
     first_result = await runtime.resolve_tool_approval(
         state.run_id,
-        approvals[0].approval_id,
+        approvals_by_call[calls[0].id].approval_id,
         approved=True,
         reviewer_id="authenticated-user-1",
     )
@@ -1209,7 +1210,7 @@ async def test_multiple_approvals_hold_the_whole_batch_until_every_decision(
 
     completed = await runtime.resolve_tool_approval(
         state.run_id,
-        approvals[1].approval_id,
+        approvals_by_call[calls[1].id].approval_id,
         approved=False,
         reviewer_id="authenticated-user-2",
     )
