@@ -19,16 +19,16 @@
 | 核心模型 | 不可变消息、工具调用/结果、模型响应、Token 用量、运行状态与预算模型 | 仅定义协议和状态迁移，不代表完整产品流程已接通 |
 | 运行事件 | 带类型约束的 RuntimeEvent 与事件载荷 | 尚无 SSE endpoint 或实时事件总线 |
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
-| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；最终回答与 completed 状态及完成事件原子提交 | 没有完整人工审批流程 |
+| AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；已支持审批暂停、批准/拒绝及原始调用批次恢复 | 宿主审批 API/UI 与身份认证尚未实现 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
 | RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验并原子重新入队；提供默认拒绝、注入授权策略的人工工具结果核对，支持确认未执行/成功/失败 | 不执行工具；尚无人工对账 UI/API 和宿主身份认证 |
 | WorkspaceRegistry / WorkspaceFileReader / WorkspaceCodeSearcher | 进程内登记授权目录；`workspace.read_file` 安全读取普通文件；`workspace.search` 通过目录文件描述符进行受限字面文本搜索 | 尚无持久化和文件写入；读取与搜索均不跟随符号链接，仍需防护并发目录重命名 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：提供应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储与 WorkerLeaseReaper | 尚无会话/运行任务 API、身份认证或 SSE endpoint |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 由 FastAPI lifespan 启动和停止；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
-| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已接入；尚无写入、Shell 或 Git 工具；AgentRuntime 审批暂停/恢复尚未接通 |
+| ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、PermissionEngine 授权、审批绑定校验、超时和输出限制；只读并发与 replay_safe 重放策略分别声明 | `workspace.read_file` 和 `workspace.search` 已接入；尚无写入、Shell 或 Git 工具 |
 | SQLiteEventStore | RuntimeEvent 顺序持久化、游标读取、事务性 Outbox 和重试发布器 | 尚未接入 SSE 推送 |
-| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求、一次性决策及执行边界消费记录；批准凭据与工具开始事件原子消费，支持状态、消息、事件、审批与 Outbox 的事务提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现；审批尚未接入 AgentRuntime |
+| SQLiteRuntimeStore | RunState revision compare-and-swap、会话消息、工具调用日志、审批请求、一次性决策及执行边界消费记录；批准凭据与工具开始事件原子消费，支持状态、消息、事件、审批与 Outbox 的事务提交，以及 Worker/Run 双层租约和 fencing | 检查点仓储尚未实现 |
 
 以上状态以 `src/forge/` 中的实现和自动化测试为准；设计文档中的目标能力不等于已经交付的功能。
 
@@ -36,7 +36,7 @@
 
 - 真实模型供应商适配器和流式生成。
 - 工作区持久化登记、文件写入与补丁应用；安全只读文件读取和受限代码搜索已通过 `workspace.read_file`、`workspace.search` 接入 ToolDispatcher。
-- AgentRuntime 对审批请求的创建/决策协调、用户身份校验和暂停/恢复流程；SQLiteRuntimeStore 已提供审批请求与一次性决策的事务性持久化原语，PermissionEngine 已接入 ToolDispatcher，但运行时尚未接通。
+- 宿主 API 身份认证、审批 API/UI 与 reviewer_id 的可信身份注入；AgentRuntime 已负责审批请求创建、持久化决策、暂停和恢复。
 - 人工对账 UI/API、宿主身份认证和完整审批工作流；底层人工工具结果核对服务已经实现。
 - Docker 或其他隔离执行后端，以及安全的命令执行工具。
 - SSE 事件流、断线续传、本地 API 身份认证与会话/运行任务 API。
