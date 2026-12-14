@@ -663,6 +663,29 @@ class RunState(ImmutableModel):
             tool_result_count=self.tool_result_count + count,
         )
 
+    def record_tool_reconciliation(
+        self,
+        *,
+        result_message_sequence: int | None = None,
+        at: datetime | None = None,
+    ) -> "RunState":
+        """记录 interrupted 运行中的人工对账结果及可选 tool 消息。"""
+        if self.status != RunStatus.INTERRUPTED:
+            raise ValueError("只有 interrupted 状态的任务才能记录人工工具对账")
+        updates: dict[str, object] = {}
+        if result_message_sequence is not None:
+            if (
+                isinstance(result_message_sequence, bool)
+                or not isinstance(result_message_sequence, int)
+                or result_message_sequence <= self.message_cursor
+            ):
+                raise ValueError("人工对账结果消息序号必须严格大于 message_cursor")
+            if self.tool_result_count >= self.tool_call_count:
+                raise ValueError("已对账的工具结果不能超过已预留工具调用数")
+            updates["tool_result_count"] = self.tool_result_count + 1
+            updates["message_cursor"] = result_message_sequence
+        return self._replace(at=at, **updates)
+
     def record_checkpoint(self, *, at: datetime | None = None) -> "RunState":
         """记录一个已成功持久化的连续检查点序号。"""
         if self.status not in {

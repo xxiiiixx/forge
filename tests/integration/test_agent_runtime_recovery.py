@@ -12,6 +12,7 @@ from forge.events import (
     RunStartedData,
     RuntimeEventType,
     ToolCallCompletedData,
+    ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
 from forge.models import (
@@ -33,7 +34,12 @@ from forge.persistence import (
     ToolInvocationResultDraft,
     ToolInvocationStatus,
 )
-from forge.runtime import AgentRuntime, RecoveryBlockedError, StopController
+from forge.runtime import (
+    AgentRuntime,
+    RecoveryBlockedError,
+    RecoveryCoordinator,
+    StopController,
+)
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
 
 CREATED = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
@@ -117,7 +123,7 @@ def make_runtime(
     worker_lease_seconds: float = 30.0,
     heartbeat_interval_seconds: float | None = None,
 ):
-    controller = StopController(clock=lambda: NOW)
+    controller = StopController(clock=clock or (lambda: NOW))
     registry = ToolRegistry((make_tool(replay_safe=replay_safe),))
     handlers = {} if handler is None else {"filesystem.read_file": handler}
     dispatcher = ToolDispatcher(
@@ -637,3 +643,132 @@ async def test_process_crash_after_final_commit_keeps_completed_answer_after_res
     assert len(completed_events) == 1
     assert len(adapter.requests) == 1
     event_store.close()
+
+@pytest.mark.asyncio
+async def test_confirmed_not_executed_tool_runs_once_after_recovery(tmp_path) -> None:
+    database = tmp_path / "reconciled-not-executed.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.read_file", arguments={"path": "README.md"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    recovery_clock = NOW + timedelta(seconds=1)
+    coordinator = RecoveryCoordinator(
+        store,
+        clock=lambda: recovery_clock,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
+    )
+    reconciled = coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+        reviewer_id="operator-1",
+        evidence_summary="文件系统审计确认首次执行没有创建文件",
+    )
+    assert reconciled.status == RunStatus.INTERRUPTED
+    assert store.get_tool_invocation(interrupted.run_id, call.id).status == (
+        ToolInvocationStatus.NOT_EXECUTED
+    )
+
+    handler_calls: list[str] = []
+
+    async def read_file(arguments):
+        handler_calls.append(arguments["path"])
+        return "恢复后读取的文件内容"
+
+    runtime, adapter = make_runtime(
+        store,
+        make_response(content="任务已完成"),
+        replay_safe=False,
+        handler=read_file,
+        clock=lambda: recovery_clock + timedelta(seconds=1),
+    )
+    result = await runtime.resume(interrupted.run_id)
+
+    invocation = store.get_tool_invocation(interrupted.run_id, call.id)
+    events = event_store.list_events(interrupted.run_id)
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.state.tool_result_count == 1
+    assert handler_calls == ["README.md"]
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert adapter.requests[0][-1].content == "恢复后读取的文件内容"
+    assert [event.type for event in events if event.type in {
+        RuntimeEventType.TOOL_CALL_RECONCILED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+    }] == [
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_RECONCILED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+    ]
+    event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_success_result_is_reused_without_reexecuting_tool(tmp_path) -> None:
+    database = tmp_path / "reconciled-success.db"
+    event_store, store = reopen_store(database)
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    interrupted = seed_interrupted_run(
+        store,
+        call=call,
+        replay_safe=False,
+        invocation_status=ToolInvocationStatus.EXECUTING,
+    )
+    reconciled_result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        content="已确认文件内容为 hello",
+    )
+    recovery_clock = NOW + timedelta(seconds=1)
+    coordinator = RecoveryCoordinator(
+        store,
+        clock=lambda: recovery_clock,
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
+    )
+    coordinator.reconcile_tool_call(
+        interrupted.run_id,
+        call.id,
+        outcome=ToolCallReconciliationOutcome.CONFIRMED_SUCCEEDED,
+        reviewer_id="operator-2",
+        evidence_summary="文件内容校验与目标哈希一致",
+        result=reconciled_result,
+    )
+
+    handler_calls: list[str] = []
+
+    async def write_file(arguments):
+        handler_calls.append(arguments["path"])
+        return "不应再次执行"
+
+    runtime, adapter = make_runtime(
+        store,
+        make_response(content="根据核对结果继续完成任务"),
+        replay_safe=False,
+        handler=write_file,
+        clock=lambda: recovery_clock + timedelta(seconds=1),
+    )
+    result = await runtime.resume(interrupted.run_id)
+
+    assert result.state.status == RunStatus.COMPLETED
+    assert result.state.tool_result_count == 1
+    assert handler_calls == []
+    assert adapter.requests[0][-1].content == reconciled_result.content
+    assert store.get_tool_invocation(interrupted.run_id, call.id).status == (
+        ToolInvocationStatus.SUCCEEDED
+    )
+    assert sum(
+        event.type == RuntimeEventType.TOOL_CALL_RECONCILED
+        for event in event_store.list_events(interrupted.run_id)
+    ) == 1
+    event_store.close()
+

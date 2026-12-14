@@ -18,6 +18,8 @@ from forge.events.runtime_event import (
     ToolApprovalRequiredData,
     ToolCallCompletedData,
     ToolCallFailedData,
+    ToolCallReconciledData,
+    ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
 
@@ -39,5 +41,7 @@ __all__ = [
     "ToolApprovalRequiredData",
     "ToolCallCompletedData",
     "ToolCallFailedData",
+    "ToolCallReconciledData",
+    "ToolCallReconciliationOutcome",
     "ToolCallStartedData",
 ]
