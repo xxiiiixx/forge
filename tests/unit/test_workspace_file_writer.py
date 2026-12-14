@@ -38,9 +38,9 @@ def test_writer_creates_utf8_file_and_returns_content_digest(tmp_path) -> None:
     written = (root / "src" / "新文件.py")
     assert written.read_text(encoding="utf-8") == "print('你好')\n"
     assert result.path == "src/新文件.py"
-    assert result.bytes_written == len("print('你好')\n".encode("utf-8"))
+    assert result.bytes_written == len("print('你好')\n".encode())
     assert result.sha256 == hashlib.sha256(
-        "print('你好')\n".encode("utf-8")
+        "print('你好')\n".encode()
     ).hexdigest()
     assert result.created is True
     assert (written.stat().st_mode & 0o777) == 0o600
