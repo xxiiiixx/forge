@@ -283,6 +283,46 @@ def test_review_verification_fails_closed_for_incomplete_evidence(review_workspa
     assert current_incomplete.reason == "current_review_not_verifiable"
 
 
+def test_review_marks_merge_conflicts_unverifiable(review_workspace) -> None:
+    root, registry, workspace, inspector, git = review_workspace
+    (root / "conflict.txt").write_text("base\n", encoding="utf-8")
+    git("add", "conflict.txt")
+    git("commit", "--quiet", "-m", "add conflict fixture")
+    git("branch", "feature")
+    (root / "conflict.txt").write_text("main version\n", encoding="utf-8")
+    git("commit", "--quiet", "-am", "main edit")
+    git("checkout", "--quiet", "feature")
+    (root / "conflict.txt").write_text("feature version\n", encoding="utf-8")
+    git("commit", "--quiet", "-am", "feature edit")
+    git("checkout", "--quiet", "-")
+    merge = git("merge", "feature", check=False)
+    assert merge.returncode != 0
+
+    result = make_reviewer(registry, inspector).review(workspace.workspace_id)
+
+    conflict = next(item for item in result.files if item.path == "conflict.txt")
+    assert conflict.conflicted is True
+    assert "merge_conflict" in conflict.risk_flags
+    assert result.verification_ready is False
+    assert "merge_conflicts_require_manual_review" in result.warnings
+
+
+def test_review_marks_submodule_repositories_unverifiable(review_workspace) -> None:
+    root, registry, workspace, inspector, git = review_workspace
+    submodule_config = (
+        '[submodule "external"]\n'
+        "\tpath = external\n"
+        "\turl = https://example.invalid/repo.git\n"
+    )
+    (root / ".gitmodules").write_text(submodule_config, encoding="utf-8")
+    git("add", ".gitmodules")
+
+    result = make_reviewer(registry, inspector).review(workspace.workspace_id)
+
+    assert result.verification_ready is False
+    assert "submodules_not_reviewed" in result.warnings
+
+
 def test_review_marks_oversized_files_unverifiable(review_workspace) -> None:
     root, registry, workspace, inspector, git = review_workspace
     (root / "README.md").write_text("this file is larger than eight bytes\n", encoding="utf-8")
