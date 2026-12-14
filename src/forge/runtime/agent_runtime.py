@@ -1056,6 +1056,16 @@ class AgentRuntime:
             if message.role == MessageRole.ASSISTANT
             for call in message.tool_calls
         }
+        executable_calls = tuple(
+            calls[action.tool_call_id]
+            for action in plan.actions
+            if action.kind in {RecoveryActionKind.EXECUTE, RecoveryActionKind.REPLAY}
+            and action.tool_call_id in calls
+        )
+        waiting = self._create_tool_approval_requests(state, executable_calls)
+        if waiting is not None:
+            return waiting, transcript, True
+
         for action in plan.actions:
             if action.kind == RecoveryActionKind.REUSE_RESULT:
                 continue
