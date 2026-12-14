@@ -7,6 +7,8 @@ import shutil
 import stat
 import subprocess
 import threading
+from contextlib import contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -420,7 +422,8 @@ class WorkspaceGitInspector:
         while pending:
             directory = pending.pop()
             try:
-                entries = list(os.scandir(directory))
+                with os.scandir(directory) as iterator:
+                    entries = list(iterator)
             except OSError as error:
                 raise WorkspaceGitMetadataError("无法安全检查 Git 元数据目录") from error
             for entry in entries:
@@ -438,7 +441,8 @@ class WorkspaceGitInspector:
                 elif not stat.S_ISREG(metadata.st_mode):
                     raise WorkspaceGitMetadataError("Git 元数据包含特殊文件，拒绝访问")
 
-    def _registered_repository(self, workspace_id: UUID):
+    @contextmanager
+    def _registered_repository(self, workspace_id: UUID) -> Iterator[Path]:
         """持有 Registry 访问锁，验证 Git 根目录和元数据边界。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
@@ -592,7 +596,10 @@ class WorkspaceGitInspector:
             process.wait(timeout=self._timeout_seconds)
         except subprocess.TimeoutExpired:
             timed_out = True
-            process.kill()
+            try:
+                process.kill()
+            except OSError:
+                pass
             process.wait()
         finally:
             stdout_thread.join()
