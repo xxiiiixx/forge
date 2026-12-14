@@ -1,4 +1,4 @@
-"""连接模型适配器、工具调度与运行预算的智能体执行循环。"""
+"""连接模型适配器、工具调度与持久化仓储的智能体执行循环。"""
 
 import asyncio
 from collections.abc import Callable, Sequence
@@ -7,6 +7,19 @@ from datetime import UTC, datetime
 from pydantic import Field, model_validator
 
 from forge.base import ImmutableModel
+from forge.events import (
+    RunCancelledData,
+    RunCompletedData,
+    RunFailedData,
+    RunInterruptedData,
+    RunStartedData,
+    RunStatusChangedData,
+    RuntimeEventData,
+    RuntimeEventType,
+    ToolCallCompletedData,
+    ToolCallFailedData,
+    ToolCallStartedData,
+)
 from forge.models import (
     FinishReason,
     Message,
@@ -17,6 +30,7 @@ from forge.models import (
     RunStatus,
     ToolResult,
 )
+from forge.persistence import RuntimeEventDraft, SQLiteRuntimeStore
 from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
 from forge.tools.dispatcher import ToolDispatcher
@@ -52,12 +66,13 @@ class AgentRunResult(ImmutableModel):
 class AgentRuntime:
     """执行模型与工具交替的最小 Agent 循环。
 
-    AgentRuntime 管理单次运行的内存消息序列和不可变 RunState 快照。它不负责
-    会话消息持久化、RunState 仓储、事件 Outbox、用户审批、上下文压缩或流式输出；
-    这些能力需要各自的仓储和服务接口，不能用内存状态假装已经持久化。
+    未配置 runtime_store 时，运行状态和消息仅保存在内存中。配置
+    SQLiteRuntimeStore 后，运行开始、模型响应、工具结果和终态都会与事件
+    在同一个 SQLite 事务中提交。当前持久化入口只接受 queued 状态；从
+    running/interrupted 状态恢复需要后续专用恢复协调器。
 
-    模型请求与工具执行共用 ToolDispatcher 的 ToolRegistry 和 StopController，
-    避免向模型公开的工具定义与实际执行的工具集合不一致。
+    持久化模式只把本次运行最新的 user 消息作为新输入写入会话仓储。
+    调用方提供的更早消息仍作为模型上下文使用，不会被重复归属到本次运行。
     """
 
     def __init__(
@@ -66,6 +81,7 @@ class AgentRuntime:
         dispatcher: ToolDispatcher,
         *,
         stop_controller: StopController | None = None,
+        runtime_store: SQLiteRuntimeStore | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not callable(getattr(model_adapter, "generate", None)):
@@ -76,12 +92,15 @@ class AgentRuntime:
         dispatcher_controller = dispatcher.stop_controller
         if stop_controller is not None and stop_controller is not dispatcher_controller:
             raise ValueError("AgentRuntime 与 ToolDispatcher 必须共享同一个 StopController")
+        if runtime_store is not None and not isinstance(runtime_store, SQLiteRuntimeStore):
+            raise TypeError("runtime_store 必须是 SQLiteRuntimeStore 或 None")
         if clock is not None and not callable(clock):
             raise TypeError("clock 必须可调用")
 
         self._model_adapter = model_adapter
         self._dispatcher = dispatcher
         self._stop_controller = stop_controller or dispatcher_controller
+        self._runtime_store = runtime_store
         self._clock = clock or (lambda: datetime.now(UTC))
 
     async def run(
@@ -91,8 +110,9 @@ class AgentRuntime:
     ) -> AgentRunResult:
         """从用户消息开始执行，直到最终回答或明确的失败状态。
 
-        输入消息必须以 user 消息结束。queued 任务会在本方法中迁移为 running；
-        已经 running 的任务可继续执行。其他生命周期状态必须交由专用协调器处理。
+        输入消息必须以 user 消息结束。queued 任务会迁移为 running；
+        内存模式也允许调用方传入已经 running 的状态。持久化模式当前只接受
+        queued 状态，避免把尚未实现的进程恢复误当作普通续跑。
         """
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
@@ -105,7 +125,24 @@ class AgentRuntime:
         if transcript[-1].role != MessageRole.USER:
             raise ValueError("第一阶段的运行输入必须以 user 消息结束")
 
-        if state.status == RunStatus.QUEUED:
+        if self._runtime_store is not None:
+            if state.status != RunStatus.QUEUED:
+                raise ValueError("持久化模式当前只接受 queued 状态；running 任务恢复尚未实现")
+            self._runtime_store.create_run(state)
+            previous_state = state
+            state = state.transition(RunStatus.RUNNING, at=self._now())
+            started_event = self._event_draft(
+                state,
+                RuntimeEventType.RUN_STARTED,
+                RunStartedData(started_at=state.started_at or self._now()),
+            )
+            state = self._commit_update(
+                previous_state,
+                state,
+                messages=(transcript[-1],),
+                events=(started_event,),
+            )
+        elif state.status == RunStatus.QUEUED:
             state = state.transition(RunStatus.RUNNING, at=self._now())
         elif state.status != RunStatus.RUNNING:
             raise ValueError("AgentRuntime 只接受 queued 或 running 状态的任务")
@@ -116,7 +153,7 @@ class AgentRuntime:
             try:
                 self._stop_controller.check_before_model_call(state)
             except StopRequested as error:
-                state = self._finish_for_stop(state, error)
+                state = self._finish_for_stop_persisted(state, error)
                 break
 
             try:
@@ -124,71 +161,173 @@ class AgentRuntime:
                     messages=tuple(transcript),
                     tools=self._dispatcher.registry.schemas(),
                 )
-            except asyncio.CancelledError:
-                # 外部取消必须传播给调用方，不能伪装成模型请求失败。
+            except asyncio.CancelledError as error:
+                self._persist_interrupted(state, error)
                 raise
             except ModelAdapterError:
+                previous_state = state
                 state = state.record_model_step(None, at=self._now())
-                state = self._fail(state, "model_error", "模型请求失败，请检查模型适配器配置")
+                state = self._commit_update(previous_state, state)
+                previous_state = state
+                state = self._fail(
+                    state,
+                    "model_error",
+                    "模型请求失败，请检查模型适配器配置",
+                )
+                state = self._commit_failure(previous_state, state)
                 break
             except Exception:
                 # 不把供应商异常原文写入运行状态，避免泄露密钥或请求细节。
+                previous_state = state
                 state = state.record_model_step(None, at=self._now())
+                state = self._commit_update(previous_state, state)
+                previous_state = state
                 state = self._fail(state, "model_error", "模型请求发生未预期错误")
+                state = self._commit_failure(previous_state, state)
                 break
 
             if not isinstance(response, ModelResponse):
+                previous_state = state
                 state = state.record_model_step(None, at=self._now())
-                state = self._fail(state, "invalid_model_response", "模型适配器返回了无效响应")
+                state = self._commit_update(previous_state, state)
+                previous_state = state
+                state = self._fail(
+                    state,
+                    "invalid_model_response",
+                    "模型适配器返回了无效响应",
+                )
+                state = self._commit_failure(previous_state, state)
                 break
 
-            state = state.record_model_step(response.usage, at=self._now())
-            transcript.append(response.message)
-
-            # 请求本身无法被预算检查强制中断；响应返回后立即再次检查墙钟时长。
+            # 响应已经返回，即使此时预算耗尽，也必须先记录模型用量和原始消息。
+            response_stop: StopRequested | None = None
             try:
                 self._stop_controller.check_runtime(state)
             except StopRequested as error:
-                state = self._finish_for_stop(state, error)
+                response_stop = error
+
+            invalid_tool_calls = False
+            tool_stop: StopRequested | None = None
+            if response.finish_reason == FinishReason.TOOL_CALLS and response_stop is None:
+                calls = response.message.tool_calls
+                call_ids = [call.id for call in calls]
+                if len(call_ids) != len(set(call_ids)):
+                    invalid_tool_calls = True
+                else:
+                    try:
+                        self._stop_controller.check_before_tool_call(
+                            state,
+                            requested_count=len(calls),
+                        )
+                    except StopRequested as error:
+                        tool_stop = error
+
+            previous_state = state
+            state = state.record_model_step(response.usage, at=self._now())
+            transcript.append(response.message)
+
+            started_events: tuple[RuntimeEventDraft, ...] = ()
+            if (
+                self._runtime_store is not None
+                and response.finish_reason == FinishReason.TOOL_CALLS
+                and response_stop is None
+                and tool_stop is None
+                and not invalid_tool_calls
+            ):
+                started_events = tuple(
+                    self._event_draft(
+                        state,
+                        RuntimeEventType.TOOL_CALL_STARTED,
+                        ToolCallStartedData(tool_call_id=call.id, name=call.name),
+                    )
+                    for call in response.message.tool_calls
+                )
+
+            state = self._commit_update(
+                previous_state,
+                state,
+                messages=(response.message,),
+                events=started_events,
+            )
+
+            if response_stop is not None:
+                state = self._finish_for_stop_persisted(state, response_stop)
                 break
 
             if response.finish_reason == FinishReason.END_TURN:
                 if response.message.content is None or not response.message.content.strip():
+                    previous_state = state
                     state = self._fail(
                         state,
                         "empty_model_response",
                         "模型未返回有效的最终文本",
                     )
+                    state = self._commit_failure(previous_state, state)
                 else:
+                    previous_state = state
                     state = state.transition(RunStatus.COMPLETED, at=self._now())
+                    completed_events: tuple[RuntimeEventDraft, ...] = ()
+                    if self._runtime_store is not None:
+                        completed_events = (
+                            self._event_draft(
+                                state,
+                                RuntimeEventType.RUN_COMPLETED,
+                                RunCompletedData(final_message_id=response.message.id),
+                            ),
+                        )
+                    state = self._commit_update(
+                        previous_state,
+                        state,
+                        events=completed_events,
+                    )
                     final_message = response.message
                 break
 
             if response.finish_reason == FinishReason.TOOL_CALLS:
-                calls = response.message.tool_calls
-                try:
-                    results = await self._dispatcher.dispatch(state, calls)
-                except asyncio.CancelledError:
-                    raise
-                except StopRequested as error:
-                    state = self._finish_for_stop(state, error)
-                    break
-                except (TypeError, ValueError):
+                if invalid_tool_calls:
+                    previous_state = state
                     state = self._fail(
                         state,
                         "invalid_tool_calls",
                         "模型返回的工具调用无效，未执行该批操作",
                     )
+                    state = self._commit_failure(previous_state, state)
+                    break
+
+                if tool_stop is not None:
+                    state = self._finish_for_stop_persisted(state, tool_stop)
+                    break
+
+                calls = response.message.tool_calls
+                try:
+                    results = await self._dispatcher.dispatch(state, calls)
+                except asyncio.CancelledError as error:
+                    self._persist_interrupted(state, error)
+                    raise
+                except StopRequested as error:
+                    state = self._finish_for_stop_persisted(state, error)
+                    break
+                except (TypeError, ValueError):
+                    previous_state = state
+                    state = self._fail(
+                        state,
+                        "invalid_tool_calls",
+                        "模型返回的工具调用无效，未执行该批操作",
+                    )
+                    state = self._commit_failure(previous_state, state)
                     break
                 except Exception:
+                    previous_state = state
                     state = self._fail(
                         state,
                         "tool_dispatch_failed",
                         "工具调度发生未预期错误",
                     )
+                    state = self._commit_failure(previous_state, state)
                     break
 
                 # 调度器已处理整批调用；先记账，再检查返回结果关联是否完整。
+                previous_state = state
                 state = state.record_tool_calls(len(calls), at=self._now())
                 if len(results) != len(calls) or any(
                     not isinstance(result, ToolResult)
@@ -196,14 +335,60 @@ class AgentRuntime:
                     or result.name != call.name
                     for call, result in zip(calls, results, strict=True)
                 ):
+                    state = self._commit_update(previous_state, state)
+                    previous_state = state
                     state = self._fail(
                         state,
                         "tool_result_mismatch",
                         "工具调度结果与原始调用无法正确关联",
                     )
+                    state = self._commit_failure(previous_state, state)
                     break
 
-                transcript.extend(self._tool_message(result) for result in results)
+                tool_messages = tuple(self._tool_message(result) for result in results)
+                tool_events: tuple[RuntimeEventDraft, ...] = ()
+                if self._runtime_store is not None:
+                    event_drafts: list[RuntimeEventDraft] = []
+                    for call, result, tool_message in zip(
+                        calls,
+                        results,
+                        tool_messages,
+                        strict=True,
+                    ):
+                        if result.error is None:
+                            event_drafts.append(
+                                self._event_draft(
+                                    state,
+                                    RuntimeEventType.TOOL_CALL_COMPLETED,
+                                    ToolCallCompletedData(
+                                        tool_call_id=call.id,
+                                        result_message_id=tool_message.id,
+                                        name=call.name,
+                                    ),
+                                )
+                            )
+                        else:
+                            event_drafts.append(
+                                self._event_draft(
+                                    state,
+                                    RuntimeEventType.TOOL_CALL_FAILED,
+                                    ToolCallFailedData(
+                                        tool_call_id=call.id,
+                                        name=call.name,
+                                        error_code=result.error.code,
+                                        message=result.error.message,
+                                    ),
+                                )
+                            )
+                    tool_events = tuple(event_drafts)
+
+                state = self._commit_update(
+                    previous_state,
+                    state,
+                    messages=tool_messages,
+                    events=tool_events,
+                )
+                transcript.extend(tool_messages)
                 continue
 
             failure_details = {
@@ -221,7 +406,9 @@ class AgentRuntime:
                 ),
             }
             code, message = failure_details[response.finish_reason]
+            previous_state = state
             state = self._fail(state, code, message)
+            state = self._commit_failure(previous_state, state)
             break
 
         return AgentRunResult(
@@ -233,6 +420,127 @@ class AgentRuntime:
     def _now(self) -> datetime:
         """读取注入时钟并规范化为 UTC。"""
         return normalize_utc_timestamp(self._clock(), "clock")
+
+    def _event_draft(
+        self,
+        state: RunState,
+        event_type: RuntimeEventType,
+        data: RuntimeEventData,
+    ) -> RuntimeEventDraft:
+        """创建与即将提交的状态版本关联的事件草稿。"""
+        return RuntimeEventDraft(
+            run_id=state.run_id,
+            session_id=state.session_id,
+            type=event_type,
+            created_at=self._now(),
+            state_revision=state.revision,
+            data=data,
+        )
+
+    def _commit_update(
+        self,
+        previous_state: RunState,
+        state: RunState,
+        *,
+        messages: Sequence[Message] = (),
+        events: Sequence[RuntimeEventDraft] = (),
+    ) -> RunState:
+        """在持久化模式下原子提交状态、消息和事件；内存模式直接返回状态。"""
+        if self._runtime_store is None:
+            return state
+
+        message_items = tuple(messages)
+        expected_session_sequence = (
+            self._runtime_store.latest_message_sequence(state.session_id)
+            if message_items
+            else None
+        )
+        committed_state, _, _ = self._runtime_store.commit_run_update(
+            state,
+            expected_revision=previous_state.revision,
+            messages=message_items,
+            events=tuple(events),
+            expected_session_sequence=expected_session_sequence,
+        )
+        return committed_state
+
+    def _commit_failure(self, previous_state: RunState, state: RunState) -> RunState:
+        """持久化失败终态及其脱敏错误事件。"""
+        if self._runtime_store is None:
+            return state
+        if state.failure is None:
+            raise ValueError("failed 状态必须包含 failure")
+        event = self._event_draft(
+            state,
+            RuntimeEventType.RUN_FAILED,
+            RunFailedData(
+                error_code=state.failure.code,
+                message=state.failure.message,
+            ),
+        )
+        return self._commit_update(previous_state, state, events=(event,))
+
+    def _finish_for_stop_persisted(
+        self,
+        state: RunState,
+        error: StopRequested,
+    ) -> RunState:
+        """将停止请求转换为终态，并在持久化模式下逐个提交状态迁移。"""
+        if self._runtime_store is None:
+            return self._finish_for_stop(state, error)
+
+        if error.reason == StopReason.CANCELLED:
+            cancelling = state.transition(RunStatus.CANCELLING, at=self._now())
+            status_event = self._event_draft(
+                cancelling,
+                RuntimeEventType.RUN_STATUS_CHANGED,
+                RunStatusChangedData(
+                    from_status=state.status,
+                    to_status=RunStatus.CANCELLING,
+                    reason=str(error),
+                ),
+            )
+            cancelling = self._commit_update(
+                state,
+                cancelling,
+                events=(status_event,),
+            )
+
+            cancelled = cancelling.transition(RunStatus.CANCELLED, at=self._now())
+            cancelled_event = self._event_draft(
+                cancelled,
+                RuntimeEventType.RUN_CANCELLED,
+                RunCancelledData(requested_by="user", reason="运行收到取消请求"),
+            )
+            return self._commit_update(
+                cancelling,
+                cancelled,
+                events=(cancelled_event,),
+            )
+
+        failed = self._finish_for_stop(state, error)
+        return self._commit_failure(state, failed)
+
+    def _persist_interrupted(
+        self,
+        state: RunState,
+        cancellation: asyncio.CancelledError,
+    ) -> None:
+        """外部取消协程时记录 interrupted，保留后续恢复协调所需的状态。"""
+        if self._runtime_store is None or state.status != RunStatus.RUNNING:
+            return
+
+        interrupted = state.transition(RunStatus.INTERRUPTED, at=self._now())
+        event = self._event_draft(
+            interrupted,
+            RuntimeEventType.RUN_INTERRUPTED,
+            RunInterruptedData(reason="运行任务收到外部取消信号"),
+        )
+        try:
+            self._commit_update(state, interrupted, events=(event,))
+        except Exception:
+            # 取消信号必须继续传播；持久化失败附加到取消异常供调用方记录。
+            cancellation.add_note("运行中断状态未能持久化，请检查数据库连接")
 
     def _fail(self, state: RunState, code: str, message: str) -> RunState:
         """将运行安全地收敛到包含脱敏错误摘要的 failed 终态。"""
