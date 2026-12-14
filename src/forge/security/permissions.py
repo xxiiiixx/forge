@@ -3,7 +3,7 @@
 import hashlib
 import json
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
 
@@ -44,6 +44,7 @@ class PermissionRule(ImmutableModel):
 class PermissionPolicy(ImmutableModel):
     """不可变的权限策略快照；默认策略不能是无条件放行。"""
 
+    policy_id: UUID = Field(default_factory=uuid4, description="权限策略快照的唯一标识")
     version: int = Field(default=1, gt=0, strict=True, description="单调递增的策略版本")
     default_action: PermissionAction = Field(
         default=PermissionAction.DENY,
@@ -96,14 +97,19 @@ class PermissionRequestBinding(ImmutableModel):
         default=None,
         description="参数中可解析的工作区 ID；完整参数摘要仍是最终绑定依据",
     )
+    policy_id: UUID = Field(description="作出决策时的策略快照 ID")
     policy_version: int = Field(gt=0, strict=True, description="作出决策时的策略版本")
 
 
 class PermissionDecision(ImmutableModel):
     """权限引擎对单次工具调用给出的纯决策结果。"""
 
+    run_id: UUID = Field(description="本次权限评估所属运行")
+    tool_call_id: UUID = Field(description="本次权限评估对应的工具调用")
+    tool_name: str = Field(min_length=1, max_length=256, description="本次权限评估对应的工具名称")
     action: PermissionAction = Field(description="allow、deny 或 require_approval")
     reason: str = Field(min_length=1, max_length=512, description="决策原因")
+    policy_id: UUID = Field(description="作出决策时的策略快照 ID")
     policy_version: int = Field(gt=0, strict=True, description="作出决策时的策略版本")
     approval_binding: PermissionRequestBinding | None = Field(
         default=None,
@@ -122,8 +128,14 @@ class PermissionDecision(ImmutableModel):
         if self.action == PermissionAction.REQUIRE_APPROVAL:
             if self.approval_binding is None:
                 raise ValueError("require_approval 决策必须包含 approval_binding")
-            if self.approval_binding.policy_version != self.policy_version:
-                raise ValueError("审批绑定的策略版本必须与决策一致")
+            if (
+                self.approval_binding.run_id != self.run_id
+                or self.approval_binding.tool_call_id != self.tool_call_id
+                or self.approval_binding.tool_name != self.tool_name
+                or self.approval_binding.policy_id != self.policy_id
+                or self.approval_binding.policy_version != self.policy_version
+            ):
+                raise ValueError("审批绑定必须与决策的运行、调用、工具和策略快照完全一致")
         elif self.approval_binding is not None:
             raise ValueError("只有 require_approval 决策才能包含 approval_binding")
         return self
@@ -172,8 +184,12 @@ class PermissionEngine:
             else None
         )
         return PermissionDecision(
+            run_id=state.run_id,
+            tool_call_id=call.id,
+            tool_name=call.name,
             action=action,
             reason=reason,
+            policy_id=self._policy.policy_id,
             policy_version=self._policy.version,
             approval_binding=binding,
         )
@@ -206,5 +222,6 @@ class PermissionEngine:
             tool_name=call.name,
             arguments_sha256=arguments_sha256,
             workspace_id=workspace_id,
+            policy_id=self._policy.policy_id,
             policy_version=self._policy.version,
         )
