@@ -49,7 +49,9 @@
 - [x] 在同一 SQLite 事务中原子提交 RunState、消息、RuntimeEvent 和 Outbox。
 - [x] 将 SQLiteRuntimeStore 接入 AgentRuntime：原子保存本次用户输入、模型响应、工具结果、运行状态和生命周期事件。
 - [x] 外部 asyncio 取消时将运行标记为 interrupted 并持久化中断事件。
-- [ ] 检查点恢复协调、未完成工具调用对账和进程重启恢复。
+- [x] 建立工具执行日志表和 prepared / running / completed / failed / unknown 状态迁移，支持幂等结果保存及旧库 v1 → v2 迁移。
+- [ ] 将工具执行日志接入 ToolDispatcher，确保每次 handler 调用前先持久化 running，返回后持久化结果。
+- [ ] 工具结果与 tool 消息原子对账、未完成调用恢复策略和进程重启恢复协调器。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
 - [ ] SSE endpoint、Last-Event-ID 断线续传和客户端重放。

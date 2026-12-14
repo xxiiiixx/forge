@@ -1,5 +1,6 @@
 """SQLiteRuntimeStore 的状态并发、消息顺序和原子事务测试。"""
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -466,3 +467,128 @@ def test_runtime_store_reopens_existing_database(tmp_path) -> None:
 
     assert reopened_runtime_store.get_run(state.run_id) == state
     reopened_event_store.close()
+
+
+def make_tool_call(name: str = "filesystem.write_file"):
+    """创建用于执行日志测试的固定工具调用。"""
+    from forge.models import ToolCall
+
+    return ToolCall(name=name, arguments={"path": "README.md", "content": "updated"})
+
+
+def test_prepare_tool_executions_is_idempotent(runtime_stores) -> None:
+    store, _ = runtime_stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=0)
+    call = make_tool_call()
+
+    first = store.prepare_tool_executions(queued.run_id, [call])
+    retry = store.prepare_tool_executions(queued.run_id, [call])
+
+    assert first == retry
+    assert first[0].status.value == "prepared"
+
+
+def test_tool_execution_must_be_prepared_before_claim(runtime_stores) -> None:
+    from forge.persistence import ToolExecutionConflictError
+
+    store, _ = runtime_stores
+    queued = make_state()
+    store.create_run(queued)
+
+    with pytest.raises(ToolExecutionConflictError):
+        store.mark_tool_execution_running(queued.run_id, uuid4())
+
+
+def test_tool_execution_claim_and_finish_are_durable_and_idempotent(runtime_stores) -> None:
+    from forge.models import ToolResult
+    from forge.persistence import ToolExecutionStatus
+
+    store, _ = runtime_stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=0)
+    call = make_tool_call()
+    store.prepare_tool_executions(queued.run_id, [call])
+
+    claimed = store.mark_tool_execution_running(queued.run_id, call.id)
+    result = ToolResult(tool_call_id=call.id, name=call.name, content="ok")
+    completed = store.finish_tool_execution(queued.run_id, result)
+
+    assert claimed.status == ToolExecutionStatus.RUNNING
+    assert completed.status == ToolExecutionStatus.COMPLETED
+    assert store.finish_tool_execution(queued.run_id, result) == completed
+    assert store.list_tool_executions(queued.run_id) == (completed,)
+
+
+def test_running_tool_execution_is_never_reclaimed_or_replayed(runtime_stores) -> None:
+    from forge.persistence import ToolExecutionConflictError, ToolExecutionStatus
+
+    store, _ = runtime_stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=0)
+    call = make_tool_call()
+    store.prepare_tool_executions(queued.run_id, [call])
+    store.mark_tool_execution_running(queued.run_id, call.id)
+
+    with pytest.raises(ToolExecutionConflictError):
+        store.mark_tool_execution_running(queued.run_id, call.id)
+
+    unknown = store.mark_running_tool_executions_unknown(queued.run_id)
+
+    assert len(unknown) == 1
+    assert unknown[0].status == ToolExecutionStatus.UNKNOWN
+    with pytest.raises(ToolExecutionConflictError):
+        store.mark_tool_execution_running(queued.run_id, call.id)
+
+
+def test_tool_execution_failure_is_a_known_terminal_outcome(runtime_stores) -> None:
+    from forge.models import ToolError, ToolResult
+    from forge.persistence import ToolExecutionStatus
+
+    store, _ = runtime_stores
+    queued = make_state()
+    store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    store.save_run(running, expected_revision=0)
+    call = make_tool_call()
+    store.prepare_tool_executions(queued.run_id, [call])
+    store.mark_tool_execution_running(queued.run_id, call.id)
+    result = ToolResult(
+        tool_call_id=call.id,
+        name=call.name,
+        error=ToolError(code="tool_execution_failed", message="执行失败"),
+    )
+
+    record = store.finish_tool_execution(queued.run_id, result)
+
+    assert record.status == ToolExecutionStatus.FAILED
+    assert record.result == result
+
+
+def test_runtime_store_migrates_existing_version_one_database(tmp_path) -> None:
+    database = tmp_path / "legacy-v1.db"
+    event_store = SQLiteEventStore(database)
+    SQLiteRuntimeStore(event_store)
+    event_store.close()
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE tool_executions")
+        connection.execute("DELETE FROM runtime_store_schema_migrations WHERE version = 2")
+
+    reopened_events = SQLiteEventStore(database)
+    migrated_store = SQLiteRuntimeStore(reopened_events)
+    queued = make_state()
+    migrated_store.create_run(queued)
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    migrated_store.save_run(running, expected_revision=0)
+    call = make_tool_call()
+
+    record = migrated_store.prepare_tool_executions(queued.run_id, [call])[0]
+    assert record.status.value == "prepared"
+    reopened_events.close()

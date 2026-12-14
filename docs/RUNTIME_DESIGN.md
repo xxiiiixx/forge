@@ -373,7 +373,20 @@ result = await runtime.run(state, messages)
 
 `AgentRuntime` 与 `ToolDispatcher` 必须共享同一个 StopController，确保模型请求和工具调用使用同一套运行预算时钟。模型请求和工具执行异常只写入经过脱敏的稳定错误摘要，不把异常原文暴露给模型或用户。
 
-### 4.1 持久化执行模式与当前边界
+### 4.1 工具执行日志与恢复安全边界
+
+RuntimeStore schema v2 新增 `tool_executions`，以 `(run_id, tool_call_id)` 为主键保存原始 ToolCall、执行状态和可选 ToolResult：
+
+- `prepared`：调用已登记，按协议尚未允许进入 handler。
+- `running`：执行权已领取；崩溃后不能推断副作用是否发生。
+- `completed` / `failed`：已保存确定的 ToolResult，可用于恢复对话，不应重新执行。
+- `unknown`：恢复扫描发现遗留 running 记录后转换的状态；必须人工或由工具专属对账逻辑确认，不自动重放。
+
+仓储提供批量登记、条件领取、结果幂等保存、遗留 running 标记 unknown 和按运行查询等接口。领取使用状态条件更新，防止两个 worker 同时领取同一调用。结果保存只允许从 running 进入终态；已保存的相同结果重试幂等，不同结果拒绝覆盖。
+
+**当前边界：** 这一步只交付持久化日志及状态迁移原语，尚未把日志接入 ToolDispatcher / AgentRuntime 执行路径。只有在后续接线完成后，才能保证 handler 前必有 running 记录。即便如此，外部系统副作用与 SQLite 事务也无法天然组成一个原子事务；running 崩溃仍须视为 unknown，不能宣称 exactly-once。工具若需要自动重试，必须另外提供幂等键或可查询的外部执行凭据。
+
+### 4.2 持久化执行模式与当前边界
 
 向 `AgentRuntime` 注入 `SQLiteRuntimeStore` 后，执行循环会复用仓储的 `commit_run_update`，在单个 SQLite 事务中提交运行状态、会话消息、RuntimeEvent 和 Outbox：
 

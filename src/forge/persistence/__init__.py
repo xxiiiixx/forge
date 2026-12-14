@@ -13,6 +13,7 @@ from forge.persistence.event_store import (
     SQLiteEventStore,
     UnsupportedSchemaVersionError,
 )
+from forge.persistence.tool_execution import StoredToolExecution, ToolExecutionStatus
 from forge.persistence.runtime_store import (
     MessageConflictError,
     MessageSequenceConflictError,
@@ -21,6 +22,7 @@ from forge.persistence.runtime_store import (
     RuntimeStoreError,
     SQLiteRuntimeStore,
     StoredMessage,
+    ToolExecutionConflictError,
 )
 
 __all__ = [
@@ -41,5 +43,8 @@ __all__ = [
     "SQLiteEventStore",
     "SQLiteRuntimeStore",
     "StoredMessage",
+    "StoredToolExecution",
+    "ToolExecutionConflictError",
+    "ToolExecutionStatus",
     "UnsupportedSchemaVersionError",
 ]

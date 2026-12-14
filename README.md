@@ -31,7 +31,7 @@
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
 - 工作区登记、路径边界检查和完整的 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
-- running 任务检查点协调、未完成工具调用对账和进程重启后的安全恢复。
+- 工具执行日志已建立独立 SQLite 表，支持 prepared / running / completed / failed / unknown 状态及幂等结果保存；尚未接入 ToolDispatcher，也未提供自动恢复协调器。
 - SSE 事件流、断线续传和本地 API 身份认证。
 - FastAPI 服务、React + TypeScript Web 应用。
 - 上下文构建、压缩和效果评测。

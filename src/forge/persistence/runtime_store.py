@@ -9,8 +9,12 @@ from pydantic import Field
 
 from forge.base import ImmutableModel
 from forge.events import RuntimeEvent
-from forge.models import Message, RunState, RunStatus
+from forge.models import Message, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
+from forge.persistence.tool_execution import (
+    StoredToolExecution,
+    ToolExecutionStatus,
+)
 
 
 class RuntimeStoreError(RuntimeError):
@@ -27,6 +31,10 @@ class RunConflictError(RuntimeStoreError):
 
 class MessageConflictError(RuntimeStoreError):
     """同一消息 ID 对应不同内容或不同运行归属。"""
+
+
+class ToolExecutionConflictError(RuntimeStoreError):
+    """工具执行记录发生状态或内容冲突。"""
 
 
 class MessageSequenceConflictError(RuntimeStoreError):
@@ -51,7 +59,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 1
+    _SCHEMA_VERSION = 2
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -130,7 +138,38 @@ class SQLiteRuntimeStore:
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (?, ?)
                     """,
-                    (self._SCHEMA_VERSION, datetime.now(UTC).isoformat()),
+                    (1, datetime.now(UTC).isoformat()),
+                )
+
+            if current_version < 2:
+                connection.execute(
+                    """
+                    CREATE TABLE tool_executions (
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (run_id, tool_call_id),
+                        FOREIGN KEY (run_id)
+                            REFERENCES runtime_runs (run_id)
+                            ON DELETE RESTRICT
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_tool_executions_status
+                    ON tool_executions (run_id, status)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (?, ?)
+                    """,
+                    (2, datetime.now(UTC).isoformat()),
                 )
 
     def create_run(self, state: RunState) -> RunState:
@@ -382,6 +421,223 @@ class SQLiteRuntimeStore:
             )
 
             return committed_state, stored_messages, stored_events
+
+
+    def prepare_tool_executions(
+        self,
+        run_id: UUID,
+        tool_calls: Iterable[ToolCall],
+    ) -> tuple[StoredToolExecution, ...]:
+        """在任何处理函数执行前，持久化一批 prepared 工具调用。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        calls = tuple(tool_calls)
+        if any(not isinstance(call, ToolCall) for call in calls):
+            raise TypeError("tool_calls 中的每一项都必须是 ToolCall")
+        ids = [call.id for call in calls]
+        if len(ids) != len(set(ids)):
+            raise ValueError("同一批工具调用不能包含重复 ID")
+        if not calls:
+            return ()
+
+        now = datetime.now(UTC)
+        with self._event_store.transaction() as connection:
+            run = connection.execute(
+                "SELECT status FROM runtime_runs WHERE run_id = ?",
+                (str(run_id),),
+            ).fetchone()
+            if run is None:
+                raise RunNotFoundError(f"run_id={run_id} 不存在")
+            if run["status"] != RunStatus.RUNNING.value:
+                raise RunConflictError("只有 running 状态的任务才能准备工具执行")
+
+            records: list[StoredToolExecution] = []
+            for call in calls:
+                row = connection.execute(
+                    """
+                    SELECT payload_json FROM tool_executions
+                    WHERE run_id = ? AND tool_call_id = ?
+                    """,
+                    (str(run_id), str(call.id)),
+                ).fetchone()
+                if row is not None:
+                    existing = StoredToolExecution.model_validate_json(row["payload_json"])
+                    if existing.tool_call != call:
+                        raise ToolExecutionConflictError("相同 ToolCall ID 对应不同调用内容")
+                    records.append(existing)
+                    continue
+
+                record = StoredToolExecution(
+                    run_id=run_id,
+                    tool_call=call,
+                    status=ToolExecutionStatus.PREPARED,
+                    created_at=now,
+                    updated_at=now,
+                )
+                connection.execute(
+                    """
+                    INSERT INTO tool_executions (
+                        run_id, tool_call_id, status, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(run_id),
+                        str(call.id),
+                        record.status.value,
+                        record.model_dump_json(),
+                        record.created_at.isoformat(),
+                        record.updated_at.isoformat(),
+                    ),
+                )
+                records.append(record)
+        return tuple(records)
+
+    def mark_tool_execution_running(self, run_id: UUID, tool_call_id: UUID) -> StoredToolExecution:
+        """通过条件更新领取 prepared 调用；running 不能被另一个 worker 重领。"""
+        record = self._get_tool_execution(run_id, tool_call_id)
+        if record is None:
+            raise ToolExecutionConflictError("工具执行记录不存在")
+        if record.status != ToolExecutionStatus.PREPARED:
+            raise ToolExecutionConflictError(
+                f"只有 prepared 调用能启动，当前状态为 {record.status.value}"
+            )
+        updated = record.model_copy(
+            update={"status": ToolExecutionStatus.RUNNING, "updated_at": datetime.now(UTC)}
+        )
+        with self._event_store.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE tool_executions
+                SET status = ?, payload_json = ?, updated_at = ?
+                WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                """,
+                (
+                    updated.status.value,
+                    updated.model_dump_json(),
+                    updated.updated_at.isoformat(),
+                    str(run_id),
+                    str(tool_call_id),
+                    ToolExecutionStatus.PREPARED.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ToolExecutionConflictError("工具执行记录已被其他 worker 领取")
+        return updated
+
+    def finish_tool_execution(self, run_id: UUID, result: ToolResult) -> StoredToolExecution:
+        """保存已知的工具最终结果；相同结果重试幂等，不同结果拒绝覆盖。"""
+        if not isinstance(result, ToolResult):
+            raise TypeError("result 必须是 ToolResult 实例")
+        record = self._get_tool_execution(run_id, result.tool_call_id)
+        if record is None:
+            raise ToolExecutionConflictError("工具执行记录不存在")
+        if result.name != record.tool_call.name:
+            raise ToolExecutionConflictError("工具结果名称与原始调用不一致")
+        target = (
+            ToolExecutionStatus.FAILED
+            if result.error is not None
+            else ToolExecutionStatus.COMPLETED
+        )
+        if record.status in {ToolExecutionStatus.COMPLETED, ToolExecutionStatus.FAILED}:
+            if record.result == result:
+                return record
+            raise ToolExecutionConflictError("工具执行已结束，拒绝覆盖不同结果")
+        if record.status != ToolExecutionStatus.RUNNING:
+            raise ToolExecutionConflictError(
+                f"只有 running 调用能保存结果，当前状态为 {record.status.value}"
+            )
+        updated = record.model_copy(
+            update={"status": target, "result": result, "updated_at": datetime.now(UTC)}
+        )
+        with self._event_store.transaction() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE tool_executions
+                SET status = ?, payload_json = ?, updated_at = ?
+                WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                """,
+                (
+                    updated.status.value,
+                    updated.model_dump_json(),
+                    updated.updated_at.isoformat(),
+                    str(run_id),
+                    str(result.tool_call_id),
+                    ToolExecutionStatus.RUNNING.value,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise ToolExecutionConflictError("工具执行状态已被其他 worker 修改")
+        return updated
+
+    def mark_running_tool_executions_unknown(self, run_id: UUID) -> tuple[StoredToolExecution, ...]:
+        """恢复扫描时将遗留 running 调用标为 unknown，绝不自动重放。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json FROM tool_executions
+                WHERE run_id = ? AND status = ?
+                ORDER BY created_at, tool_call_id
+                """,
+                (str(run_id), ToolExecutionStatus.RUNNING.value),
+            ).fetchall()
+            updated_records: list[StoredToolExecution] = []
+            now = datetime.now(UTC)
+            for row in rows:
+                record = StoredToolExecution.model_validate_json(row["payload_json"])
+                updated = record.model_copy(
+                    update={"status": ToolExecutionStatus.UNKNOWN, "updated_at": now}
+                )
+                connection.execute(
+                    """
+                    UPDATE tool_executions
+                    SET status = ?, payload_json = ?, updated_at = ?
+                    WHERE run_id = ? AND tool_call_id = ? AND status = ?
+                    """,
+                    (
+                        updated.status.value,
+                        updated.model_dump_json(),
+                        now.isoformat(),
+                        str(run_id),
+                        str(record.tool_call.id),
+                        ToolExecutionStatus.RUNNING.value,
+                    ),
+                )
+                updated_records.append(updated)
+        return tuple(updated_records)
+
+    def list_tool_executions(self, run_id: UUID) -> tuple[StoredToolExecution, ...]:
+        """按创建顺序列出运行任务的工具执行记录。"""
+        if not isinstance(run_id, UUID):
+            raise TypeError("run_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT payload_json FROM tool_executions
+                WHERE run_id = ?
+                ORDER BY created_at, tool_call_id
+                """,
+                (str(run_id),),
+            ).fetchall()
+        return tuple(StoredToolExecution.model_validate_json(row["payload_json"]) for row in rows)
+
+    def _get_tool_execution(
+        self,
+        run_id: UUID,
+        tool_call_id: UUID,
+    ) -> StoredToolExecution | None:
+        if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
+            raise TypeError("run_id 和 tool_call_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT payload_json FROM tool_executions
+                WHERE run_id = ? AND tool_call_id = ?
+                """,
+                (str(run_id), str(tool_call_id)),
+            ).fetchone()
+        return StoredToolExecution.model_validate_json(row["payload_json"]) if row else None
 
     @staticmethod
     def _insert_run(connection: sqlite3.Connection, state: RunState) -> None:
