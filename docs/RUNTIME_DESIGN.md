@@ -20,7 +20,7 @@
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
 | 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现第一版 | `src/forge/runtime/recovery_planner.py`；纯校验消息、工具调用关联、结果消息和预算，生成恢复动作，不执行恢复 |
-| 检查点协调与进程重启恢复 | 部分实现 | Planner 已提供决策；尚无 interrupted 扫描、状态迁移、执行恢复和人工对账工作流 |
+| 检查点协调与进程重启恢复 | 部分实现 | RecoveryPlanner 已核对快照与预算，RecoveryCoordinator 已安全重新入队；工具重放尚未接入 AgentRuntime |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
 
 当前测试替身是 `tests/conftest.py` 中的 `ScriptedModelAdapter`，只用于确定性测试，不代表已经接入真实模型供应商。集成测试和端到端测试目录目前仍为空。
@@ -111,7 +111,9 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 2. **工具调用已对账：** 对每个未完成调用确认它尚未开始、已经完成且结果已持久化，或由工具实现者显式声明 `replay_safe`。结果未知且没有安全重放承诺的调用不得自动重放。
 3. **预算仍有效：** 重新计算已消耗步骤、Token、工具调用及运行时长，确认剩余预算足够继续执行。
 
-三项检查全部通过后，`resume()` 才能将任务转为 `queued`，由正常调度器重新启动；任一检查失败时保持中断状态，或由恢复协调器记录失败原因后转为 `failed`。恢复过程不直接将状态改成 `running`。
+三项检查全部通过后，RecoveryCoordinator.resume() 才能将任务转为 queued，由正常调度器重新启动；任一检查失败时保持中断状态，不得提前修改运行状态。恢复过程不直接将状态改成 running。
+
+当前 RecoveryPlanner 已实现工具调用、参数摘要、结果消息和预算核对；RecoveryCoordinator 负责读取 SQLite 快照、提供 message_cursor 以内的完整会话历史校验，并在同一事务中提交 interrupted -> queued 状态变化和 RUN_STATUS_CHANGED 事件。当前仓储尚无检查点读取能力，因此非零 checkpoint_seq 会阻止自动恢复。恢复协调器只负责安全重新入队，不直接执行或重放工具；待执行的恢复动作仍需由 AgentRuntime 消费。
 
 第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
 
@@ -403,7 +405,7 @@ result = await runtime.run(state, messages)
 - 持久化模式当前只接受 queued 状态。重复提交已完成或已启动的旧 queued 快照会被 revision / 状态冲突拒绝，避免静默重复执行。
 - 只把本次运行最新的 user 消息作为新输入写入会话仓储；更早的调用方上下文只参与模型请求，不会被重复归属到本次运行。
 
-当前已实现 RecoveryPlanner 的快照校验与动作建议，但尚未实现 running / interrupted 任务扫描、恢复协调器、状态迁移、实际工具重放、人工对账工作流、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。后续协调器只能执行 Planner 验证通过的 prepared 调用，以及明确声明 replay_safe 的 executing 调用；其他 executing 调用必须进入人工对账。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
+当前已实现 RecoveryPlanner 的快照校验与动作建议，以及 RecoveryCoordinator 的安全重新入队；尚未实现 AgentRuntime 对恢复计划的消费、工具自动重放、人工对账工作流、SSE 事件发布和 API。发生进程中断后，运行会保留为 interrupted，不会自动重启工具。RecoveryPlanner 只会将 prepared 调用标记为首次执行建议，将明确声明 replay_safe 的 executing 调用标记为重放建议；其他 executing 调用必须进入人工对账。已完成调用复用持久化结果，不应再次执行。即使工具处理函数已经返回，只要结果事务尚未提交，记录仍为 executing。系统不宣称任意外部副作用具有 exactly-once 语义。若数据库提交失败，异常会向调用方传播，AgentRuntime 不会返回一个声称已持久化成功的结果。
 
 ToolDispatcher 的授权策略仍只支持 allow/deny；require_approval、暂停与恢复由后续 PermissionEngine 和会话协调器实现。上下文压缩、流式生成和运行中外部取消 API 暂不实现。
 
@@ -631,7 +633,7 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 
 不得盲目重试提交代码或产生外部副作用等非幂等操作。
 
-## 11. 取消与恢复（RecoveryPlanner 已实现；恢复协调器尚未实现）
+## 11. 取消与恢复（RecoveryPlanner 与 RecoveryCoordinator 已实现第一阶段）
 
 - 用户取消必须成为持久化的状态变化。运行中的任务先进入 `cancelling`，再终止子进程或容器，最后进入 `cancelled`；取消后不得调度新工具。
 - 排队中、等待审批或等待用户输入的任务可以直接进入 `cancelled`；终态不可逆。
@@ -639,7 +641,7 @@ StopController 在模型请求和工具调度的边界执行同步预检，不�
 - 进程异常退出且持久化状态为 `running` 时，将任务标记为 `interrupted`；不要把它误记为 `failed`。`queued` 保持排队，`waiting_for_approval` 和 `waiting_for_input` 保持等待状态。
 - 如果进程在 `cancelling` 阶段退出，保留该状态；恢复 worker 只继续终止和清理流程，完成后转为 `cancelled`，绝不能重新调度任务。
 - `RecoveryPlanner` 已提供纯恢复决策：校验消息与工具记录关联、参数摘要、结果消息、运行计数和可验证预算，并区分 `execute`、`replay`、`reuse_result` 与 `manual_review`；Planner 不执行任何副作用。
-- 后续 RecoveryCoordinator 必须读取完整快照、调用 Planner，并仅在 `ResumeValidation` 全部通过后调用 `RunState.resume()`，将任务重新放入 `queued`。
+- RecoveryCoordinator 已读取完整快照、调用 Planner，并仅在 ResumeValidation 全部通过后调用 RunState.resume()，再以 revision CAS 将任务和 RUN_STATUS_CHANGED 事件原子提交。它只负责重新入队，不执行工具。
 - 如果某个修改类工具的执行结果未知，不得自动重放该操作；无法安全消除不确定性时，保持中断并要求人工处理，或记录明确的恢复失败。
 - 审批决定必须绑定到具体工具调用及参数哈希；参数发生变化后，之前的审批立即失效。
 - 对状态和进度的并发写入必须使用 revision compare-and-swap；冲突时重新加载状态，不得最后写入者覆盖。

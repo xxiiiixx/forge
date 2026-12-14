@@ -55,8 +55,8 @@
 - [x] 持久化模式逐个执行并提交工具结果，避免同批后续工具中断时丢失前序已知结果。
 - [x] 为工具增加显式 replay_safe 声明，默认禁止结果未知时自动重放。
 - [x] 实现纯 RecoveryPlanner：验证消息游标、assistant 工具调用、参数 SHA-256、结果消息、运行计数及可验证预算，并输出 execute / replay / reuse_result / manual_review 决策。
-- [ ] 实现 RecoveryCoordinator：扫描 interrupted 任务、读取完整快照、执行安全对账并通过 RunState.resume() 重新入队。
-- [ ] 为 replay_safe 工具提供受控重放入口；为未知且不可重放的工具提供人工对账流程。
+- [x] 实现 RecoveryCoordinator：读取 SQLite 运行快照、验证完整会话历史，并通过 revision CAS 将安全的 interrupted 任务重新入队。
+- [ ] 将恢复计划接入 AgentRuntime，执行 prepared / replay_safe 调用并复用已持久化结果；为未知且不可重放的工具提供人工对账流程。
 - [ ] 增加模拟进程崩溃的恢复集成测试，覆盖工具执行前、执行中、结果提交后和最终回答提交边界。
 - [x] EventStore 与 Outbox 的事务性写入、租约领取、失败重试和至少一次发布原语。
 - [x] RuntimeEvent 按 run sequence 持久化，并支持按游标读取。
@@ -64,7 +64,7 @@
 - [ ] FastAPI 项目、会话和运行任务接口。
 - [ ] 本地 API 身份认证、Host/Origin 校验和来源限制。
 
-**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化 queued 任务的执行过程、工具调用阶段和终态；RecoveryPlanner 已实现纯快照校验与动作决策，但恢复协调器、实际重放、人工对账、审批协调、SSE 与 API 尚未实现。
+**阶段验收标准：** 用户可以创建、观察、审批和恢复运行任务；即使 API 进程重启，也能从持久化状态中安全恢复。当前 AgentRuntime 已能持久化 queued 任务的执行过程、工具调用阶段和终态；RecoveryPlanner 与 RecoveryCoordinator 已实现快照校验和安全重新入队，但 AgentRuntime 对恢复动作的实际执行、人工对账、审批协调、SSE 与 API 尚未实现。
 
 ## 阶段 4：Web 应用
 
