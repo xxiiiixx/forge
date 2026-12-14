@@ -16,11 +16,11 @@ from forge.events import (
     RunInterruptedData,
     RuntimeEvent,
     RuntimeEventType,
-    ToolCallCompletedData,
-    ToolCallFailedData,
     ToolApprovalOutcome,
     ToolApprovalRequiredData,
     ToolApprovalResolvedData,
+    ToolCallCompletedData,
+    ToolCallFailedData,
     ToolCallReconciledData,
     ToolCallReconciliationOutcome,
     ToolCallStartedData,
@@ -28,7 +28,7 @@ from forge.events import (
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.security.permissions import PermissionRequestBinding
-from forge.validation import normalize_utc_timestamp
+from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
 
 class RuntimeStoreError(RuntimeError):
@@ -374,9 +374,7 @@ class ToolApprovalResolutionDraft(ImmutableModel):
     @classmethod
     def validate_reviewer_id(cls, value: str) -> str:
         """审批人标识必须是规范化的非空文本。"""
-        if not value or value != value.strip():
-            raise ValueError("reviewer_id 不能为空或包含首尾空白")
-        return value
+        return validate_trimmed_name(value, "reviewer_id")
 
     @field_validator("resolved_at")
     @classmethod
@@ -1900,6 +1898,7 @@ class SQLiteRuntimeStore:
         previous_state: RunState,
         state: RunState,
         drafts: tuple[ToolApprovalResolutionDraft, ...],
+        event_data_by_id: Mapping[UUID, ToolApprovalResolvedData],
     ) -> None:
         """将审批请求改为一次性 approved/rejected 决策，并核对状态迁移。"""
         removed_call_ids = set(previous_state.pending_approvals) - set(state.pending_approvals)
@@ -1918,6 +1917,13 @@ class SQLiteRuntimeStore:
             if approval.status != ToolApprovalStatus.PENDING:
                 raise ToolApprovalConflictError("审批请求已经处理，不能重复决策")
             tool_call_id = approval.binding.tool_call_id
+            event_data = event_data_by_id[draft.approval_id]
+            if (
+                event_data.tool_call_id != tool_call_id
+                or event_data.policy_id != approval.binding.policy_id
+                or event_data.policy_version != approval.binding.policy_version
+            ):
+                raise ToolApprovalConflictError("审批决策事件与原始审批绑定不一致")
             if tool_call_id not in previous_state.pending_approvals:
                 raise ToolApprovalConflictError("审批请求不属于运行当前待审批列表")
             if tool_call_id in state.pending_approvals:
@@ -2194,14 +2200,14 @@ class SQLiteRuntimeStore:
                 raise ValueError("事件必须属于正在提交的 run_id 和 session_id")
             if event.state_revision is not None and event.state_revision != state.revision:
                 raise ValueError("事件 state_revision 必须与本次提交的 RunState revision 一致")
-        approval_required_event_ids = {
-            event.data.approval_id
+        approval_required_events = {
+            event.data.approval_id: event.data
             for event in event_items
             if event.type == RuntimeEventType.TOOL_APPROVAL_REQUIRED
             and isinstance(event.data, ToolApprovalRequiredData)
         }
-        approval_resolved_event_ids = {
-            event.data.approval_id
+        approval_resolved_events = {
+            event.data.approval_id: event.data
             for event in event_items
             if event.type == RuntimeEventType.TOOL_APPROVAL_RESOLVED
             and isinstance(event.data, ToolApprovalResolvedData)
@@ -2244,10 +2250,30 @@ class SQLiteRuntimeStore:
             raise ValueError("同一批工具调用记录不能包含重复 ToolCall ID")
         if set(draft_ids) & set(result_ids):
             raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
-        if approval_required_event_ids != set(approval_ids):
+        if (
+            len(approval_required_events) != len(approval_items)
+            or set(approval_required_events) != set(approval_ids)
+        ):
             raise ToolApprovalConflictError("审批请求草稿必须与 tool.approval_required 事件一一对应")
-        if approval_resolved_event_ids != set(resolution_ids):
+        if (
+            len(approval_resolved_events) != len(approval_resolution_items)
+            or set(approval_resolved_events) != set(resolution_ids)
+        ):
             raise ToolApprovalConflictError("审批决策草稿必须与 tool.approval_resolved 事件一一对应")
+        for draft in approval_items:
+            event_data = approval_required_events[draft.approval_id]
+            if (
+                event_data.tool_call_id != draft.binding.tool_call_id
+                or event_data.name != draft.binding.tool_name
+            ):
+                raise ToolApprovalConflictError("审批请求事件必须与审批绑定的工具调用一致")
+        for draft in approval_resolution_items:
+            event_data = approval_resolved_events[draft.approval_id]
+            if (
+                event_data.outcome != draft.outcome
+                or event_data.reviewer_id != draft.reviewer_id
+            ):
+                raise ToolApprovalConflictError("审批决策事件必须与持久化决策一致")
 
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
@@ -2302,6 +2328,7 @@ class SQLiteRuntimeStore:
                 previous_state,
                 state,
                 approval_resolution_items,
+                approval_resolved_events,
             )
             self._complete_tool_invocations_in_transaction(
                 connection,
