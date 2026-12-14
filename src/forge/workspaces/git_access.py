@@ -7,8 +7,8 @@ import shutil
 import stat
 import subprocess
 import threading
-from contextlib import contextmanager
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -256,10 +256,10 @@ class WorkspaceGitInspector:
         if not parts:
             return True
         if any(
-            WorkspaceCodeSearcher._is_ignored_directory(part) for part in parts[:-1]
+            WorkspaceCodeSearcher._is_ignored_directory(part) for part in parts
         ):
             return True
-        return WorkspaceCodeSearcher._is_ignored_file(parts[-1])
+        return any(WorkspaceCodeSearcher._is_ignored_file(part) for part in parts)
 
     @classmethod
     def _sensitive_pathspec_exclusions(cls) -> list[str]:
@@ -267,6 +267,8 @@ class WorkspaceGitInspector:
         patterns = [
             ".env",
             "**/.env",
+            ".env/**",
+            "**/.env/**",
             ".env.*",
             "**/.env.*",
         ]
