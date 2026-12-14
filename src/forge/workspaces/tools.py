@@ -576,7 +576,7 @@ def create_workspace_git_handlers(
 def create_workspace_review_handlers(
     reviewer: WorkspaceChangeReviewer,
 ) -> Mapping[str, ToolHandler]:
-    """为 ToolDispatcher 创建变更审查和快照验证只读工具。"""
+    """创建不写账本的直接审查处理函数；生产运行应使用持久化账本工厂。"""
     import asyncio
 
     if not isinstance(reviewer, WorkspaceChangeReviewer):
