@@ -18,9 +18,9 @@
 | SQLiteRuntimeStore | 已实现并已接入 | `src/forge/persistence/runtime_store.py`；包含工具调用日志、Worker/Run 双层租约、心跳续租、fencing 与失联任务回收 |
 | 上下文构建与压缩 | 未实现 | `context/` 目前只有包占位文件 |
 | PermissionEngine / 审批协调 | 未实现 | 当前只有默认拒绝的 allow/deny 回调 |
-| 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / succeeded / failed、参数摘要和 replay_safe 策略 |
+| 工具调用执行日志 | 已实现 | `tool_invocations` 表按 assistant 消息顺序和 call_index 记录 prepared / executing / not_executed / succeeded / failed、参数摘要和 replay_safe 策略 |
 | RecoveryPlanner | 已实现 | `src/forge/runtime/recovery_planner.py`；校验消息、工具调用、结果和预算，生成 execute / replay / reuse_result / manual_review 动作 |
-| RecoveryCoordinator | 已实现 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并支持接管此前已恢复的 queued 任务 |
+| RecoveryCoordinator | 已实现第一版 | `src/forge/runtime/recovery_coordinator.py`；安全重新入队，并提供默认拒绝、可注入授权策略的工具结果人工对账入口 |
 | AgentRuntime 恢复执行 | 已实现第一版 | `AgentRuntime.resume()` 重建会话历史、执行 prepared、重放 replay_safe、复用已提交结果；非安全重放保持中断并阻止自动执行 |
 | WorkerLeaseReaper | 已实现第一版 | `src/forge/runtime/worker.py`；周期扫描 Worker/Run 租约，将失联 running 任务原子标记为 interrupted |
 | SSE 发布与断线续传 | 未实现 | 事件可持久化和按游标读取，尚无 SSE 服务 |
@@ -116,6 +116,14 @@ RunPlan 由目标和有序步骤组成。步骤状态为 `pending`、`in_progres
 三项检查全部通过后，RecoveryCoordinator.resume() 才能将任务转为 queued；AgentRuntime.resume() 随后加载完整会话历史，将 queued 原子迁移为 running，并消费恢复动作。若进程在重新入队后、运行时接管前退出，下一次恢复可幂等接管 queued + resume_count 状态，不重复增加恢复次数。任一安全检查失败时，interrupted 状态保持不变。
 
 当前 RecoveryPlanner 已实现工具调用、参数摘要、结果消息和预算核对；RecoveryCoordinator 负责读取 SQLite 快照、提供 message_cursor 以内的完整会话历史校验，并在同一事务中提交 interrupted -> queued 状态变化和 RUN_STATUS_CHANGED 事件。当前仓储尚无检查点读取能力，因此非零 checkpoint_seq 会阻止自动恢复。AgentRuntime.resume() 加载同一游标内的完整会话历史，并按计划顺序处理工具调用：prepared 首次执行、replay_safe executing 安全重放、终态结果复用；manual_review 会阻止重新入队。重放前还会检查当前工具注册表仍将该工具标记为 replay_safe。
+
+对于结果未知且不可安全重放的工具调用，RecoveryCoordinator.reconcile_tool_call() 提供第一版人工对账入口：
+
+- 只接受已处于 interrupted 的运行，以及租约已失效的 executing 且 `replay_safe=False` 调用；仍持有有效租约的 Worker 不会与人工操作并行。
+- 调用方必须注入 `reconciliation_authorizer`；未配置授权策略时默认拒绝。宿主应用必须把 reviewer_id 绑定到已认证操作者，不能信任用户自行填写的身份。
+- `confirmed_not_executed` 将调用标记为 `not_executed`，保留开始/核对时间与审计事件；恢复计划随后允许首次执行。
+- `confirmed_succeeded` / `confirmed_failed` 必须提供与原始 ToolCall 匹配的 ToolResult；工具结果消息、调用终态、RunState 计数、审计事件和 Outbox 在同一事务中提交，恢复时复用结果而不再次执行工具。
+- `TOOL_CALL_RECONCILED` 事件记录 reviewer_id、evidence_summary、核对结论及结果消息引用。当前只提供 Runtime 服务与持久化原语，尚无人工对账 UI、API 身份认证或 PermissionEngine。
 
 第一版 `RecoveryPlanner` 已实现为无副作用的纯决策组件。调用方从 `SQLiteRuntimeStore` 读取当前 run 的完整消息和工具调用记录后，将快照传给 `plan(state, messages, tool_invocations)`。Planner 会校验消息归属和游标、assistant 消息与工具调用 ID / 顺序 / 参数 SHA-256、工具结果与 tool 消息、模型轮数及工具调用计数，并重新计算运行时长、模型轮数和已配置 Token 预算。
 
@@ -589,7 +597,7 @@ Outbox Publisher 的工作流程：
 
 #### Worker 租约、心跳与 fencing
 
-RuntimeStore schema version 3 增加 Worker 与运行租约表。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
+RuntimeStore schema version 3 增加 Worker 与运行租约表；schema version 4 重建工具调用表的状态约束，新增人工确认无副作用后的 `not_executed` 状态，并保留原有调用记录。租约时间统一使用 UTC；调用方可注入时钟以进行确定性测试。
 
 - `register_worker` 创建 Worker 租约。相同 worker_id 在租约有效时不能被第二个进程注册；过期后重新注册会轮换 Worker token。
 - `claim_run` 只允许有效 Worker 认领 queued 任务，并为每次认领生成独立 Run token 和递增 generation。已有有效租约时拒绝第二个 Worker。
