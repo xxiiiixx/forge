@@ -1834,6 +1834,12 @@ class SQLiteRuntimeStore:
             raise ToolApprovalConflictError("创建审批请求时运行必须处于 waiting_for_approval")
         previous_pending = set(previous_state.pending_approvals)
         current_pending = set(state.pending_approvals)
+        added_call_ids = current_pending - previous_pending
+        draft_call_ids = {draft.binding.tool_call_id for draft in drafts}
+        if added_call_ids != draft_call_ids:
+            raise ToolApprovalConflictError(
+                "RunState 新增的待审批调用必须与本次创建的审批请求一一对应"
+            )
         for draft in drafts:
             binding = draft.binding
             if binding.run_id != state.run_id:
@@ -2065,6 +2071,23 @@ class SQLiteRuntimeStore:
         )
 
 
+    @staticmethod
+    def _stored_tool_approval(row: sqlite3.Row) -> StoredToolApproval:
+        """将 SQLite 行转换为经过校验的不可变审批记录。"""
+        return StoredToolApproval(
+            approval_id=UUID(row["approval_id"]),
+            binding=PermissionRequestBinding.model_validate_json(row["binding_json"]),
+            status=ToolApprovalStatus(row["status"]),
+            created_at=datetime.fromisoformat(row["created_at"]),
+            resolved_at=(
+                datetime.fromisoformat(row["resolved_at"])
+                if row["resolved_at"] is not None
+                else None
+            ),
+            reviewer_id=row["reviewer_id"],
+        )
+
+
     def get_message(self, message_id: UUID) -> StoredMessage | None:
         """按全局唯一消息 ID 读取消息及其会话序号。"""
         if not isinstance(message_id, UUID):
@@ -2171,6 +2194,18 @@ class SQLiteRuntimeStore:
                 raise ValueError("事件必须属于正在提交的 run_id 和 session_id")
             if event.state_revision is not None and event.state_revision != state.revision:
                 raise ValueError("事件 state_revision 必须与本次提交的 RunState revision 一致")
+        approval_required_event_ids = {
+            event.data.approval_id
+            for event in event_items
+            if event.type == RuntimeEventType.TOOL_APPROVAL_REQUIRED
+            and isinstance(event.data, ToolApprovalRequiredData)
+        }
+        approval_resolved_event_ids = {
+            event.data.approval_id
+            for event in event_items
+            if event.type == RuntimeEventType.TOOL_APPROVAL_RESOLVED
+            and isinstance(event.data, ToolApprovalResolvedData)
+        }
         if any(not isinstance(item, ToolInvocationDraft) for item in invocation_items):
             raise TypeError("tool_invocations 中的每一项都必须是 ToolInvocationDraft")
         if any(
@@ -2209,6 +2244,10 @@ class SQLiteRuntimeStore:
             raise ValueError("同一批工具调用记录不能包含重复 ToolCall ID")
         if set(draft_ids) & set(result_ids):
             raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
+        if approval_required_event_ids != set(approval_ids):
+            raise ToolApprovalConflictError("审批请求草稿必须与 tool.approval_required 事件一一对应")
+        if approval_resolved_event_ids != set(resolution_ids):
+            raise ToolApprovalConflictError("审批决策草稿必须与 tool.approval_resolved 事件一一对应")
 
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
