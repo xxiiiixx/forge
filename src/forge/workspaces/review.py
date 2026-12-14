@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
 
@@ -121,9 +121,11 @@ class WorkspaceChangeReview(ImmutableModel):
 
     snapshot_sha256 对审查字段进行规范化 JSON 哈希，不包含 reviewed_at；
     因此相同证据会得到相同摘要，且可在后续重新计算以检查证据是否变化。
-    该对象目前是进程内不可变数据模型，不代表已写入持久化审计账本。
+    review_id 用于引用账本记录；它不参与快照摘要，因此同一证据在不同运行中
+    仍会得到相同的 snapshot_sha256。
     """
 
+    review_id: UUID = Field(default_factory=uuid4, description="审查记录唯一标识")
     workspace_id: UUID = Field(description="被审查的已登记工作区")
     branch: str | None = Field(default=None, description="当前分支；分离 HEAD 时为空")
     head_sha: str | None = Field(default=None, description="审查时的 HEAD 提交")
@@ -187,7 +189,10 @@ class WorkspaceChangeReview(ImmutableModel):
         if self.verification_ready != ready:
             raise ValueError("verification_ready 与文件证据完整性不一致")
 
-        payload = self.model_dump(mode="json", exclude={"reviewed_at", "snapshot_sha256"})
+        payload = self.model_dump(
+            mode="json",
+            exclude={"review_id", "reviewed_at", "snapshot_sha256"},
+        )
         expected_digest = _snapshot_digest(payload)
         if not hmac.compare_digest(expected_digest, self.snapshot_sha256):
             raise ValueError("snapshot_sha256 与审查内容不匹配")
@@ -197,6 +202,11 @@ class WorkspaceChangeReview(ImmutableModel):
 class WorkspaceChangeReviewVerification(ImmutableModel):
     """一次审查快照与当前工作区证据的比较结果。"""
 
+    verification_id: UUID = Field(
+        default_factory=uuid4,
+        description="验证记录唯一标识",
+    )
+    review_id: UUID | None = Field(default=None, description="被验证的原始审查记录")
     workspace_id: UUID = Field(description="被验证的已登记工作区")
     expected_snapshot_sha256: str = Field(
         pattern="^[0-9a-f]{64}$",
@@ -362,7 +372,12 @@ class WorkspaceChangeReviewer:
         ):
             raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")
 
-    def review(self, workspace_id: UUID) -> WorkspaceChangeReview:
+    def review(
+        self,
+        workspace_id: UUID,
+        *,
+        review_id: UUID | None = None,
+    ) -> WorkspaceChangeReview:
         """创建不可变快照；文件数量或 Git 输出超限时拒绝生成部分审查。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
@@ -444,6 +459,7 @@ class WorkspaceChangeReviewer:
             }
             return WorkspaceChangeReview(
                 **payload,
+                review_id=review_id or uuid4(),
                 reviewed_at=reviewed_at,
                 snapshot_sha256=_snapshot_digest(payload),
             )
@@ -454,6 +470,8 @@ class WorkspaceChangeReviewer:
         expected_snapshot_sha256: str,
         *,
         original_verification_ready: bool,
+        review_id: UUID | None = None,
+        verification_id: UUID | None = None,
     ) -> WorkspaceChangeReviewVerification:
         """重新生成快照并比较摘要；任一侧证据不完整时 fail closed。"""
         if not isinstance(workspace_id, UUID):
@@ -465,11 +483,18 @@ class WorkspaceChangeReviewer:
             raise ValueError("expected_snapshot_sha256 必须是 64 位十六进制 SHA-256")
         if not isinstance(original_verification_ready, bool):
             raise TypeError("original_verification_ready 必须是布尔值")
+        if review_id is not None and not isinstance(review_id, UUID):
+            raise TypeError("review_id 必须是 UUID")
+        if verification_id is not None and not isinstance(verification_id, UUID):
+            raise TypeError("verification_id 必须是 UUID")
 
+        actual_verification_id = verification_id or uuid4()
         expected = expected_snapshot_sha256.lower()
         checked_at = normalize_utc_timestamp(self._clock(), "checked_at")
         if not original_verification_ready:
             return WorkspaceChangeReviewVerification(
+                verification_id=actual_verification_id,
+                review_id=review_id,
                 workspace_id=workspace_id,
                 expected_snapshot_sha256=expected,
                 actual_snapshot_sha256=None,
@@ -482,6 +507,8 @@ class WorkspaceChangeReviewer:
         current = self.review(workspace_id)
         if not current.verification_ready:
             return WorkspaceChangeReviewVerification(
+                verification_id=actual_verification_id,
+                review_id=review_id,
                 workspace_id=workspace_id,
                 expected_snapshot_sha256=expected,
                 actual_snapshot_sha256=current.snapshot_sha256,
@@ -493,6 +520,8 @@ class WorkspaceChangeReviewer:
 
         matches = hmac.compare_digest(expected, current.snapshot_sha256)
         return WorkspaceChangeReviewVerification(
+            verification_id=actual_verification_id,
+            review_id=review_id,
             workspace_id=workspace_id,
             expected_snapshot_sha256=expected,
             actual_snapshot_sha256=current.snapshot_sha256,
