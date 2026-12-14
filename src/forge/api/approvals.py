@@ -101,7 +101,7 @@ def create_approval_router(
             raise HTTPException(status_code=401, detail="身份认证失败")
 
         store = getattr(request.app.state, "runtime_store", None)
-        if not isinstance(store, SQLiteRuntimeStore):
+        if not callable(getattr(store, "list_tool_approvals", None)):
             raise HTTPException(status_code=503, detail="运行仓储尚未就绪")
         allowed = await _maybe_await(run_authorizer(principal, run_id, store))
         if allowed is not True:
