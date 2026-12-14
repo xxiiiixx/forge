@@ -119,7 +119,7 @@ class WorkspaceChangeFile(ImmutableModel):
 class WorkspaceChangeReview(ImmutableModel):
     """一次不可变的工作区变更审查快照。
 
-    snapshot_sha256 对审查字段进行规范化 JSON 哈希，不包含 reviewed_at；
+    snapshot_sha256 对审查字段进行规范化 JSON 哈希，不包含 review_id 和 reviewed_at；
     因此相同证据会得到相同摘要，且可在后续重新计算以检查证据是否变化。
     review_id 用于引用账本记录；它不参与快照摘要，因此同一证据在不同运行中
     仍会得到相同的 snapshot_sha256。
