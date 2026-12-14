@@ -24,6 +24,7 @@ WORKSPACE_READ_FILE_DEFINITION = ToolDefinition(
             "workspace_id": {
                 "type": "string",
                 "format": "uuid",
+                "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
                 "description": "用户已登记工作区的 UUID",
             },
             "path": {
