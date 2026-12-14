@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from forge.api import ApprovalDecisionRequest, ForgeApiSettings, create_app
+from forge.api.approvals import create_approval_router
 from forge.models import PermissionRequestBinding, RunStatus
 from forge.persistence import StoredToolApproval, ToolApprovalStatus
 
@@ -55,15 +56,9 @@ class FakeRuntime:
         )
 
 
-def get_route(app, path: str):
-    """按实际注册路径查找路由，并在缺失时输出完整路径列表。"""
-    paths = [getattr(item, "path", None) for item in app.routes]
-    route = next(
-        (item for item in app.routes if getattr(item, "path", None) == path),
-        None,
-    )
-    assert route is not None, f"missing route {path!r}; registered paths={paths!r}"
-    return route
+def get_route(router, path: str):
+    """从审批 APIRouter 中查找 endpoint。"""
+    return next(item for item in router.routes if getattr(item, "path", None) == path)
 
 
 def make_request(app, path: str) -> Request:
@@ -106,9 +101,16 @@ def make_approval(run_id) -> StoredToolApproval:
 
 @pytest.mark.asyncio
 async def test_approval_routes_fail_closed_without_host_authentication(tmp_path) -> None:
-    app = create_app(ForgeApiSettings(database_path=tmp_path / "api.db"))
+    settings = ForgeApiSettings(database_path=tmp_path / "api.db")
+    router = create_approval_router(
+        principal_resolver=None,
+        run_authorizer=None,
+        runtime_provider=None,
+    )
+    app = create_app(settings)
     run_id = uuid4()
-    route = get_route(app, "/runs/{run_id}/approvals")
+    route = get_route(router, "/runs/{run_id}/approvals")
+    assert "/runs/{run_id}/approvals" in app.openapi()["paths"]
 
     async with app.router.lifespan_context(app):
         with pytest.raises(HTTPException) as error:
@@ -127,18 +129,23 @@ async def test_list_approvals_requires_authorized_principal_and_returns_safe_sum
     run_id = uuid4()
     approval = make_approval(run_id)
     principals: list[str] = []
+    principal_resolver = lambda request: "user:alice"
+    run_authorizer = lambda principal, requested_run, store: (
+        principals.append(principal) or requested_run == run_id
+    )
+    settings = ForgeApiSettings(database_path=tmp_path / "api.db")
+    router = create_approval_router(
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
+        runtime_provider=None,
+    )
     app = create_app(
-        ForgeApiSettings(database_path=tmp_path / "api.db"),
-        principal_resolver=lambda request: "user:alice",
-        run_authorizer=lambda principal, requested_run, store: (
-            principals.append(principal) or requested_run == run_id
-        ),
+        settings,
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
     )
-    route = next(
-        item
-        for item in app.routes
-        if getattr(item, "path", None) == "/runs/{run_id}/approvals"
-    )
+    route = get_route(router, "/runs/{run_id}/approvals")
+    assert "/runs/{run_id}/approvals" in app.openapi()["paths"]
 
     async with app.router.lifespan_context(app):
         app.state.runtime_store = FakeApprovalStore(run_id, (approval,))
@@ -164,15 +171,25 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
     run_id = uuid4()
     approval_id = uuid4()
     runtime = FakeRuntime(run_id)
-    app = create_app(
-        ForgeApiSettings(database_path=tmp_path / "api.db"),
-        principal_resolver=lambda request: "authenticated:reviewer-7",
-        run_authorizer=lambda principal, requested_run, store: principal.startswith(
-            "authenticated:"
-        ),
-        runtime_provider=lambda principal, requested_run: runtime,
+    principal_resolver = lambda request: "authenticated:reviewer-7"
+    run_authorizer = lambda principal, requested_run, store: principal.startswith(
+        "authenticated:"
     )
-    route = get_route(app, "/runs/{run_id}/approvals/{approval_id}")
+    runtime_provider = lambda principal, requested_run: runtime
+    settings = ForgeApiSettings(database_path=tmp_path / "api.db")
+    router = create_approval_router(
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
+        runtime_provider=runtime_provider,
+    )
+    app = create_app(
+        settings,
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
+        runtime_provider=runtime_provider,
+    )
+    route = get_route(router, "/runs/{run_id}/approvals/{approval_id}")
+    assert "/runs/{run_id}/approvals/{approval_id}" in app.openapi()["paths"]
 
     async with app.router.lifespan_context(app):
         app.state.runtime_store = FakeApprovalStore(run_id)
@@ -195,16 +212,21 @@ async def test_approval_decision_uses_authenticated_principal_not_request_body(t
 @pytest.mark.asyncio
 async def test_approval_routes_hide_runs_denied_by_host_access_policy(tmp_path) -> None:
     run_id = uuid4()
+    principal_resolver = lambda request: "user:alice"
+    run_authorizer = lambda principal, requested_run, store: False
+    settings = ForgeApiSettings(database_path=tmp_path / "api.db")
+    router = create_approval_router(
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
+        runtime_provider=None,
+    )
     app = create_app(
-        ForgeApiSettings(database_path=tmp_path / "api.db"),
-        principal_resolver=lambda request: "user:alice",
-        run_authorizer=lambda principal, requested_run, store: False,
+        settings,
+        principal_resolver=principal_resolver,
+        run_authorizer=run_authorizer,
     )
-    route = next(
-        item
-        for item in app.routes
-        if getattr(item, "path", None) == "/runs/{run_id}/approvals"
-    )
+    route = get_route(router, "/runs/{run_id}/approvals")
+    assert "/runs/{run_id}/approvals" in app.openapi()["paths"]
 
     async with app.router.lifespan_context(app):
         app.state.runtime_store = FakeApprovalStore(run_id)
