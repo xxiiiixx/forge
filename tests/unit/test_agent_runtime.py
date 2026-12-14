@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -994,3 +995,333 @@ async def test_persistent_batch_commits_each_result_before_starting_next_tool(
         RuntimeEventType.TOOL_CALL_STARTED,
         RuntimeEventType.RUN_INTERRUPTED,
     ]
+
+
+def make_approval_engine(
+    tool_name: str,
+    *,
+    version: int = 1,
+    policy_id=None,
+) -> PermissionEngine:
+    """创建需要用户审批的确定性工具权限策略。"""
+    policy_values = {
+        "version": version,
+        "rules": (
+            PermissionRule(
+                tool_name=tool_name,
+                action=PermissionAction.REQUIRE_APPROVAL,
+                reason="该工具调用需要用户审批",
+            ),
+        ),
+    }
+    if policy_id is not None:
+        policy_values["policy_id"] = policy_id
+    return PermissionEngine(PermissionPolicy(**policy_values))
+
+
+@pytest.mark.asyncio
+async def test_persistent_approval_pauses_before_execution_and_resumes_after_approval(
+    persistent_stores,
+) -> None:
+    runtime_store, event_store = persistent_stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    written: list[str] = []
+
+    async def write_file(arguments):
+        written.append(arguments["path"])
+        return "写入完成"
+
+    runtime, adapter, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
+            assistant_response("文件已安全写入"),
+        ],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        handlers={"filesystem.write_file": write_file},
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine("filesystem.write_file"),
+    )
+    state = make_state()
+
+    waiting = await runtime.run(state, [user_message()])
+    approval = runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+    events_before_approval = event_store.list_events(state.run_id)
+
+    assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert waiting.state.pending_approvals == (call.id,)
+    assert written == []
+    assert len(adapter.requests) == 1
+    assert approval is not None
+    assert approval.status == ToolApprovalStatus.PENDING
+    assert approval.consumed_at is None
+    assert RuntimeEventType.TOOL_APPROVAL_REQUIRED in [
+        event.type for event in events_before_approval
+    ]
+    assert RuntimeEventType.TOOL_CALL_STARTED not in [
+        event.type for event in events_before_approval
+    ]
+
+    completed = await runtime.resolve_tool_approval(
+        state.run_id,
+        approval.approval_id,
+        approved=True,
+        reviewer_id="authenticated-user-1",
+    )
+    stored_approval = runtime_store.get_tool_approval(approval.approval_id)
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    events = event_store.list_events(state.run_id)
+
+    assert completed.state.status == RunStatus.COMPLETED
+    assert completed.final_message is not None
+    assert written == ["result.txt"]
+    assert len(adapter.requests) == 2
+    assert stored_approval is not None
+    assert stored_approval.status == ToolApprovalStatus.APPROVED
+    assert stored_approval.reviewer_id == "authenticated-user-1"
+    assert stored_approval.consumed_at is not None
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.SUCCEEDED
+    assert [event.type for event in events] == [
+        RuntimeEventType.RUN_STARTED,
+        RuntimeEventType.TOOL_APPROVAL_REQUIRED,
+        RuntimeEventType.TOOL_APPROVAL_RESOLVED,
+        RuntimeEventType.RUN_STATUS_CHANGED,
+        RuntimeEventType.TOOL_CALL_STARTED,
+        RuntimeEventType.TOOL_CALL_COMPLETED,
+        RuntimeEventType.RUN_COMPLETED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rejected_approval_returns_tool_error_without_running_handler(
+    persistent_stores,
+) -> None:
+    runtime_store, event_store = persistent_stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "blocked.txt"})
+    written: list[str] = []
+
+    async def write_file(arguments):
+        written.append(arguments["path"])
+        return "不应执行"
+
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
+            assistant_response("用户拒绝了操作，我没有执行"),
+        ],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        handlers={"filesystem.write_file": write_file},
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine("filesystem.write_file"),
+    )
+    state = make_state()
+    waiting = await runtime.run(state, [user_message()])
+    approval = runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+    assert approval is not None
+
+    completed = await runtime.resolve_tool_approval(
+        state.run_id,
+        approval.approval_id,
+        approved=False,
+        reviewer_id="authenticated-user-2",
+    )
+    stored_messages = runtime_store.list_messages(state.session_id, run_id=state.run_id)
+    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
+    stored_approval = runtime_store.get_tool_approval(approval.approval_id)
+
+    assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert completed.state.status == RunStatus.COMPLETED
+    assert written == []
+    assert stored_messages[2].message.is_error is True
+    assert "拒绝" in stored_messages[2].message.content
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.FAILED
+    assert invocation.started_at is None
+    assert stored_approval is not None
+    assert stored_approval.status == ToolApprovalStatus.REJECTED
+    assert stored_approval.consumed_at is None
+    assert RuntimeEventType.TOOL_CALL_STARTED not in [
+        event.type for event in event_store.list_events(state.run_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multiple_approvals_hold_the_whole_batch_until_every_decision(
+    persistent_stores,
+) -> None:
+    runtime_store, _ = persistent_stores
+    calls = (
+        ToolCall(name="filesystem.write_file", arguments={"path": "first.txt"}),
+        ToolCall(name="filesystem.write_file", arguments={"path": "second.txt"}),
+    )
+    written: list[str] = []
+
+    async def write_file(arguments):
+        written.append(arguments["path"])
+        return "写入完成"
+
+    runtime, adapter, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=calls),
+            assistant_response("批次已处理"),
+        ],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        handlers={"filesystem.write_file": write_file},
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine("filesystem.write_file"),
+    )
+    state = make_state()
+    waiting = await runtime.run(state, [user_message()])
+    approvals = runtime_store.list_tool_approvals(state.run_id)
+
+    assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert waiting.state.pending_approvals == tuple(call.id for call in calls)
+    assert len(approvals) == 2
+    assert written == []
+    assert len(adapter.requests) == 1
+
+    first_result = await runtime.resolve_tool_approval(
+        state.run_id,
+        approvals[0].approval_id,
+        approved=True,
+        reviewer_id="authenticated-user-1",
+    )
+    assert first_result.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert first_result.state.pending_approvals == (calls[1].id,)
+    assert written == []
+    assert len(adapter.requests) == 1
+
+    # 对同一审批重复提交相同决定是幂等的，不会移除第二个待审批项。
+    repeated = await runtime.resolve_tool_approval(
+        state.run_id,
+        approvals[0].approval_id,
+        approved=True,
+        reviewer_id="authenticated-user-1",
+    )
+    assert repeated.state == first_result.state
+    assert written == []
+
+    completed = await runtime.resolve_tool_approval(
+        state.run_id,
+        approvals[1].approval_id,
+        approved=False,
+        reviewer_id="authenticated-user-2",
+    )
+    assert completed.state.status == RunStatus.COMPLETED
+    assert written == ["first.txt"]
+    assert completed.state.tool_result_count == 2
+    assert len(adapter.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_approval_resolution_rejects_changed_policy_snapshot(
+    persistent_stores,
+) -> None:
+    runtime_store, _ = persistent_stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "result.txt"})
+    policy_id = uuid4()
+    first_engine = make_approval_engine(
+        "filesystem.write_file",
+        version=1,
+        policy_id=policy_id,
+    )
+    runtime, _, _ = build_runtime(
+        [assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,))],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        handlers={"filesystem.write_file": lambda arguments: "写入"},
+        runtime_store=runtime_store,
+        permission_engine=first_engine,
+    )
+    state = make_state()
+    waiting = await runtime.run(state, [user_message()])
+    approval = runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+    assert approval is not None
+
+    changed_runtime, _, _ = build_runtime(
+        [],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine(
+            "filesystem.write_file",
+            version=2,
+            policy_id=policy_id,
+        ),
+    )
+
+    with pytest.raises(ToolApprovalConflictError, match="策略已变化"):
+        await changed_runtime.resolve_tool_approval(
+            state.run_id,
+            approval.approval_id,
+            approved=True,
+            reviewer_id="authenticated-user-3",
+        )
+
+    stored_approval = runtime_store.get_tool_approval(approval.approval_id)
+    stored_state = runtime_store.get_run(state.run_id)
+    assert waiting.state.status == RunStatus.WAITING_FOR_APPROVAL
+    assert stored_approval is not None
+    assert stored_approval.status == ToolApprovalStatus.PENDING
+    assert stored_state == waiting.state
+
+
+def test_memory_runtime_rejects_policies_that_require_persistent_approval() -> None:
+    with pytest.raises(ValueError, match="必须配置 SQLiteRuntimeStore"):
+        build_runtime(
+            [],
+            tools=(make_tool("filesystem.write_file", read_only=False),),
+            permission_engine=make_approval_engine("filesystem.write_file"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_resume_recovers_after_approval_commit_before_worker_claim(
+    persistent_stores,
+    monkeypatch,
+) -> None:
+    runtime_store, _ = persistent_stores
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "recover.txt"})
+    written: list[str] = []
+
+    async def write_file(arguments):
+        written.append(arguments["path"])
+        return "恢复写入"
+
+    runtime, _, _ = build_runtime(
+        [
+            assistant_response(None, finish_reason=FinishReason.TOOL_CALLS, tool_calls=(call,)),
+            assistant_response("恢复完成"),
+        ],
+        tools=(make_tool("filesystem.write_file", read_only=False),),
+        handlers={"filesystem.write_file": write_file},
+        runtime_store=runtime_store,
+        permission_engine=make_approval_engine("filesystem.write_file"),
+    )
+    state = make_state()
+    waiting = await runtime.run(state, [user_message()])
+    approval = runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+    assert approval is not None
+    original_run = runtime.run
+
+    async def fail_before_claim(*args, **kwargs):
+        raise RuntimeError("simulate process exit after approval commit")
+
+    monkeypatch.setattr(runtime, "run", fail_before_claim)
+    with pytest.raises(RuntimeError, match="simulate process exit"):
+        await runtime.resolve_tool_approval(
+            state.run_id,
+            approval.approval_id,
+            approved=True,
+            reviewer_id="authenticated-user-4",
+        )
+    monkeypatch.setattr(runtime, "run", original_run)
+
+    queued = runtime_store.get_run(state.run_id)
+    assert queued is not None
+    assert queued.status == RunStatus.QUEUED
+    assert written == []
+
+    resumed = await runtime.resume(state.run_id)
+
+    assert resumed.state.status == RunStatus.COMPLETED
+    assert written == ["recover.txt"]
+
