@@ -36,6 +36,13 @@ from forge.security import (
     PermissionRule,
 )
 from forge.tools import ToolDefinition, ToolDispatcher, ToolRegistry
+from forge.workspaces import (
+    WORKSPACE_WRITE_FILE,
+    WORKSPACE_WRITE_FILE_DEFINITION,
+    WorkspaceFileWriter,
+    WorkspaceRegistry,
+    create_workspace_write_handlers,
+)
 
 CREATED = datetime(2026, 12, 13, 10, 0, tzinfo=UTC)
 NOW = CREATED + timedelta(seconds=2)
