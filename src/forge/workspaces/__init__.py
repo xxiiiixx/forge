@@ -6,11 +6,6 @@ from forge.workspaces.file_access import (
     WorkspaceFileTooLargeError,
     WorkspaceSpecialFileError,
 )
-from forge.workspaces.tools import (
-    WORKSPACE_READ_FILE,
-    WORKSPACE_READ_FILE_DEFINITION,
-    create_workspace_read_handlers,
-)
 from forge.workspaces.registry import (
     Workspace,
     WorkspaceConflictError,
@@ -23,6 +18,11 @@ from forge.workspaces.registry import (
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
+)
+from forge.workspaces.tools import (
+    WORKSPACE_READ_FILE,
+    WORKSPACE_READ_FILE_DEFINITION,
+    create_workspace_read_handlers,
 )
 
 __all__ = [
