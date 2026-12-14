@@ -121,7 +121,9 @@ def create_workspace_router(
 
     router = APIRouter(tags=["workspaces"])
 
-    async def resolve_registry(request: Request) -> tuple[str, SQLiteRuntimeStore, WorkspaceRegistry]:
+    async def resolve_registry(
+        request: Request,
+    ) -> tuple[str, SQLiteRuntimeStore, WorkspaceRegistry]:
         if principal_resolver is None or registry_provider is None:
             raise HTTPException(
                 status_code=503,
