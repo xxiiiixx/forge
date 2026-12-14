@@ -19,7 +19,7 @@ from forge.workspaces.file_access import (
     WorkspaceFileWriter,
 )
 from forge.workspaces.git_access import WorkspaceGitInspector
-from forge.workspaces.patching import WorkspacePatchApplier
+from forge.workspaces.patching import WorkspacePatchApplier, WorkspacePatchSpec
 from forge.workspaces.review import WorkspaceChangeReviewer
 
 
@@ -208,6 +208,72 @@ WORKSPACE_APPLY_PATCH_DEFINITION = ToolDefinition(
     replay_safe=False,
 )
 
+
+
+WORKSPACE_APPLY_PATCH_SET = "workspace.apply_patch_set"
+
+# 多文件补丁先完成全部校验，再写入 SQLite 恢复日志并逐文件原子发布。
+WORKSPACE_APPLY_PATCH_SET_DEFINITION = ToolDefinition(
+    name=WORKSPACE_APPLY_PATCH_SET,
+    description=(
+        "将 2 到 16 个现有 UTF-8 文件的 Unified Diff 作为一个持久化事务应用到"
+        "已登记且已授权的工作区。先对每个文件调用 workspace.read_file 并设置"
+        "include_metadata=true，逐项提供返回的 sha256。所有文件和补丁上下文会在"
+        "任何写入前完成校验；任一校验失败时不修改文件。"
+        "事务恢复日志会保存在同一 SQLiteRuntimeStore；进程中断后，下次工作区访问"
+        "会继续完成事务。逐文件替换是原子的，但文件系统不提供跨多个文件的瞬时原子可见性。"
+        "如果文件被事务外部修改，系统会停止自动恢复并阻止后续文件访问，避免覆盖未知内容。"
+        "不支持新增、删除、重命名、二进制或文件模式变更。"
+        "这是高影响副作用工具，必须通过宿主权限策略获得明确授权或用户审批。"
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "workspace_id": {
+                "type": "string",
+                "minLength": 36,
+                "maxLength": 36,
+                "pattern": "^[0-9a-fA-F-]{36}$",
+                "description": "用户已登记工作区的 UUID",
+            },
+            "patches": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 4096,
+                            "description": "工作区内现有文件的相对路径",
+                        },
+                        "expected_sha256": {
+                            "type": "string",
+                            "minLength": 64,
+                            "maxLength": 64,
+                            "pattern": "^[0-9a-fA-F]{64}$",
+                            "description": "该文件读取元数据时返回的 SHA-256",
+                        },
+                        "patch": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1_048_576,
+                            "description": "只修改 path 指定文件的 Unified Diff",
+                        },
+                    },
+                    "required": ["path", "expected_sha256", "patch"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["workspace_id", "patches"],
+        "additionalProperties": False,
+    },
+    read_only=False,
+    replay_safe=False,
+)
 
 
 WORKSPACE_GIT_STATUS = "workspace.git_status"
@@ -513,6 +579,41 @@ def create_workspace_patch_handlers(
         return result.model_dump_json()
 
     return {WORKSPACE_APPLY_PATCH: apply_patch}
+
+
+def create_workspace_patch_set_handlers(
+    applier: WorkspacePatchApplier,
+) -> Mapping[str, ToolHandler]:
+    """创建需要显式授权的持久化多文件补丁事务处理函数。"""
+    if not isinstance(applier, WorkspacePatchApplier):
+        raise TypeError("applier 必须是 WorkspacePatchApplier 实例")
+
+    async def apply_patch_set(arguments: Mapping[str, Any]) -> str:
+        """校验事务参数并返回文件摘要，不回传修改后的正文。"""
+        workspace_value = arguments.get("workspace_id")
+        patches_value = arguments.get("patches")
+        if not isinstance(workspace_value, str):
+            raise ValueError("workspace_id 必须是 UUID 文本")
+        if not isinstance(patches_value, list):
+            raise ValueError("patches 必须是数组")
+        try:
+            workspace_id = UUID(workspace_value)
+        except ValueError as error:
+            raise ValueError("workspace_id 必须是有效 UUID") from error
+
+        patches: list[WorkspacePatchSpec] = []
+        for item in patches_value:
+            if not isinstance(item, Mapping):
+                raise ValueError("patches 中的每一项都必须是对象")
+            try:
+                patches.append(WorkspacePatchSpec.model_validate(item))
+            except ValueError as error:
+                raise ValueError("patches 中包含无效的文件补丁参数") from error
+
+        result = applier.apply_unified_diffs(workspace_id, tuple(patches))
+        return result.model_dump_json()
+
+    return {WORKSPACE_APPLY_PATCH_SET: apply_patch_set}
 
 
 def create_workspace_git_handlers(
