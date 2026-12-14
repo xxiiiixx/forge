@@ -18,6 +18,9 @@ from forge.events import (
     RunStatusChangedData,
     RuntimeEventData,
     RuntimeEventType,
+    ToolApprovalOutcome,
+    ToolApprovalRequiredData,
+    ToolApprovalResolvedData,
     ToolCallCompletedData,
     ToolCallFailedData,
     ToolCallStartedData,
@@ -31,6 +34,7 @@ from forge.models import (
     RunState,
     RunStatus,
     ToolCall,
+    ToolError,
     ToolResult,
 )
 from forge.persistence import (
@@ -39,6 +43,10 @@ from forge.persistence import (
     RunNotFoundError,
     RuntimeEventDraft,
     SQLiteRuntimeStore,
+    StoredToolApproval,
+    ToolApprovalDraft,
+    ToolApprovalResolutionDraft,
+    ToolApprovalStatus,
     ToolInvocationDraft,
     ToolInvocationResultDraft,
     ToolInvocationStatus,
@@ -49,6 +57,7 @@ from forge.runtime.model_adapter import ModelAdapter, ModelAdapterError
 from forge.runtime.recovery_coordinator import RecoveryBlockedError, RecoveryCoordinator
 from forge.runtime.recovery_planner import RecoveryActionKind, RecoveryIssue, RecoveryPlan
 from forge.runtime.stop_controller import StopController, StopReason, StopRequested
+from forge.security.permissions import PermissionAction
 from forge.tools.dispatcher import ToolDispatcher
 from forge.validation import normalize_utc_timestamp
 
