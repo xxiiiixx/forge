@@ -8,6 +8,12 @@ from typing import Literal
 from fastapi import FastAPI
 from pydantic import Field
 
+from forge.api.approvals import (
+    AgentRuntimeProvider,
+    PrincipalResolver,
+    RunAccessAuthorizer,
+    create_approval_router,
+)
 from forge.api.settings import ForgeApiSettings
 from forge.base import ImmutableModel
 from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
@@ -20,12 +26,26 @@ class HealthResponse(ImmutableModel):
     status: Literal["ok"] = Field(default="ok", description="应用进程健康状态")
 
 
-def create_app(settings: ForgeApiSettings | None = None) -> FastAPI:
+def create_app(
+    settings: ForgeApiSettings | None = None,
+    *,
+    principal_resolver: PrincipalResolver | None = None,
+    run_authorizer: RunAccessAuthorizer | None = None,
+    runtime_provider: AgentRuntimeProvider | None = None,
+) -> FastAPI:
     """创建 Forge API；数据库连接和后台任务只在 lifespan 中启动。
 
     WorkerLeaseReaper 由应用宿主统一启动和停止。关闭时先通知回收循环退出，
     等待后台 Task 完成后再关闭 EventStore，避免后台任务访问已关闭的数据库。
     """
+    for name, callback in (
+        ("principal_resolver", principal_resolver),
+        ("run_authorizer", run_authorizer),
+        ("runtime_provider", runtime_provider),
+    ):
+        if callback is not None and not callable(callback):
+            raise TypeError(f"{name} 必须可调用或 None")
+
     config = settings or ForgeApiSettings()
     if not isinstance(config, ForgeApiSettings):
         raise TypeError("settings 必须是 ForgeApiSettings 实例或 None")
@@ -73,4 +93,11 @@ def create_app(settings: ForgeApiSettings | None = None) -> FastAPI:
         """报告 API 进程健康状态；不泄露数据库路径或内部配置。"""
         return HealthResponse()
 
+    app.include_router(
+        create_approval_router(
+            principal_resolver=principal_resolver,
+            run_authorizer=run_authorizer,
+            runtime_provider=runtime_provider,
+        )
+    )
     return app
