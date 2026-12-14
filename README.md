@@ -3,7 +3,7 @@
 **Forge 是一个本地优先的通用智能体工作平台，第一阶段专注于软件工程任务。** 项目采用 Python 构建可独立运行的智能体核心，未来提供本地 API 和 Web 工作台。
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
-> RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。 最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
+> RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
 > 当前仍未实现真实模型供应商、内置编程工具、工作区安全边界、完整审批与人工对账工作流、执行沙箱、FastAPI 或 Web 前端。WorkerLeaseReaper 已提供后台循环，但需要未来应用入口负责启动和停止。
 
 ## 项目方向
@@ -96,7 +96,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与心跳实现已通过 PR #22 合并到 main（提交 `808d4ce`）；合并后 GitHub Actions Push #49269978099 验证 `439 passed`，Ruff 与 Python compileall 均通过。后续提交仍以各自对应的 CI 结果为准。
+Worker 租约与心跳（PR #22）及其 CI 时序稳定性修复（PR #23）已合并；最终回答原子提交与崩溃恢复（PR #24）也已合并到 main，提交 `ab27793`。合并后 GitHub Actions Push #49273498108 验证 `441 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
