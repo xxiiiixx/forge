@@ -14,7 +14,6 @@ from forge.persistence import (
     RunLeaseConflictError,
     RunLeaseLostError,
     RuntimeEventDraft,
-    RuntimeStoreError,
     SQLiteEventStore,
     SQLiteRuntimeStore,
     WorkerLeaseConflictError,
