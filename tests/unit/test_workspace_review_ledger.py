@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -24,7 +24,6 @@ from forge.persistence import (
     SQLiteEventStore,
     SQLiteRuntimeStore,
     ToolInvocationDraft,
-    WorkspaceChangeReviewConflictError,
 )
 from forge.runtime import StopController
 from forge.tools import ToolDispatcher, ToolRegistry
@@ -170,7 +169,8 @@ def make_ledger_dispatcher(
     )
 
 
-def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
+@pytest.mark.asyncio
+async def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
     review_ledger_environment,
 ) -> None:
     database, event_store, store, root, workspace, reviewer = review_ledger_environment
@@ -182,14 +182,14 @@ def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
         {"workspace_id": str(workspace.workspace_id)},
     )
 
-    first, = pytest.run(asyncio_dispatch(dispatcher, state, call))
+    first, = await asyncio_dispatch(dispatcher, state, call)
     assert first.error is None
     review_data = json.loads(first.content)
     record = store.get_workspace_change_review(uuid4())
     assert record is None
 
     stored = store.get_workspace_change_review(
-        __import__("uuid").UUID(review_data["review_id"])
+        UUID(review_data["review_id"])
     )
     assert stored is not None
     assert stored.run_id == state.run_id
@@ -198,13 +198,13 @@ def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
     assert stored.snapshot_sha256 == review_data["snapshot_sha256"]
     assert len(store.list_workspace_change_reviews(run_id=state.run_id)) == 1
 
-    replayed, = pytest.run(asyncio_dispatch(dispatcher, state, call))
+    replayed, = await asyncio_dispatch(dispatcher, state, call)
     assert replayed.error is None
     assert replayed.content == first.content
     assert len(store.list_workspace_change_reviews(run_id=state.run_id)) == 1
 
     (root / "README.md").write_text("changed after first review\n", encoding="utf-8")
-    changed_replay, = pytest.run(asyncio_dispatch(dispatcher, state, call))
+    changed_replay, = await asyncio_dispatch(dispatcher, state, call)
     assert changed_replay.error is not None
     assert changed_replay.error.code == "tool_execution_failed"
     assert store.get_workspace_change_review(stored.review_id) == stored
@@ -222,7 +222,8 @@ def test_review_tool_persists_snapshot_and_replay_cannot_overwrite(
             )
 
 
-def test_verification_tool_persists_result_and_replay_is_idempotent(
+@pytest.mark.asyncio
+async def test_verification_tool_persists_result_and_replay_is_idempotent(
     review_ledger_environment,
 ) -> None:
     _database, _event_store, store, root, workspace, reviewer = review_ledger_environment
@@ -232,7 +233,7 @@ def test_verification_tool_persists_result_and_replay_is_idempotent(
         "workspace.review_changes",
         {"workspace_id": str(workspace.workspace_id)},
     )
-    review_result, = pytest.run(asyncio_dispatch(dispatcher, review_state, review_call))
+    review_result, = await asyncio_dispatch(dispatcher, review_state, review_call)
     assert review_result.error is None
     review_data = json.loads(review_result.content)
 
@@ -247,7 +248,7 @@ def test_verification_tool_persists_result_and_replay_is_idempotent(
             "verification_ready": review_data["verification_ready"],
         },
     )
-    first, = pytest.run(asyncio_dispatch(dispatcher, verify_state, verify_call))
+    first, = await asyncio_dispatch(dispatcher, verify_state, verify_call)
     assert first.error is None
     verification_data = json.loads(first.content)
     assert verification_data["review_id"] == review_data["review_id"]
@@ -256,31 +257,32 @@ def test_verification_tool_persists_result_and_replay_is_idempotent(
     assert verification_data["reason"] == "workspace_changed"
 
     verifications = store.list_workspace_change_review_verifications(
-        __import__("uuid").UUID(review_data["review_id"])
+        UUID(review_data["review_id"])
     )
     assert len(verifications) == 1
     assert verifications[0].run_id == verify_state.run_id
     assert verifications[0].tool_call_id == verify_call.id
 
-    replayed, = pytest.run(asyncio_dispatch(dispatcher, verify_state, verify_call))
+    replayed, = await asyncio_dispatch(dispatcher, verify_state, verify_call)
     assert replayed.error is None
     assert replayed.content == first.content
     assert len(
         store.list_workspace_change_review_verifications(
-            __import__("uuid").UUID(review_data["review_id"])
+            UUID(review_data["review_id"])
         )
     ) == 1
 
     (root / "README.md").write_text("changed again after verification\n", encoding="utf-8")
-    changed_replay, = pytest.run(asyncio_dispatch(dispatcher, verify_state, verify_call))
+    changed_replay, = await asyncio_dispatch(dispatcher, verify_state, verify_call)
     assert changed_replay.error is not None
     assert changed_replay.error.code == "tool_execution_failed"
     assert store.list_workspace_change_review_verifications(
-        __import__("uuid").UUID(review_data["review_id"])
+        UUID(review_data["review_id"])
     )[0] == verifications[0]
 
 
-def test_review_ledger_survives_sqlite_reopen(review_ledger_environment) -> None:
+@pytest.mark.asyncio
+async def test_review_ledger_survives_sqlite_reopen(review_ledger_environment) -> None:
     database, event_store, store, root, workspace, reviewer = review_ledger_environment
     (root / "README.md").write_text("persist me\n", encoding="utf-8")
     dispatcher = make_ledger_dispatcher(reviewer, store)
@@ -290,9 +292,9 @@ def test_review_ledger_survives_sqlite_reopen(review_ledger_environment) -> None
         {"workspace_id": str(workspace.workspace_id)},
     )
 
-    result, = pytest.run(asyncio_dispatch(dispatcher, state, call))
+    result, = await asyncio_dispatch(dispatcher, state, call)
     assert result.error is None
-    review_id = __import__("uuid").UUID(json.loads(result.content)["review_id"])
+    review_id = UUID(json.loads(result.content)["review_id"])
 
     event_store.close()
     reopened_event_store = SQLiteEventStore(database)
