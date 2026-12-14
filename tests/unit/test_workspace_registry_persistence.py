@@ -1,6 +1,7 @@
 """SQLite 持久化工作区登记与安全主体隔离测试。"""
 
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -132,6 +133,54 @@ def test_unregister_is_persisted_and_revokes_other_registry_instances(tmp_path) 
         assert replacement.workspace_id != workspace.workspace_id
     finally:
         restored_event_store.close()
+
+
+def test_stale_registry_can_reregister_after_another_instance_unregisters(
+    tmp_path,
+) -> None:
+    database = tmp_path / "workspace-reregister.db"
+    root = tmp_path / "project"
+    root.mkdir()
+
+    first, first_event_store = make_persistent_registry(database, "alice")
+    second, second_event_store = make_persistent_registry(database, "alice")
+    try:
+        original = first.register(root, name="Project")
+        assert second.list() == (original,)
+
+        first.unregister(original.workspace_id)
+        assert second.list() == ()
+
+        replacement = second.register(root, name="Project")
+        assert replacement.workspace_id != original.workspace_id
+        assert second.list() == (replacement,)
+    finally:
+        first_event_store.close()
+        second_event_store.close()
+
+
+def test_workspace_unregistration_rejects_timestamp_before_registration(
+    tmp_path,
+) -> None:
+    event_store = SQLiteEventStore(tmp_path / "workspace-unregister-time.db")
+    runtime_store = SQLiteRuntimeStore(event_store)
+    registry = WorkspaceRegistry(
+        runtime_store=runtime_store,
+        owner_id="alice",
+    )
+    root = tmp_path / "project"
+    root.mkdir()
+    try:
+        workspace = registry.register(root, name="Project")
+        with pytest.raises(ValueError, match="不能早于登记时间"):
+            runtime_store.unregister_workspace_registration(
+                "alice",
+                workspace.workspace_id,
+                at=workspace.registered_at - timedelta(seconds=1),
+            )
+        assert registry.get(workspace.workspace_id) == workspace
+    finally:
+        event_store.close()
 
 
 def test_persistent_registry_preserves_original_path_to_detect_symlink_replacement(
