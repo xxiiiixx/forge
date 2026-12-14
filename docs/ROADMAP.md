@@ -37,7 +37,7 @@
 - [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
 - [x] 实现严格单文件 Unified Diff 补丁应用：要求目标路径、原文件 SHA-256 和逐行上下文完全匹配；拒绝模糊应用、新增/删除/重命名/二进制/模式变更；通过 WorkspaceFileWriter 原子发布，并经 ToolDispatcher 权限策略控制。
 - [x] 为 `workspace.read_file` 增加可选元数据输出，提供补丁应用所需的原文件 SHA-256，同时保持默认纯文本返回兼容。
-- [ ] 多文件补丁事务与工作区持久化登记；按用户/安全主体隔离并恢复 WorkspaceRegistry。
+- [x] 为 WorkspaceRegistry 增加可选 SQLite 持久化：以可信 owner_id 隔离工作区，重启后恢复登记；注销采用软删除并保留历史，旧 Registry 在访问时重新检查活动状态。\n- [ ] 多文件补丁事务。
 - [x] 增加 `workspace.review_changes`：生成不可变内存快照，汇总 Git 状态、暂存/未暂存行数、Git blob OID、工作区文件 SHA-256 和确定性风险标记。
 - [x] 增加 `workspace.verify_changes`：重新审查并比较快照摘要；敏感文件、冲突、submodule、超大或不可安全读取文件均 fail closed。
 - [x] 将变更审查快照写入 SQLiteRuntimeStore schema v6 追加式审计账本，并与 executing 工具调用的 run_id/tool_call_id 关联；验证结果独立追加，更新/删除由 SQLite 触发器拒绝，崩溃重放返回原记录。
@@ -77,7 +77,7 @@
 - [x] 将恢复计划接入 AgentRuntime.resume()：重建完整会话历史，执行 prepared 调用、重放当前仍明确标记为 replay_safe 的 executing 调用，并复用已持久化结果。
 - [x] 允许恢复后的 queued 任务在运行时接管前再次崩溃后幂等接管，不重复增加 resume_count。
 - [x] 增加 SQLite 重启恢复集成测试，覆盖 prepared、replay_safe executing、结果已提交及非安全重放阻断。
-- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）、审批请求账本（schema version 5）和工作区审查/验证账本（schema version 6）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
+- [x] 为 RuntimeStore 增加 Worker/Run 双层租约表（schema version 3）、人工核对状态约束（schema version 4）、审批请求账本（schema version 5）、工作区审查/验证账本（schema version 6）和 owner-scoped 工作区登记（schema version 7）；审批请求/决策与 RunState、RuntimeEvent、Outbox 原子提交，批准凭据在工具执行边界一次性消费。
 - [x] 实现 Worker 注册、心跳续租和 queued 运行认领；过期 Worker token 不能通过迟到心跳复活。
 - [x] 将 RunLease fencing 接入 AgentRuntime 状态提交和工具执行开始边界，阻止失去租约的旧 Worker 继续写入。
 - [x] 实现 WorkerLeaseReaper 后台循环：原子回收心跳过期、Run 租约过期、Worker token 轮换及迁移前无租约的 running 任务。
