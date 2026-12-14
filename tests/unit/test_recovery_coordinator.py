@@ -25,6 +25,7 @@ from forge.models import (
 from forge.persistence import (
     RunConflictError,
     RunNotFoundError,
+    RunLeaseLostError,
     RuntimeEventDraft,
     SQLiteEventStore,
     SQLiteRuntimeStore,
@@ -576,4 +577,115 @@ def test_reconciliation_rolls_back_result_message_state_and_audit_together(
     assert runtime_store.get_tool_invocation(interrupted.run_id, call.id) == invocation_before
     assert runtime_store.list_messages(SESSION_ID, run_id=interrupted.run_id) == messages_before
     assert event_store.list_events(interrupted.run_id) == events_before
+
+def test_reconciliation_rejects_a_still_active_worker_lease(stores) -> None:
+    runtime_store, _ = stores
+    queued = make_state()
+    runtime_store.create_run(queued)
+    worker = runtime_store.register_worker(
+        "active-review-worker",
+        lease_seconds=60,
+        now=STARTED,
+    )
+    lease = runtime_store.claim_run(
+        queued.run_id,
+        worker.worker_id,
+        worker.lease_token,
+        now=STARTED,
+    )
+    running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    user_message = Message(
+        role=MessageRole.USER,
+        content="执行任务",
+        created_at=STARTED,
+    )
+    started_event = RuntimeEventDraft(
+        run_id=queued.run_id,
+        session_id=queued.session_id,
+        type=RuntimeEventType.RUN_STARTED,
+        data=RunStartedData(started_at=running.started_at),
+        created_at=STARTED,
+        state_revision=running.revision,
+    )
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=queued.revision,
+        messages=(user_message,),
+        events=(started_event,),
+        expected_session_sequence=0,
+        lease_token=lease.lease_token,
+        lease_at=STARTED,
+    )
+    call = ToolCall(name="filesystem.write_file", arguments={"path": "active.txt"})
+    assistant_message = Message(
+        role=MessageRole.ASSISTANT,
+        content=None,
+        tool_calls=(call,),
+        created_at=STARTED + timedelta(seconds=1),
+    )
+    response_state = running.record_model_step(
+        None,
+        tool_call_count=1,
+        at=STARTED + timedelta(seconds=1),
+    )
+    invocation_draft = ToolInvocationDraft.from_call(
+        call,
+        assistant_message_id=assistant_message.id,
+        call_index=0,
+        replay_safe=False,
+        created_at=STARTED + timedelta(seconds=1),
+    )
+    response_state, _, _ = runtime_store.commit_run_update(
+        response_state,
+        expected_revision=running.revision,
+        messages=(assistant_message,),
+        tool_invocations=(invocation_draft,),
+        expected_session_sequence=1,
+        lease_token=lease.lease_token,
+        lease_at=STARTED + timedelta(seconds=1),
+    )
+    started_at = STARTED + timedelta(seconds=2)
+    tool_started_event = RuntimeEventDraft(
+        run_id=queued.run_id,
+        session_id=queued.session_id,
+        type=RuntimeEventType.TOOL_CALL_STARTED,
+        data=ToolCallStartedData(tool_call_id=call.id, name=call.name),
+        created_at=started_at,
+        state_revision=response_state.revision,
+    )
+    runtime_store.mark_tool_invocation_started(
+        queued.run_id,
+        call.id,
+        event=tool_started_event,
+        at=started_at,
+        lease_token=lease.lease_token,
+        lease_at=started_at,
+    )
+    interrupted = response_state.transition(RunStatus.INTERRUPTED, at=NOW)
+    runtime_store.save_run(
+        interrupted,
+        expected_revision=response_state.revision,
+        lease_token=lease.lease_token,
+        lease_at=NOW,
+    )
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+        reconciliation_authorizer=(
+            lambda state, invocation, reviewer, outcome, evidence, result: True
+        ),
+    )
+
+    with pytest.raises(RunLeaseLostError, match="需要有效 fencing token"):
+        coordinator.reconcile_tool_call(
+            interrupted.run_id,
+            call.id,
+            outcome=ToolCallReconciliationOutcome.CONFIRMED_NOT_EXECUTED,
+            reviewer_id="operator-active-lease",
+            evidence_summary="不应在 Worker 租约仍有效时进行人工核对",
+        )
+    assert runtime_store.get_run(interrupted.run_id) == interrupted
+    invocation = runtime_store.get_tool_invocation(interrupted.run_id, call.id)
+    assert invocation is not None
+    assert invocation.status == ToolInvocationStatus.EXECUTING
 
