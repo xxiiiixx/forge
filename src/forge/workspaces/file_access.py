@@ -6,14 +6,14 @@ from os import PathLike
 from uuid import UUID
 
 from forge.workspaces.registry import (
+    Workspace,
     WorkspaceError,
     WorkspaceFileNotFoundError,
     WorkspacePathError,
+    WorkspacePathResolver,
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
-    WorkspacePathResolver,
-    Workspace,
 )
 
 
@@ -33,8 +33,9 @@ class WorkspaceFileReader:
     """通过 openat 风格的目录文件描述符读取已登记工作区中的普通文件。
 
     所有路径组件都使用 O_NOFOLLOW 打开，因此本读取器会拒绝符号链接，
-    包括指向工作区内部的符号链接。路径检查和文件打开在同一文件描述符
-    链上完成，不依赖先 resolve 再 open 的有 TOCTOU 窗口的做法。
+    包括指向工作区内部的符号链接。目录文件描述符链避免了先 resolve 再
+    open 的符号链接替换窗口；但可移植的 openat 方式不能阻止攻击者并发
+    重命名已打开目录，因此工作区目录不得由不可信进程同时修改。
     """
 
     _DEFAULT_MAX_READ_BYTES = 1_048_576
@@ -125,18 +126,49 @@ class WorkspaceFileReader:
             directory_fds.append(self._open_root_directory(workspace, directory_flags))
             for component in parts[:-1]:
                 try:
+                    entry = os.stat(
+                        component,
+                        dir_fd=directory_fds[-1],
+                        follow_symlinks=False,
+                    )
+                except FileNotFoundError as error:
+                    raise WorkspaceFileNotFoundError("工作区路径组件不存在") from error
+                except OSError as error:
+                    raise WorkspacePathError("无法检查工作区路径组件") from error
+                if not stat.S_ISDIR(entry.st_mode):
+                    raise WorkspacePathError("工作区路径组件必须是普通目录，不能是符号链接")
+
+                try:
                     next_fd = os.open(
                         component,
                         directory_flags,
                         dir_fd=directory_fds[-1],
                     )
-                except FileNotFoundError as error:
-                    raise WorkspaceFileNotFoundError("工作区路径组件不存在") from error
                 except OSError as error:
                     raise WorkspacePathError(
-                        "工作区路径组件不是安全目录或包含符号链接"
+                        "工作区路径组件无法通过 no-follow 方式打开"
                     ) from error
+                opened_directory = os.fstat(next_fd)
+                if (
+                    opened_directory.st_dev != entry.st_dev
+                    or opened_directory.st_ino != entry.st_ino
+                ):
+                    os.close(next_fd)
+                    raise WorkspacePathError("工作区路径组件在打开期间发生替换")
                 directory_fds.append(next_fd)
+
+            try:
+                entry = os.stat(
+                    parts[-1],
+                    dir_fd=directory_fds[-1],
+                    follow_symlinks=False,
+                )
+            except FileNotFoundError as error:
+                raise WorkspaceFileNotFoundError("工作区文件不存在") from error
+            except OSError as error:
+                raise WorkspacePathError("无法检查工作区文件") from error
+            if not stat.S_ISREG(entry.st_mode):
+                raise WorkspaceSpecialFileError("只允许读取普通文件")
 
             try:
                 file_fd = os.open(
@@ -144,14 +176,16 @@ class WorkspaceFileReader:
                     file_flags,
                     dir_fd=directory_fds[-1],
                 )
-            except FileNotFoundError as error:
-                raise WorkspaceFileNotFoundError("工作区文件不存在") from error
             except OSError as error:
                 raise WorkspacePathError("文件无法通过安全路径边界打开") from error
 
             metadata = os.fstat(file_fd)
-            if not stat.S_ISREG(metadata.st_mode):
-                raise WorkspaceSpecialFileError("只允许读取普通文件")
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_dev != entry.st_dev
+                or metadata.st_ino != entry.st_ino
+            ):
+                raise WorkspacePathError("工作区文件在安全打开期间发生替换")
             if metadata.st_size > self._max_read_bytes:
                 raise WorkspaceFileTooLargeError("文件超过允许的读取字节数")
 
@@ -179,6 +213,8 @@ class WorkspaceFileReader:
         if (
             os.name != "posix"
             or os.open not in supports_dir_fd
+            or os.stat not in supports_dir_fd
+            or os.stat not in getattr(os, "supports_follow_symlinks", set())
             or any(not hasattr(os, flag) for flag in required_flags)
         ):
             raise WorkspaceSecureOpenUnavailableError(
@@ -201,7 +237,21 @@ class WorkspaceFileReader:
             for component in root.split("/"):
                 if not component:
                     continue
+                entry = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+                if not stat.S_ISDIR(entry.st_mode):
+                    raise WorkspaceRootUnavailableError(
+                        "工作区根目录路径包含非目录或符号链接组件"
+                    )
                 next_fd = os.open(component, flags, dir_fd=current_fd)
+                opened_directory = os.fstat(next_fd)
+                if (
+                    opened_directory.st_dev != entry.st_dev
+                    or opened_directory.st_ino != entry.st_ino
+                ):
+                    os.close(next_fd)
+                    raise WorkspaceRootUnavailableError(
+                        "工作区根目录组件在打开期间发生替换"
+                    )
                 os.close(current_fd)
                 current_fd = next_fd
             metadata = os.fstat(current_fd)
