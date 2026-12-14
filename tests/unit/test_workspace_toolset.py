@@ -46,7 +46,6 @@ class StubModelAdapter:
 def make_running_state() -> RunState:
     """创建可调度工作区工具的运行状态。"""
     created_at = datetime.now(UTC)
-    created_at = datetime.now(UTC)
     queued = RunState(
         session_id=uuid4(),
         budget=RunBudget(
@@ -68,6 +67,7 @@ def make_executing_call(
     arguments: dict,
 ) -> tuple[RunState, ToolCall]:
     """创建已持久化且进入 executing 阶段的真实 Forge 工具调用。"""
+    created_at = datetime.now(UTC)
     queued = RunState(
         session_id=uuid4(),
         budget=RunBudget(
