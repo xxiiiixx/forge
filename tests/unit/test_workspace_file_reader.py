@@ -38,7 +38,7 @@ def make_searcher(
     max_depth: int = 16,
 ):
     """创建具有小型可控资源预算的工作区搜索器。"""
-    root.mkdir()
+    root.mkdir(parents=True, exist_ok=True)
     registry = WorkspaceRegistry()
     workspace = registry.register(root, name="search-test")
     searcher = WorkspaceCodeSearcher(
