@@ -111,12 +111,12 @@
 
 ## 最近一次验证
 
-- 对应合并提交：`0bbd532`（PR #25：工具结果人工对账与审计）
-- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳集成测试时序稳定性）、PR #24（最终回答原子提交与崩溃恢复）
-- GitHub Actions：main Push #49279844499
-- pytest：`451 passed`
+- 对应合并提交：`e59fb8d`（PR #26：FastAPI 应用入口与 Worker 生命周期）
+- 相关前置合并：PR #22（Worker 租约与心跳）、PR #23（心跳集成测试时序稳定性）、PR #24（最终回答原子提交与崩溃恢复）、PR #25（工具结果人工对账与审计）
+- GitHub Actions：main Push #49281566003
+- pytest：`454 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次验证覆盖默认拒绝与人工授权、确认未执行/成功/失败后的恢复、有效 Worker 租约阻止人工核对、对账事务回滚、RuntimeStore schema version 3 -> 4 数据迁移，以及最终回答崩溃恢复和 Worker fencing 链路。
+- 本次验证覆盖 FastAPI lifespan 启停、SQLite 连接关闭、健康检查与配置校验，以及默认拒绝人工对账、三种工具核对结论、RuntimeStore schema version 3 -> 4 迁移、最终回答崩溃恢复和 Worker fencing 链路。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
