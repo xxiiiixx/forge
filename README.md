@@ -97,7 +97,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与心跳（PR #22）、心跳测试稳定性修复（PR #23）、最终回答原子提交与崩溃恢复（PR #24），以及默认拒绝的工具结果人工对账服务（PR #25）均已合并到 main，最新提交 `0bbd532`。合并后 GitHub Actions Push #49279844499 验证 `451 passed`，Ruff 与 Python compileall 均通过。
+Worker 租约与心跳（PR #22）、心跳测试稳定性修复（PR #23）、最终回答原子提交与崩溃恢复（PR #24）、工具结果人工对账服务（PR #25），以及 FastAPI 宿主与 Worker 生命周期接入（PR #26）均已合并到 main，最新提交 `e59fb8d`。合并后 GitHub Actions Push #49281566003 验证 `454 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
