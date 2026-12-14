@@ -361,6 +361,7 @@ class WorkspaceChangeReviewer:
             status = self._git.status(
                 workspace_id,
                 include_sensitive_metadata=True,
+                include_untracked_files=True,
             )
             if len(status.changes) > self._max_review_files:
                 raise WorkspaceChangeReviewLimitError(
