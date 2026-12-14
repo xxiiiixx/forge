@@ -1658,6 +1658,8 @@ class SQLiteRuntimeStore:
         event: RuntimeEventDraft,
         at: datetime | None = None,
         allow_replay: bool = False,
+        approval_id: UUID | None = None,
+        approval_binding: PermissionRequestBinding | None = None,
         lease_token: UUID | None = None,
         lease_at: datetime | None = None,
     ) -> StoredToolInvocation:
@@ -1675,6 +1677,14 @@ class SQLiteRuntimeStore:
 
         if not isinstance(allow_replay, bool):
             raise TypeError("allow_replay 必须是布尔值")
+        if (approval_id is None) != (approval_binding is None):
+            raise ValueError("approval_id 和 approval_binding 必须同时提供")
+        if approval_id is not None and not isinstance(approval_id, UUID):
+            raise TypeError("approval_id 必须是 UUID")
+        if approval_binding is not None and not isinstance(
+            approval_binding, PermissionRequestBinding
+        ):
+            raise TypeError("approval_binding 必须是 PermissionRequestBinding")
         timestamp = normalize_utc_timestamp(at or event.created_at, "at")
         if timestamp != event.created_at:
             raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
@@ -1730,6 +1740,47 @@ class SQLiteRuntimeStore:
                 raise ValueError("工具开始时间不能早于调用记录创建时间")
             if invocation.started_at is not None and timestamp < invocation.started_at:
                 raise ValueError("重放开始时间不能早于上一次工具开始时间")
+
+            if approval_id is not None and approval_binding is not None:
+                if (
+                    approval_binding.run_id != run_id
+                    or approval_binding.tool_call_id != tool_call_id
+                    or approval_binding.tool_name != invocation.name
+                    or approval_binding.arguments_sha256 != invocation.arguments_sha256
+                ):
+                    raise ToolApprovalConflictError("审批绑定与即将执行的工具调用不一致")
+                approval_row = connection.execute(
+                    """
+                    SELECT * FROM tool_approvals
+                    WHERE approval_id = ? AND run_id = ? AND tool_call_id = ?
+                    """,
+                    (str(approval_id), str(run_id), str(tool_call_id)),
+                ).fetchone()
+                if approval_row is None:
+                    raise ToolApprovalConflictError("即将消费的审批请求不存在")
+                approval = self._stored_tool_approval(approval_row)
+                if approval.status != ToolApprovalStatus.APPROVED:
+                    raise ToolApprovalConflictError("只有已批准的审批请求才能授权工具执行")
+                if approval.consumed_at is not None:
+                    raise ToolApprovalConflictError("审批凭据已经消费，不能重复使用")
+                if approval.binding != approval_binding:
+                    raise ToolApprovalConflictError("审批凭据与持久化请求绑定不一致")
+                if approval.resolved_at is None or timestamp < approval.resolved_at:
+                    raise ToolApprovalConflictError("工具执行时间不能早于审批决策时间")
+                updated_approval = connection.execute(
+                    """
+                    UPDATE tool_approvals
+                    SET consumed_at = ?
+                    WHERE approval_id = ? AND status = ? AND consumed_at IS NULL
+                    """,
+                    (
+                        timestamp.isoformat(),
+                        str(approval_id),
+                        ToolApprovalStatus.APPROVED.value,
+                    ),
+                )
+                if updated_approval.rowcount != 1:
+                    raise ToolApprovalConflictError("审批凭据已被其他执行请求消费")
 
             connection.execute(
                 """
