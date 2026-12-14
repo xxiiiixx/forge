@@ -754,9 +754,14 @@ class SQLiteRuntimeStore:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
             if run_row["status"] == RunStatus.RUNNING.value:
                 raise RunLeaseConflictError("running 任务不能主动释放租约")
+            released_at = self._encode_lease_timestamp(datetime.now(UTC))
             cursor = connection.execute(
-                "DELETE FROM runtime_run_leases WHERE run_id = ? AND lease_token = ?",
-                (str(run_id), str(lease_token)),
+                """
+                UPDATE runtime_run_leases
+                SET heartbeat_at = ?, lease_expires_at = ?
+                WHERE run_id = ? AND lease_token = ?
+                """,
+                (released_at, released_at, str(run_id), str(lease_token)),
             )
             return cursor.rowcount == 1
 
@@ -775,16 +780,17 @@ class SQLiteRuntimeStore:
                 """
                 SELECT r.run_id, r.payload_json, l.lease_token
                 FROM runtime_runs AS r
-                JOIN runtime_run_leases AS l ON l.run_id = r.run_id
+                LEFT JOIN runtime_run_leases AS l ON l.run_id = r.run_id
                 LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
                 WHERE r.status = ?
                   AND (
-                      l.lease_expires_at <= ?
+                      l.run_id IS NULL
+                      OR l.lease_expires_at <= ?
                       OR w.worker_id IS NULL
                       OR l.worker_lease_token != w.lease_token
                       OR w.lease_expires_at <= ?
                   )
-                ORDER BY l.lease_expires_at ASC, r.run_id ASC
+                ORDER BY COALESCE(l.lease_expires_at, '') ASC, r.run_id ASC
                 LIMIT ?
                 """,
                 (RunStatus.RUNNING.value, timestamp_text, timestamp_text, limit),
@@ -823,10 +829,6 @@ class SQLiteRuntimeStore:
                 if cursor.rowcount != 1:
                     continue
                 self._event_store.append_many_in_transaction(connection, (event,))
-                connection.execute(
-                    "DELETE FROM runtime_run_leases WHERE run_id = ? AND lease_token = ?",
-                    (str(interrupted.run_id), row["lease_token"]),
-                )
                 interrupted_runs.append(interrupted)
         return tuple(interrupted_runs)
 
@@ -874,6 +876,7 @@ class SQLiteRuntimeStore:
         lease_token: UUID | None,
         *,
         at: datetime | None = None,
+        allow_expired: bool = False,
     ) -> None:
         """在业务写事务内校验 fencing token 和双层租约有效期。"""
         timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "lease_at")
@@ -892,14 +895,24 @@ class SQLiteRuntimeStore:
             if lease_token is not None:
                 raise RunLeaseLostError(f"run_id={run_id} 的运行租约不存在")
             return
-        if (
-            lease_token is None
-            or row["lease_token"] != str(lease_token)
-            or row["worker_lease_token"] != row["current_worker_token"]
-            or row["worker_expires_at"] is None
-            or SQLiteRuntimeStore._decode_lease_timestamp(row["lease_expires_at"]) <= timestamp
-            or SQLiteRuntimeStore._decode_lease_timestamp(row["worker_expires_at"]) <= timestamp
-        ):
+        worker_token_matches = row["worker_lease_token"] == row["current_worker_token"]
+        worker_expiry = (
+            SQLiteRuntimeStore._decode_lease_timestamp(row["worker_expires_at"])
+            if row["worker_expires_at"] is not None
+            else None
+        )
+        run_expiry = SQLiteRuntimeStore._decode_lease_timestamp(row["lease_expires_at"])
+        is_active = (
+            worker_token_matches
+            and worker_expiry is not None
+            and worker_expiry > timestamp
+            and run_expiry > timestamp
+        )
+        if lease_token is None:
+            if allow_expired and not is_active:
+                return
+            raise RunLeaseLostError(f"run_id={run_id} 的运行租约需要有效 fencing token")
+        if row["lease_token"] != str(lease_token) or not is_active:
             raise RunLeaseLostError(f"run_id={run_id} 的运行租约已失效或 fencing token 不匹配")
 
     def create_run(self, state: RunState) -> RunState:
@@ -957,6 +970,7 @@ class SQLiteRuntimeStore:
                 state.run_id,
                 lease_token,
                 at=lease_at,
+                allow_expired=state.status != RunStatus.RUNNING,
             )
             self._check_run_revision(row, state, expected_revision)
             self._check_message_cursor(connection, state)
@@ -1501,6 +1515,7 @@ class SQLiteRuntimeStore:
                 state.run_id,
                 lease_token,
                 at=lease_at,
+                allow_expired=state.status != RunStatus.RUNNING,
             )
             self._check_run_revision(row, state, expected_revision)
             previous_state = RunState.model_validate_json(row["payload_json"])
