@@ -1255,6 +1255,7 @@ class AgentRuntime:
                     allow_replay_snapshot: bool = allow_replay,
                     approved_id: UUID | None = approval_id,
                     approved_binding: PermissionRequestBinding | None = approval_binding,
+                    allow_replay_for_call: bool = allow_replay,
                 ) -> None:
                     """在恢复执行边界记录开始事件并消费审批凭据。"""
                     event = self._event_draft(
