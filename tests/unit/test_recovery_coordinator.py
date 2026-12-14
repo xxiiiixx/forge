@@ -183,6 +183,24 @@ def test_resume_atomically_requeues_verified_run(stores) -> None:
     assert events[-1].data.to_status == RunStatus.QUEUED
 
 
+def test_resume_is_idempotent_after_safe_requeue(stores) -> None:
+    runtime_store, event_store = stores
+    interrupted = persist_interrupted_run(runtime_store)
+    coordinator = RecoveryCoordinator(
+        runtime_store,
+        clock=lambda: NOW + timedelta(seconds=1),
+    )
+
+    queued = coordinator.resume(interrupted.run_id)
+    events_after_first_resume = event_store.list_events(interrupted.run_id)
+    resumed_again = coordinator.resume(interrupted.run_id)
+
+    assert queued.status == RunStatus.QUEUED
+    assert queued.resume_count == 1
+    assert resumed_again == queued
+    assert event_store.list_events(interrupted.run_id) == events_after_first_resume
+
+
 def test_resume_blocks_unknown_non_replay_safe_tool_without_mutation(stores) -> None:
     runtime_store, event_store = stores
     call = ToolCall(
