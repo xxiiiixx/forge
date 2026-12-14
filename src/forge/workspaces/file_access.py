@@ -2,7 +2,7 @@
 
 import os
 import stat
-from collections.abc import PathLike
+from os import PathLike
 from uuid import UUID
 
 from forge.workspaces.registry import (
@@ -12,8 +12,8 @@ from forge.workspaces.registry import (
     WorkspaceRegistry,
     WorkspaceRootUnavailableError,
     WorkspaceSecureOpenUnavailableError,
+    WorkspacePathResolver,
 )
-from forge.workspaces.registry import WorkspacePathResolver
 
 
 class WorkspaceFileTooLargeError(WorkspaceError, ValueError):
