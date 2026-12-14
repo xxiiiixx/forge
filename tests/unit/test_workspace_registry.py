@@ -134,6 +134,17 @@ def test_resolver_allows_symlink_that_stays_inside_workspace(tmp_path) -> None:
     ).resolve()
 
 
+def test_resolver_rejects_workspace_root_replaced_by_new_directory(tmp_path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    registry, workspace = make_registry(root)
+    root.rename(tmp_path / "original-project")
+    root.mkdir()
+
+    with pytest.raises(WorkspaceRootUnavailableError):
+        registry.resolve_path(workspace.workspace_id, "new-file.txt")
+
+
 def test_resolver_rejects_workspace_root_replaced_by_symlink(tmp_path) -> None:
     root = tmp_path / "project"
     outside = tmp_path / "outside"

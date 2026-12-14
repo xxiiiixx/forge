@@ -61,7 +61,7 @@ flowchart TB
     Workspace <--> Git
 ```
 
-以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析，但尚无持久化和安全文件打开。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、真实模型供应商、上下文引擎、完整工作区管理、安全策略引擎、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
+以上图示描述的是目标模块边界，不代表每一层都已实现。目前已经落地的是核心数据模型、事件协议、AgentRuntime 模型—工具执行循环、工具注册与调度、SQLite EventStore / RuntimeStore、RecoveryPlanner / RecoveryCoordinator、Worker 租约与心跳，以及 FastAPI 应用入口。AgentRuntime.resume() 已能从 interrupted 或恢复后 queued 状态重建会话历史并消费恢复动作；WorkerLeaseReaper 会将失联 Worker 持有的 running 任务原子标记为 interrupted，并由 FastAPI lifespan 负责启动和停止。RecoveryCoordinator 还提供默认拒绝、可注入授权策略的工具结果人工对账服务。WorkspaceRegistry 已实现进程内目录登记与路径边界解析；WorkspaceFileReader 已使用 dirfd/O_NOFOLLOW 提供有字节数限制的只读普通文件访问，但尚未接入 ToolDispatcher，也没有持久化和文件写入。会话/运行任务 API、SSE、人工对账 UI、宿主身份认证、真实模型供应商、上下文引擎、完整工作区管理、安全策略引擎、执行沙箱和 Web 前端尚未实现。具体进度以 [开发路线图](ROADMAP.md) 为准。
 
 ## 5. 分层架构
 
@@ -102,7 +102,7 @@ Python 核心模块负责：
 |---|---|---|
 | AgentRuntime | 已实现模型请求、工具调用、工具结果和最终回答的执行循环；持久化运行自动认领任务、续租 Worker，并在状态与工具执行边界执行 fencing；最终回答原子提交 | 未实现完整审批和 SSE 发布 |
 | RecoveryCoordinator | 安全恢复校验与原子重新入队；提供默认拒绝、可注入授权策略的工具结果人工对账 | 人工对账 UI/API、宿主身份认证和完整审批流程尚未实现 |
-| WorkspaceRegistry | 进程内登记用户授权目录；规范化根路径并拒绝绝对路径、路径遍历和符号链接越界 | 尚无持久化、文件工具接入和抗 TOCTOU 安全打开 |
+| WorkspaceRegistry / WorkspaceFileReader | 进程内登记授权目录；校验跨平台相对路径，并通过 dirfd/O_NOFOLLOW 只读普通文件、限制字节数 | 尚无持久化和 ToolDispatcher 工具接入；并发目录重命名仍需更强防护 |
 | FastAPI 应用入口 | `src/forge/api/app.py`：应用工厂、健康检查，并在 lifespan 中管理 SQLite 仓储和 WorkerLeaseReaper | 尚无会话/运行任务 API、SSE 和身份认证 |
 | WorkerLeaseReaper | `src/forge/runtime/worker.py`：周期检测租约过期并原子回收 running 任务 | 由 FastAPI lifespan 启动与停止；只回收 running 任务 |
 | ModelAdapter | 已定义供应商无关的异步协议 | 尚无真实供应商适配器，也没有流式生成实现 |

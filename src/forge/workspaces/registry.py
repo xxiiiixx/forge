@@ -1,6 +1,7 @@
 """用户显式登记的工作区及其路径边界校验。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from os import PathLike, fspath
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -37,12 +38,22 @@ class WorkspaceRootUnavailableError(WorkspacePathError):
     """工作区根目录在登记后消失或被替换。"""
 
 
+class WorkspaceFileNotFoundError(WorkspaceError, FileNotFoundError):
+    """工作区内指定文件或目录组件不存在。"""
+
+
+class WorkspaceSecureOpenUnavailableError(WorkspaceError):
+    """当前平台不具备安全目录文件描述符打开能力。"""
+
+
 class Workspace(ImmutableModel):
     """一个由用户明确授权的本地目录。"""
 
     workspace_id: UUID = Field(default_factory=uuid4, description="工作区唯一标识")
     name: str = Field(min_length=1, max_length=128, description="工作区显示名称")
     root_path: Path = Field(description="规范化后的绝对工作区根路径")
+    root_device: int = Field(ge=0, strict=True, description="登记时根目录所在设备标识")
+    root_inode: int = Field(ge=0, strict=True, description="登记时根目录 inode 标识")
     registered_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
         description="工作区登记时间",
@@ -90,7 +101,22 @@ class WorkspacePathResolver:
             raise TypeError("workspace 必须是 Workspace 实例")
 
         root = self._resolve_root(workspace)
-        raw_path = self._path_text(relative_path)
+        parts = self.relative_parts(relative_path)
+        try:
+            candidate = root.joinpath(*parts).resolve(strict=False)
+        except (OSError, RuntimeError) as error:
+            raise WorkspacePathError("候选路径无法安全解析") from error
+
+        try:
+            candidate.relative_to(root)
+        except ValueError as error:
+            raise WorkspacePathError("解析后的路径超出授权工作区") from error
+        return candidate
+
+    @staticmethod
+    def relative_parts(relative_path: str | PathLike[str]) -> tuple[str, ...]:
+        """校验并拆分可移植相对路径，供需要自行安全打开的工具复用。"""
+        raw_path = WorkspacePathResolver._path_text(relative_path)
         if not raw_path or not raw_path.strip():
             raise WorkspacePathError("工作区相对路径不能为空")
         if "\x00" in raw_path:
@@ -110,17 +136,7 @@ class WorkspacePathResolver:
         if any(":" in part for part in portable_path.parts):
             # Windows Alternate Data Stream 使用冒号，不作为可移植工作区路径接受。
             raise WorkspacePathError("路径组件不能包含冒号")
-
-        try:
-            candidate = root.joinpath(*portable_path.parts).resolve(strict=False)
-        except (OSError, RuntimeError) as error:
-            raise WorkspacePathError("候选路径无法安全解析") from error
-
-        try:
-            candidate.relative_to(root)
-        except ValueError as error:
-            raise WorkspacePathError("解析后的路径超出授权工作区") from error
-        return candidate
+        return portable_path.parts
 
     @staticmethod
     def _path_text(value: str | PathLike[str]) -> str:
@@ -142,6 +158,12 @@ class WorkspacePathResolver:
             raise WorkspaceRootUnavailableError("工作区根目录已不可访问") from error
         if root != workspace.root_path or not root.is_dir():
             raise WorkspaceRootUnavailableError("工作区根目录已改变或不再是目录")
+        metadata = root.stat()
+        if (
+            metadata.st_dev != workspace.root_device
+            or metadata.st_ino != workspace.root_inode
+        ):
+            raise WorkspaceRootUnavailableError("工作区根目录已被替换")
         return root
 
 
@@ -188,9 +210,15 @@ class WorkspaceRegistry:
             raise WorkspaceRegistrationError("工作区根路径必须指向目录")
 
         workspace_name = name if name is not None else (canonical_root.name or "workspace")
+        try:
+            root_metadata = canonical_root.stat()
+        except OSError as error:
+            raise WorkspaceRegistrationError("无法读取工作区根目录元数据") from error
         workspace = Workspace(
             name=workspace_name,
             root_path=canonical_root,
+            root_device=root_metadata.st_dev,
+            root_inode=root_metadata.st_ino,
             registered_at=self._clock(),
         )
         name_key = workspace.name.casefold()
@@ -214,6 +242,17 @@ class WorkspaceRegistry:
         if workspace is None:
             raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
         return workspace
+
+    @contextmanager
+    def access(self, workspace_id: UUID) -> Iterator[Workspace]:
+        """在短时访问期间固定工作区登记，避免并发注销打断文件操作。"""
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._lock:
+            workspace = self._by_id.get(workspace_id)
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            yield workspace
 
     def list(self) -> tuple[Workspace, ...]:
         """返回稳定排序的工作区快照。"""
