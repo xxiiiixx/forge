@@ -306,9 +306,28 @@ class WorkspaceRegistry:
             raise TypeError("workspace_id 必须是 UUID")
         with self._lock:
             workspace = self._by_id.get(workspace_id)
-        if workspace is None:
-            raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
-        return workspace
+            if workspace is None:
+                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            if self._runtime_store is not None and self._owner_id is not None:
+                stored = self._runtime_store.get_workspace_registration(
+                    self._owner_id,
+                    workspace_id,
+                )
+                if stored is None:
+                    self._by_id.pop(workspace_id)
+                    self._by_name.pop(workspace.name.casefold(), None)
+                    self._by_root.pop(workspace.root_path, None)
+                    raise WorkspaceNotFoundError(
+                        f"workspace_id={workspace_id} 不再属于当前主体或已经注销"
+                    )
+                if (
+                    stored.name != workspace.name
+                    or stored.root_path != str(workspace.root_path)
+                    or stored.root_device != workspace.root_device
+                    or stored.root_inode != workspace.root_inode
+                ):
+                    raise WorkspaceConflictError("内存工作区与持久化登记身份不一致")
+            return workspace
 
     @contextmanager
     def access(self, workspace_id: UUID) -> Iterator[Workspace]:
@@ -316,9 +335,9 @@ class WorkspaceRegistry:
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
         with self._lock:
-            workspace = self._by_id.get(workspace_id)
-            if workspace is None:
-                raise WorkspaceNotFoundError(f"workspace_id={workspace_id} 不存在")
+            # 持久化模式会在 get() 中重新确认 owner_id 和活动状态，确保
+            # 其他进程注销后，旧 Registry 不能继续访问已撤销的目录。
+            workspace = self.get(workspace_id)
             yield workspace
 
     def list(self) -> tuple[Workspace, ...]:
