@@ -189,7 +189,6 @@ class AgentRuntime:
             state.run_id,
             self._worker_id,
             worker_lease.lease_token,
-            now=self._now(),
         )
         self._run_leases[state.run_id] = run_lease
         run_task = asyncio.current_task()
@@ -213,7 +212,6 @@ class AgentRuntime:
                 self._runtime_store.release_run_lease(
                     state.run_id,
                     run_lease.lease_token,
-                    now=self._now(),
                 )
             return result
         finally:
@@ -234,7 +232,6 @@ class AgentRuntime:
                     self._worker_id,
                     self._worker_lease.lease_token,
                     lease_seconds=self._worker_lease_seconds,
-                    now=self._now(),
                 )
                 return self._worker_lease
             except WorkerLeaseLostError:
@@ -242,7 +239,6 @@ class AgentRuntime:
         self._worker_lease = self._runtime_store.register_worker(
             self._worker_id,
             lease_seconds=self._worker_lease_seconds,
-            now=self._now(),
         )
         return self._worker_lease
 
@@ -285,7 +281,6 @@ class AgentRuntime:
                 self._runtime_store.release_run_lease(
                     run_id,
                     lease_token,
-                    now=self._now(),
                 )
         except Exception:
             # 数据库不可用或租约已被回收时，保留现状并允许租约自然过期。
@@ -628,8 +623,7 @@ class AgentRuntime:
                                 event=started_event,
                                 at=started_event.created_at,
                                 lease_token=self._run_leases[state_snapshot.run_id].lease_token,
-                                lease_at=self._now(),
-                            )
+                                        )
 
                         try:
                             self._stop_controller.check_runtime(state)
@@ -944,8 +938,7 @@ class AgentRuntime:
                         at=started_event.created_at,
                         allow_replay=allow_replay,
                         lease_token=self._run_leases[state_snapshot.run_id].lease_token,
-                        lease_at=self._now(),
-                    )
+                                )
 
                 results = await self._dispatcher.dispatch(
                     state,
