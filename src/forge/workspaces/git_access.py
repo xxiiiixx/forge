@@ -212,10 +212,14 @@ class WorkspaceGitInspector:
         workspace_id: UUID,
         *,
         include_sensitive_metadata: bool = False,
+        include_untracked_files: bool = False,
     ) -> WorkspaceGitStatus:
-        """读取分支和文件状态；默认隐藏敏感路径，只允许内部审查读取其元数据。"""
+        """读取分支和文件状态；审查模式可展开未跟踪目录并只读取敏感路径元数据。"""
         if not isinstance(include_sensitive_metadata, bool):
             raise ValueError("include_sensitive_metadata 必须是布尔值")
+        if not isinstance(include_untracked_files, bool):
+            raise ValueError("include_untracked_files 必须是布尔值")
+        untracked_mode = "all" if include_untracked_files else "normal"
         with self._registered_repository(workspace_id) as root:
             output = self._run_git(
                 root,
@@ -224,7 +228,7 @@ class WorkspaceGitInspector:
                     "--porcelain=v2",
                     "--branch",
                     "--null",
-                    "--untracked-files=normal",
+                    f"--untracked-files={untracked_mode}",
                     "--no-renames",
                     "--ignore-submodules=all",
                 ],
