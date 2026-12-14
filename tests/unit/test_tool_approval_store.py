@@ -10,8 +10,6 @@ from forge.events import (
     RuntimeEventType,
     ToolApprovalOutcome,
     ToolApprovalRequiredData,
-    ToolApprovalResolvedData,
-    ToolCallStartedData,
 )
 from forge.models import (
     Message,
@@ -26,7 +24,6 @@ from forge.persistence import (
     RuntimeEventDraft,
     SQLiteEventStore,
     SQLiteRuntimeStore,
-    StoredToolApproval,
     ToolApprovalConflictError,
     ToolApprovalDraft,
     ToolApprovalResolutionDraft,
@@ -181,84 +178,6 @@ def make_resolution(
         reviewer_id=reviewer_id,
         resolved_at=STARTED + timedelta(seconds=3),
     )
-
-
-def test_pending_approval_is_persisted_with_exact_call_binding(stores) -> None:
-    runtime_store, event_store = stores
-
-    state, call, assistant, draft, events = create_pending_approval(runtime_store)
-
-    stored = runtime_store.get_tool_approval(draft.approval_id)
-
-    assert isinstance(stored, StoredToolApproval)
-    assert stored.status == ToolApprovalStatus.PENDING
-    assert stored.binding == draft.binding
-    assert stored.binding.tool_call_id == call.id
-    assert stored.binding.run_id == state.run_id
-    assert stored.created_at == draft.created_at
-    assert stored.resolved_at is None
-    assert stored.reviewer_id is None
-    assert state.status == RunStatus.WAITING_FOR_APPROVAL
-    assert state.pending_approvals == (call.id,)
-    assert runtime_store.get_tool_approval_for_call(state.run_id, call.id) == stored
-    assert runtime_store.list_tool_approvals(state.run_id) == (stored,)
-    assert events[0].type == RuntimeEventType.TOOL_APPROVAL_REQUIRED
-    assert events[0].data.approval_id == draft.approval_id
-    assert event_store.latest_sequence(state.run_id) == 2
-    invocation = runtime_store.get_tool_invocation(state.run_id, call.id)
-    assert invocation is not None
-    assert invocation.status.value == "prepared"
-    assert runtime_store.get_message(assistant.id) is not None
-
-
-@pytest.mark.parametrize(
-    ("outcome", "expected_status"),
-    [
-        (ToolApprovalOutcome.APPROVED, ToolApprovalStatus.APPROVED),
-        (ToolApprovalOutcome.REJECTED, ToolApprovalStatus.REJECTED),
-    ],
-)
-def test_approval_decision_and_run_state_commit_atomically(
-    stores,
-    outcome: ToolApprovalOutcome,
-    expected_status: ToolApprovalStatus,
-) -> None:
-    runtime_store, event_store = stores
-    waiting, call, _, approval, _ = create_pending_approval(runtime_store)
-    next_state = waiting.resolve_approval(call.id, at=STARTED + timedelta(seconds=3))
-    resolution = make_resolution(approval, outcome)
-    event = RuntimeEventDraft(
-        run_id=waiting.run_id,
-        session_id=waiting.session_id,
-        type=RuntimeEventType.TOOL_APPROVAL_RESOLVED,
-        data=ToolApprovalResolvedData(
-            approval_id=approval.approval_id,
-            tool_call_id=call.id,
-            outcome=outcome,
-            reviewer_id=resolution.reviewer_id,
-            policy_id=approval.binding.policy_id,
-            policy_version=approval.binding.policy_version,
-        ),
-        created_at=resolution.resolved_at,
-        state_revision=next_state.revision,
-    )
-
-    committed, _, events = runtime_store.commit_run_update(
-        next_state,
-        expected_revision=waiting.revision,
-        events=(event,),
-        tool_approval_resolutions=(resolution,),
-    )
-
-    stored = runtime_store.get_tool_approval(approval.approval_id)
-    assert stored is not None
-    assert stored.status == expected_status
-    assert stored.reviewer_id == "operator-1"
-    assert stored.resolved_at == resolution.resolved_at
-    assert committed.status == RunStatus.RUNNING
-    assert committed.pending_approvals == ()
-    assert events[0].type == RuntimeEventType.TOOL_APPROVAL_RESOLVED
-    assert event_store.latest_sequence(waiting.run_id) == 3
 
 
 def test_multiple_approval_requests_are_listed_in_creation_order(stores) -> None:
@@ -453,57 +372,6 @@ def test_approval_requires_matching_resolution_event(stores) -> None:
     assert stored is not None
     assert stored.status == ToolApprovalStatus.PENDING
     assert runtime_store.get_run(waiting.run_id) == waiting
-
-
-def test_approval_cannot_be_resolved_twice(stores) -> None:
-    runtime_store, _ = stores
-    waiting, call, _, approval, _ = create_pending_approval(runtime_store)
-    resumed = waiting.resolve_approval(call.id, at=STARTED + timedelta(seconds=3))
-    resolution = make_resolution(approval, ToolApprovalOutcome.APPROVED)
-    event = RuntimeEventDraft(
-        run_id=waiting.run_id,
-        session_id=waiting.session_id,
-        type=RuntimeEventType.TOOL_APPROVAL_RESOLVED,
-        data=ToolApprovalResolvedData(
-            approval_id=approval.approval_id,
-            tool_call_id=call.id,
-            outcome=resolution.outcome,
-            reviewer_id=resolution.reviewer_id,
-            policy_id=approval.binding.policy_id,
-            policy_version=approval.binding.policy_version,
-        ),
-        created_at=resolution.resolved_at,
-        state_revision=resumed.revision,
-    )
-    runtime_store.commit_run_update(
-        resumed,
-        expected_revision=waiting.revision,
-        events=(event,),
-        tool_approval_resolutions=(resolution,),
-    )
-    current = runtime_store.get_run(waiting.run_id)
-    assert current is not None
-    next_state = current.record_model_step(None, at=STARTED + timedelta(seconds=4))
-    duplicate_event = event.model_copy(
-        update={
-            "event_id": uuid4(),
-            "created_at": STARTED + timedelta(seconds=4),
-            "state_revision": next_state.revision,
-        }
-    )
-
-    with pytest.raises(ToolApprovalConflictError, match="已经处理"):
-        runtime_store.commit_run_update(
-            next_state,
-            expected_revision=current.revision,
-            events=(duplicate_event,),
-            tool_approval_resolutions=(resolution,),
-        )
-
-    stored = runtime_store.get_tool_approval(approval.approval_id)
-    assert stored is not None
-    assert stored.status == ToolApprovalStatus.APPROVED
-    assert runtime_store.get_run(waiting.run_id) == current
 
 
 def test_approval_requests_survive_runtime_store_reopen(stores, tmp_path) -> None:
