@@ -433,12 +433,20 @@ class RecoveryPlanner:
             ):
                 continue
 
-            if invocation.status == ToolInvocationStatus.PREPARED:
+            if invocation.status in {
+                ToolInvocationStatus.PREPARED,
+                ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
+            }:
+                reason = (
+                    "调用已持久化但尚未越过工具执行边界"
+                    if invocation.status == ToolInvocationStatus.PREPARED
+                    else "人工核实工具未产生副作用，允许重新执行"
+                )
                 actions.append(
                     RecoveryAction(
                         tool_call_id=invocation.tool_call_id,
                         kind=RecoveryActionKind.EXECUTE,
-                        reason="调用已持久化但尚未越过工具执行边界",
+                        reason=reason,
                     )
                 )
             elif invocation.status == ToolInvocationStatus.EXECUTING:
