@@ -23,6 +23,7 @@ from forge.events import (
     ToolApprovalRequiredData,
     ToolCallCompletedData,
     ToolCallFailedData,
+    ToolCallReconciledData,
     ToolCallStartedData,
 )
 
@@ -57,6 +58,7 @@ def make_event(
         RuntimeEventType.RUN_FAILED,
         RuntimeEventType.RUN_CANCELLED,
         RuntimeEventType.RUN_INTERRUPTED,
+        RuntimeEventType.TOOL_CALL_RECONCILED,
     }:
         values["state_revision"] = 1
     values.update(overrides)
@@ -144,6 +146,16 @@ def all_events() -> list[RuntimeEvent]:
                 name="shell.run",
                 error_code="tool_timeout",
                 message="命令执行超时",
+            ),
+        ),
+        make_event(
+            RuntimeEventType.TOOL_CALL_RECONCILED,
+            ToolCallReconciledData(
+                tool_call_id=TOOL_CALL_ID,
+                name="filesystem.write_file",
+                resolution="succeeded",
+                result_message_id=MESSAGE_ID,
+                note="已通过外部状态确认。",
             ),
         ),
         make_event(
