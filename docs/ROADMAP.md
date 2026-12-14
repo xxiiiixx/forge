@@ -37,7 +37,10 @@
 - [x] 增加安全原子 `workspace.write_file`：目录文件描述符、no-follow、独占临时文件、fsync 和原子发布；默认禁止覆盖，写入内容有字节上限。
 - [x] 实现严格单文件 Unified Diff 补丁应用：要求目标路径、原文件 SHA-256 和逐行上下文完全匹配；拒绝模糊应用、新增/删除/重命名/二进制/模式变更；通过 WorkspaceFileWriter 原子发布，并经 ToolDispatcher 权限策略控制。
 - [x] 为 `workspace.read_file` 增加可选元数据输出，提供补丁应用所需的原文件 SHA-256，同时保持默认纯文本返回兼容。
-- [ ] 多文件补丁事务、变更审查与工作区持久化登记。
+- [ ] 多文件补丁事务与工作区持久化登记。
+- [x] 增加 `workspace.review_changes`：生成不可变内存快照，汇总 Git 状态、暂存/未暂存行数、Git blob OID、工作区文件 SHA-256 和确定性风险标记。
+- [x] 增加 `workspace.verify_changes`：重新审查并比较快照摘要；敏感文件、冲突、submodule、超大或不可安全读取文件均 fail closed。
+- [ ] 将变更审查快照写入持久化审计账本，并与审批/工具执行生命周期关联。
 - [x] 实现独立 PermissionEngine：精确工具规则、默认拒绝、allow/deny/require_approval 决策及参数 SHA-256 审批请求绑定。
 - [x] 将 PermissionEngine 接入 ToolDispatcher：allow/deny 决策直接控制执行；require_approval 未提供匹配当前调用和策略版本的绑定时 fail closed。
 - [x] 为 SQLiteRuntimeStore 增加 schema version 5 审批账本：审批绑定与原始 prepared 工具调用关联；审批创建/决策与 RunState、RuntimeEvent、Outbox 在同一事务提交；批准凭据在工具执行开始边界原子消费，不能复用。
@@ -47,7 +50,7 @@
 - [ ] Docker 或其他隔离执行后端。
 - [x] 增加固定子命令的只读 Git 检查器：`workspace.git_status`、`workspace.git_diff`、`workspace.git_log`；限制执行时间和输出大小，禁用外部 diff/textconv/fsmonitor/hooks/lazy fetch，并拒绝外置 gitdir、配置 include、对象 alternates 和 Git 元数据符号链接。
 - [x] Git diff 和状态输出默认排除凭据路径及常见生成目录；三个工具通过 ToolDispatcher 以只读、replay-safe 能力暴露。
-- [ ] Git 提交/推送、隔离工作树和变更审查。
+- [ ] Git 提交/推送和隔离工作树。
 - [x] ToolDispatcher 单次工具执行超时、输出字节数限制和 asyncio 取消传播。
 - [x] StopController 在模型和工具执行边界检查取消请求。
 - [ ] 运行中外部取消接口，以及对子进程/容器的协作式终止。
@@ -125,12 +128,12 @@
 
 ## 最近一次验证
 
-- 对应 PR：#41（实现只读 Git 工作区状态、差异和日志工具）
-- 相关前置合并：PR #22–#40（Worker 租约与恢复、工作区安全读取/搜索/原子写入/补丁应用、权限策略、审批账本、AgentRuntime 审批闭环和宿主注入认证/授权的审批 API）
-- GitHub Actions：PR #41 Push #773
-- pytest：`580 passed`
+- 对应 PR：#42（实现不可变工作区变更审查快照与有效性验证）
+- 相关前置合并：PR #22–#41（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环和宿主注入认证/授权的审批 API）
+- GitHub Actions：PR #42 Push #807
+- pytest：`593 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次新增覆盖：分支与 HEAD 状态、暂存/未暂存/未跟踪文件、合并冲突、敏感路径过滤、暂存区/工作区差异分离、提交摘要、外部 diff 执行阻断、Git 元数据边界拒绝、输出上限，以及 ToolDispatcher 授权和参数校验。
+- 本次新增覆盖：HEAD/index blob OID 与文件模式、NUL 分隔 numstat 和特殊文件名、暂存/未暂存行数、敏感路径内容不读取、嵌套未跟踪目录、删除/新增/冲突文件、自动化与依赖配置风险、快照稳定性、工作区变更检测、submodule 限制、证据不完整时 fail closed，以及 ToolDispatcher 授权和参数校验。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
