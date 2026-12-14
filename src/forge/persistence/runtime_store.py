@@ -1422,8 +1422,11 @@ class SQLiteRuntimeStore:
             invocation = self._stored_tool_invocation(row)
             if invocation.name != event.data.name:
                 raise ToolInvocationConflictError("started 事件中的工具名称与调用记录不一致")
-            if invocation.status == ToolInvocationStatus.PREPARED:
-                expected_status = ToolInvocationStatus.PREPARED
+            if invocation.status in {
+                ToolInvocationStatus.PREPARED,
+                ToolInvocationStatus.NOT_EXECUTED,
+            }:
+                expected_status = invocation.status
             elif (
                 allow_replay
                 and invocation.status == ToolInvocationStatus.EXECUTING
@@ -1442,7 +1445,7 @@ class SQLiteRuntimeStore:
             connection.execute(
                 """
                 UPDATE tool_invocations
-                SET status = ?, started_at = ?
+                SET status = ?, started_at = ?, finished_at = NULL
                 WHERE run_id = ? AND tool_call_id = ? AND status = ?
                 """,
                 (
