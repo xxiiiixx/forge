@@ -97,7 +97,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与心跳（PR #22）、心跳测试稳定性修复（PR #23）、最终回答原子提交（PR #24）、工具结果人工对账（PR #25）、FastAPI 与 Worker 生命周期（PR #26）、工作区登记与路径边界解析（PR #27）、安全只读文件读取器（PR #28）、`workspace.read_file` ToolDispatcher 集成（PR #29）、文档状态同步（PR #30）以及受限安全代码搜索 `workspace.search`（PR #31）均已合并到 main，最新提交 `7b0919b`。PR #31 合并后的 GitHub Actions Push #49298641934 验证 `499 passed`，Ruff 与 Python compileall 均通过。
+Worker 租约与恢复（PR #22–26）、工作区安全边界与只读工具（PR #27–31）、确定性权限策略（PR #33）、PermissionEngine 与 ToolDispatcher 集成（PR #34）、SQLite 审批账本（PR #35）、AgentRuntime 审批暂停/恢复（PR #36）、安全原子文件写入（PR #38）和宿主注入认证/授权的审批 API（PR #39）均已合并到 main，最新提交 `81c36a1`。PR #39 合并前的 GitHub Actions 验证 `551 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
