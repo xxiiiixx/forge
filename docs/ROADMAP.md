@@ -100,11 +100,9 @@
 
 ## 最近一次验证
 
-- 对应提交：`df1caf4`（工具调用恢复日志 PR #17）
-- GitHub Actions：Push #137、Pull Request #138
-- pytest：`390 passed`
-- Ruff：通过
-- Python compileall：通过
+- 对应提交：`efcdaa7`（RecoveryPlanner）
+- GitHub Actions：Push #150
+- pytest：`406 passed`
 - Ruff：通过
 - Python compileall：通过
 

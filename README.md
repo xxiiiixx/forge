@@ -93,7 +93,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-本次工具调用恢复日志提交 `df1caf4` 的 GitHub Actions Push #137 与 PR #138 均已完成：390 项测试通过，Ruff 检查通过，Python 编译检查通过。后续提交仍以各自对应的 CI 结果为准。
+RecoveryPlanner 提交 `efcdaa7` 的 GitHub Actions Push #150 已通过：406 项测试通过，Ruff 检查通过，Python compileall 检查通过。后续提交仍以各自对应的 CI 结果为准。
 
 ## 设计文档
 
