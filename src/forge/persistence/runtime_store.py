@@ -4,7 +4,8 @@ import hashlib
 import json
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -651,6 +652,138 @@ class WorkspaceRegistrationRecord(ImmutableModel):
         return self
 
 
+class WorkspacePatchTransactionStatus(StrEnum):
+    """持久化多文件补丁事务的恢复状态。"""
+
+    PREPARED = "prepared"
+    RECOVERY_REQUIRED = "recovery_required"
+    COMMITTED = "committed"
+    ROLLED_BACK = "rolled_back"
+
+
+class WorkspacePatchTransactionItem(ImmutableModel):
+    """单个补丁文件的恢复数据；原始和目标字节只保存在 SQLite 中。"""
+
+    transaction_id: UUID = Field(description="所属补丁事务标识")
+    ordinal: int = Field(ge=0, strict=True, description="事务内稳定的文件顺序")
+    path: str = Field(min_length=1, max_length=4096, description="工作区相对路径")
+    original_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="修改前文件内容摘要",
+    )
+    new_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="修改后文件内容摘要",
+    )
+    original_content: bytes = Field(repr=False, description="用于回滚的原始文件字节")
+    new_content: bytes = Field(repr=False, description="用于恢复提交的目标文件字节")
+    additions: int = Field(ge=0, strict=True, description="新增行数")
+    deletions: int = Field(ge=0, strict=True, description="删除行数")
+    hunks: int = Field(ge=1, strict=True, description="应用的补丁块数量")
+
+    @model_validator(mode="after")
+    def validate_content_digests(self) -> "WorkspacePatchTransactionItem":
+        """在仓储边界重新验证 BLOB 与摘要的绑定。"""
+        if hashlib.sha256(self.original_content).hexdigest() != self.original_sha256:
+            raise ValueError("original_content 与 original_sha256 不一致")
+        if hashlib.sha256(self.new_content).hexdigest() != self.new_sha256:
+            raise ValueError("new_content 与 new_sha256 不一致")
+        if self.original_sha256 == self.new_sha256:
+            raise ValueError("多文件补丁事务不能包含未发生内容变化的文件")
+        if self.additions == 0 and self.deletions == 0:
+            raise ValueError("补丁事务必须包含实际行修改")
+        return self
+
+
+class WorkspacePatchTransactionRecord(ImmutableModel):
+    """事务级恢复日志元数据；终态记录保留摘要但不保留文件内容。"""
+
+    transaction_id: UUID = Field(description="事务唯一标识")
+    owner_id: str = Field(min_length=1, max_length=128, description="可信主体标识")
+    workspace_id: UUID = Field(description="所属工作区标识")
+    status: WorkspacePatchTransactionStatus = Field(description="当前恢复状态")
+    item_count: int = Field(ge=2, le=16, strict=True, description="事务文件数量")
+    total_bytes: int = Field(ge=1, le=16 * 1_048_576, strict=True, description="恢复数据总字节数")
+    manifest_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="规范化事务清单摘要",
+    )
+    created_at: datetime = Field(description="事务日志创建时间")
+    completed_at: datetime | None = Field(default=None, description="事务完成时间")
+    error_code: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="需要恢复时记录的稳定错误代码",
+    )
+
+    @field_validator("owner_id")
+    @classmethod
+    def validate_owner_id(cls, value: str) -> str:
+        """主体标识必须是可信解析器提供的规范文本。"""
+        validate_trimmed_name(value, "owner_id")
+        if any(ord(character) < 32 or ord(character) == 127 for character in value):
+            raise ValueError("owner_id 不能包含控制字符")
+        return value
+
+    @field_validator("created_at", "completed_at")
+    @classmethod
+    def normalize_timestamps(cls, value: datetime | None, info: object) -> datetime | None:
+        """将事务时间戳统一为 UTC。"""
+        if value is None:
+            return None
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_transaction_lifecycle(self) -> "WorkspacePatchTransactionRecord":
+        """活动事务不能有完成时间，终态事务必须有完成时间。"""
+        active = self.status in {
+            WorkspacePatchTransactionStatus.PREPARED,
+            WorkspacePatchTransactionStatus.RECOVERY_REQUIRED,
+        }
+        if active and self.completed_at is not None:
+            raise ValueError("活动补丁事务不能包含 completed_at")
+        if not active and self.completed_at is None:
+            raise ValueError("已完成补丁事务必须包含 completed_at")
+        return self
+
+
+def _workspace_patch_manifest_sha256(
+    transaction_id: UUID,
+    workspace_id: UUID,
+    items: tuple[WorkspacePatchTransactionItem, ...],
+) -> str:
+    """计算不包含文件正文的规范化事务清单摘要。"""
+    payload = {
+        "transaction_id": str(transaction_id),
+        "workspace_id": str(workspace_id),
+        "items": [
+            {
+                "ordinal": item.ordinal,
+                "path": item.path,
+                "original_sha256": item.original_sha256,
+                "new_sha256": item.new_sha256,
+                "additions": item.additions,
+                "deletions": item.deletions,
+                "hunks": item.hunks,
+            }
+            for item in items
+        ],
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class WorkspacePatchTransactionConflictError(RuntimeStoreError):
+    """补丁事务日志、工作区绑定或文件清单发生冲突。"""
+
+
 class SQLiteRuntimeStore:
     """将 RunState、会话消息和 RuntimeEvent 写入同一个 SQLite 事务。
 
@@ -660,7 +793,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 7
+    _SCHEMA_VERSION = 8
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -1212,6 +1345,94 @@ class SQLiteRuntimeStore:
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (7, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+                current_version = 7
+
+            if current_version < 8:
+                connection.execute(
+                    """
+                    CREATE TABLE workspace_patch_transactions (
+                        transaction_id TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        workspace_id TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN (
+                                'prepared', 'recovery_required', 'committed', 'rolled_back'
+                            )
+                        ),
+                        item_count INTEGER NOT NULL CHECK (item_count BETWEEN 2 AND 16),
+                        total_bytes INTEGER NOT NULL CHECK (
+                            total_bytes BETWEEN 1 AND 16777216
+                        ),
+                        manifest_sha256 TEXT NOT NULL CHECK (
+                            length(manifest_sha256) = 64
+                            AND manifest_sha256 NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        created_at TEXT NOT NULL,
+                        completed_at TEXT,
+                        error_code TEXT,
+                        FOREIGN KEY (workspace_id)
+                            REFERENCES workspace_registrations (workspace_id)
+                            ON DELETE RESTRICT,
+                        CHECK (
+                            (status IN ('prepared', 'recovery_required')
+                             AND completed_at IS NULL)
+                            OR
+                            (status IN ('committed', 'rolled_back')
+                             AND completed_at IS NOT NULL)
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX idx_workspace_patch_transactions_active
+                    ON workspace_patch_transactions (owner_id, workspace_id)
+                    WHERE status IN ('prepared', 'recovery_required')
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_workspace_patch_transactions_workspace
+                    ON workspace_patch_transactions
+                        (owner_id, workspace_id, created_at, transaction_id)
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE workspace_patch_transaction_items (
+                        transaction_id TEXT NOT NULL,
+                        ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+                        path TEXT NOT NULL,
+                        original_sha256 TEXT NOT NULL CHECK (
+                            length(original_sha256) = 64
+                            AND original_sha256 NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        new_sha256 TEXT NOT NULL CHECK (
+                            length(new_sha256) = 64
+                            AND new_sha256 NOT GLOB '*[^0-9a-f]*'
+                        ),
+                        original_content BLOB NOT NULL,
+                        new_content BLOB NOT NULL,
+                        additions INTEGER NOT NULL CHECK (additions >= 0),
+                        deletions INTEGER NOT NULL CHECK (deletions >= 0),
+                        hunks INTEGER NOT NULL CHECK (hunks >= 1),
+                        PRIMARY KEY (transaction_id, ordinal),
+                        UNIQUE (transaction_id, path),
+                        FOREIGN KEY (transaction_id)
+                            REFERENCES workspace_patch_transactions (transaction_id)
+                            ON DELETE RESTRICT,
+                        CHECK (original_sha256 <> new_sha256),
+                        CHECK (additions + deletions > 0)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (8, ?)
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
@@ -1977,6 +2198,19 @@ class SQLiteRuntimeStore:
             ).fetchone()
             if row is None:
                 return False
+            pending = connection.execute(
+                """
+                SELECT 1 FROM workspace_patch_transactions
+                WHERE owner_id = ? AND workspace_id = ?
+                  AND status IN ('prepared', 'recovery_required')
+                LIMIT 1
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+            if pending is not None:
+                raise WorkspaceRegistrationConflictError(
+                    "工作区存在未完成的多文件补丁事务，必须先恢复"
+                )
             registered_at = datetime.fromisoformat(row["registered_at"])
             if timestamp < registered_at:
                 raise ValueError("工作区注销时间不能早于登记时间")
@@ -1994,6 +2228,369 @@ class SQLiteRuntimeStore:
                 ),
             )
             return cursor.rowcount == 1
+
+    @contextmanager
+    def workspace_patch_write_lock(self) -> Iterator[None]:
+        """串行化 Forge 对工作区文件的写入和多文件补丁事务。"""
+        with self._event_store.transaction():
+            yield
+
+    def create_workspace_patch_transaction(
+        self,
+        record: WorkspacePatchTransactionRecord,
+        items: Iterable[WorkspacePatchTransactionItem],
+    ) -> WorkspacePatchTransactionRecord:
+        """先持久化完整恢复清单，再允许任何工作区文件被替换。"""
+        if not isinstance(record, WorkspacePatchTransactionRecord):
+            raise TypeError("record 必须是 WorkspacePatchTransactionRecord 实例")
+        record = WorkspacePatchTransactionRecord.model_validate(record.model_dump())
+        if record.status != WorkspacePatchTransactionStatus.PREPARED:
+            raise ValueError("新补丁事务必须处于 prepared 状态")
+        if record.completed_at is not None:
+            raise ValueError("新补丁事务不能包含 completed_at")
+        self._validate_workspace_owner_id(record.owner_id)
+
+        normalized_items = tuple(
+            WorkspacePatchTransactionItem.model_validate(item.model_dump())
+            for item in items
+        )
+        if len(normalized_items) != record.item_count:
+            raise ValueError("事务 item_count 与文件清单数量不一致")
+        if tuple(item.ordinal for item in normalized_items) != tuple(
+            range(len(normalized_items))
+        ):
+            raise ValueError("事务文件 ordinal 必须从 0 连续递增")
+        if any(item.transaction_id != record.transaction_id for item in normalized_items):
+            raise ValueError("事务文件必须引用相同 transaction_id")
+        if len({item.path for item in normalized_items}) != len(normalized_items):
+            raise ValueError("同一事务不能重复修改相对路径")
+        total_bytes = sum(
+            len(item.original_content) + len(item.new_content)
+            for item in normalized_items
+        )
+        if total_bytes != record.total_bytes:
+            raise ValueError("事务 total_bytes 与恢复内容大小不一致")
+        manifest = _workspace_patch_manifest_sha256(
+            record.transaction_id,
+            record.workspace_id,
+            normalized_items,
+        )
+        if manifest != record.manifest_sha256:
+            raise ValueError("事务 manifest_sha256 与文件清单不一致")
+
+        with self._event_store.transaction() as connection:
+            workspace = connection.execute(
+                """
+                SELECT 1 FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
+                """,
+                (record.owner_id, str(record.workspace_id)),
+            ).fetchone()
+            if workspace is None:
+                raise WorkspacePatchTransactionConflictError(
+                    "补丁事务必须绑定当前主体仍有效的工作区"
+                )
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO workspace_patch_transactions (
+                        transaction_id, owner_id, workspace_id, status, item_count,
+                        total_bytes, manifest_sha256, created_at, completed_at, error_code
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                    """,
+                    (
+                        str(record.transaction_id),
+                        record.owner_id,
+                        str(record.workspace_id),
+                        record.status.value,
+                        record.item_count,
+                        record.total_bytes,
+                        record.manifest_sha256,
+                        record.created_at.isoformat(timespec="microseconds"),
+                    ),
+                )
+                connection.executemany(
+                    """
+                    INSERT INTO workspace_patch_transaction_items (
+                        transaction_id, ordinal, path, original_sha256, new_sha256,
+                        original_content, new_content, additions, deletions, hunks
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            str(item.transaction_id),
+                            item.ordinal,
+                            item.path,
+                            item.original_sha256,
+                            item.new_sha256,
+                            sqlite3.Binary(item.original_content),
+                            sqlite3.Binary(item.new_content),
+                            item.additions,
+                            item.deletions,
+                            item.hunks,
+                        )
+                        for item in normalized_items
+                    ],
+                )
+            except sqlite3.IntegrityError as error:
+                raise WorkspacePatchTransactionConflictError(
+                    "工作区已有活动补丁事务，或事务清单违反持久化约束"
+                ) from error
+        return record
+
+    @staticmethod
+    def _stored_workspace_patch_transaction(
+        row: sqlite3.Row,
+    ) -> WorkspacePatchTransactionRecord:
+        """将事务日志元数据转换为经过生命周期校验的模型。"""
+        return WorkspacePatchTransactionRecord(
+            transaction_id=UUID(row["transaction_id"]),
+            owner_id=row["owner_id"],
+            workspace_id=UUID(row["workspace_id"]),
+            status=WorkspacePatchTransactionStatus(row["status"]),
+            item_count=int(row["item_count"]),
+            total_bytes=int(row["total_bytes"]),
+            manifest_sha256=row["manifest_sha256"],
+            created_at=datetime.fromisoformat(row["created_at"]),
+            completed_at=(
+                datetime.fromisoformat(row["completed_at"])
+                if row["completed_at"] is not None
+                else None
+            ),
+            error_code=row["error_code"],
+        )
+
+    @staticmethod
+    def _stored_workspace_patch_transaction_item(
+        row: sqlite3.Row,
+    ) -> WorkspacePatchTransactionItem:
+        """将事务文件 BLOB 转换为摘要与内容绑定的不可变模型。"""
+        return WorkspacePatchTransactionItem(
+            transaction_id=UUID(row["transaction_id"]),
+            ordinal=int(row["ordinal"]),
+            path=row["path"],
+            original_sha256=row["original_sha256"],
+            new_sha256=row["new_sha256"],
+            original_content=bytes(row["original_content"]),
+            new_content=bytes(row["new_content"]),
+            additions=int(row["additions"]),
+            deletions=int(row["deletions"]),
+            hunks=int(row["hunks"]),
+        )
+
+    def _get_workspace_patch_transaction_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        transaction_id: UUID,
+    ) -> tuple[
+        WorkspacePatchTransactionRecord,
+        tuple[WorkspacePatchTransactionItem, ...],
+    ] | None:
+        """在调用方持有的 SQLite 写事务中读取事务元数据和恢复 BLOB。"""
+        row = connection.execute(
+            """
+            SELECT * FROM workspace_patch_transactions
+            WHERE transaction_id = ?
+            """,
+            (str(transaction_id),),
+        ).fetchone()
+        if row is None:
+            return None
+        record = self._stored_workspace_patch_transaction(row)
+        item_rows = connection.execute(
+            """
+            SELECT * FROM workspace_patch_transaction_items
+            WHERE transaction_id = ?
+            ORDER BY ordinal ASC
+            """,
+            (str(transaction_id),),
+        ).fetchall()
+        items = tuple(
+            self._stored_workspace_patch_transaction_item(item_row)
+            for item_row in item_rows
+        )
+        if record.status in {
+            WorkspacePatchTransactionStatus.PREPARED,
+            WorkspacePatchTransactionStatus.RECOVERY_REQUIRED,
+        }:
+            if len(items) != record.item_count:
+                raise WorkspacePatchTransactionConflictError(
+                    "活动补丁事务的恢复文件数量不完整"
+                )
+            if sum(
+                len(item.original_content) + len(item.new_content)
+                for item in items
+            ) != record.total_bytes:
+                raise WorkspacePatchTransactionConflictError(
+                    "活动补丁事务的恢复内容大小不一致"
+                )
+            if _workspace_patch_manifest_sha256(
+                record.transaction_id,
+                record.workspace_id,
+                items,
+            ) != record.manifest_sha256:
+                raise WorkspacePatchTransactionConflictError(
+                    "活动补丁事务的清单摘要不匹配"
+                )
+        elif items:
+            raise WorkspacePatchTransactionConflictError(
+                "已完成补丁事务不应继续保留文件正文"
+            )
+        return record, items
+
+    @contextmanager
+    def workspace_patch_transaction_lock(
+        self,
+        transaction_id: UUID,
+    ) -> Iterator[
+        tuple[
+            sqlite3.Connection,
+            tuple[
+                WorkspacePatchTransactionRecord,
+                tuple[WorkspacePatchTransactionItem, ...],
+            ] | None,
+        ]
+    ]:
+        """持有 SQLite 写锁期间检查并处理文件；崩溃会留下可恢复的 prepared 日志。"""
+        if not isinstance(transaction_id, UUID):
+            raise TypeError("transaction_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            stored = self._get_workspace_patch_transaction_in_transaction(
+                connection,
+                transaction_id,
+            )
+            yield connection, stored
+
+    def get_pending_workspace_patch_transaction(
+        self,
+        owner_id: str,
+        workspace_id: UUID,
+    ) -> tuple[
+        WorkspacePatchTransactionRecord,
+        tuple[WorkspacePatchTransactionItem, ...],
+    ] | None:
+        """读取指定主体/工作区唯一的活动补丁事务。"""
+        owner_id = self._validate_workspace_owner_id(owner_id)
+        if not isinstance(workspace_id, UUID):
+            raise TypeError("workspace_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            row = connection.execute(
+                """
+                SELECT transaction_id FROM workspace_patch_transactions
+                WHERE owner_id = ? AND workspace_id = ?
+                  AND status IN ('prepared', 'recovery_required')
+                """,
+                (owner_id, str(workspace_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            stored = self._get_workspace_patch_transaction_in_transaction(
+                connection,
+                UUID(row["transaction_id"]),
+            )
+            if stored is None:
+                raise WorkspacePatchTransactionConflictError("补丁事务日志意外消失")
+            return stored
+
+    def get_workspace_patch_transaction(
+        self,
+        transaction_id: UUID,
+    ) -> tuple[
+        WorkspacePatchTransactionRecord,
+        tuple[WorkspacePatchTransactionItem, ...],
+    ] | None:
+        """读取事务状态；终态只保留清单摘要，不保留原始文件正文。"""
+        if not isinstance(transaction_id, UUID):
+            raise TypeError("transaction_id 必须是 UUID")
+        with self._event_store.transaction() as connection:
+            return self._get_workspace_patch_transaction_in_transaction(
+                connection,
+                transaction_id,
+            )
+
+    @staticmethod
+    def finish_workspace_patch_transaction_in_transaction(
+        connection: sqlite3.Connection,
+        transaction_id: UUID,
+        *,
+        status: WorkspacePatchTransactionStatus,
+        completed_at: datetime,
+    ) -> WorkspacePatchTransactionRecord:
+        """在文件操作使用的同一 SQLite 事务中完成或回滚事务日志。"""
+        if not connection.in_transaction:
+            raise RuntimeStoreError("完成补丁事务需要活动中的 SQLite 事务")
+        if status not in {
+            WorkspacePatchTransactionStatus.COMMITTED,
+            WorkspacePatchTransactionStatus.ROLLED_BACK,
+        }:
+            raise ValueError("补丁事务只能完成为 committed 或 rolled_back")
+        timestamp = normalize_utc_timestamp(completed_at, "completed_at")
+        cursor = connection.execute(
+            """
+            UPDATE workspace_patch_transactions
+            SET status = ?, completed_at = ?, error_code = NULL
+            WHERE transaction_id = ?
+              AND status IN ('prepared', 'recovery_required')
+            """,
+            (
+                status.value,
+                timestamp.isoformat(timespec="microseconds"),
+                str(transaction_id),
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise WorkspacePatchTransactionConflictError(
+                "补丁事务已完成、已消失或不再处于活动状态"
+            )
+        connection.execute(
+            """
+            DELETE FROM workspace_patch_transaction_items
+            WHERE transaction_id = ?
+            """,
+            (str(transaction_id),),
+        )
+        row = connection.execute(
+            """
+            SELECT * FROM workspace_patch_transactions
+            WHERE transaction_id = ?
+            """,
+            (str(transaction_id),),
+        ).fetchone()
+        return SQLiteRuntimeStore._stored_workspace_patch_transaction(row)
+
+    @staticmethod
+    def mark_workspace_patch_transaction_recovery_required_in_transaction(
+        connection: sqlite3.Connection,
+        transaction_id: UUID,
+        *,
+        error_code: str,
+    ) -> WorkspacePatchTransactionRecord:
+        """保留恢复 BLOB 并阻止新的事务覆盖未解决的工作区状态。"""
+        if not connection.in_transaction:
+            raise RuntimeStoreError("标记补丁恢复状态需要活动中的 SQLite 事务")
+        if not isinstance(error_code, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_code):
+            raise ValueError("error_code 必须是稳定的小写机器代码")
+        cursor = connection.execute(
+            """
+            UPDATE workspace_patch_transactions
+            SET status = 'recovery_required', error_code = ?
+            WHERE transaction_id = ?
+              AND status IN ('prepared', 'recovery_required')
+            """,
+            (error_code, str(transaction_id)),
+        )
+        if cursor.rowcount != 1:
+            raise WorkspacePatchTransactionConflictError(
+                "补丁事务已完成、已消失或不再处于活动状态"
+            )
+        row = connection.execute(
+            """
+            SELECT * FROM workspace_patch_transactions
+            WHERE transaction_id = ?
+            """,
+            (str(transaction_id),),
+        ).fetchone()
+        return SQLiteRuntimeStore._stored_workspace_patch_transaction(row)
 
     def record_workspace_change_review(
         self,
