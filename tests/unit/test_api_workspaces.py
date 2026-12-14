@@ -98,6 +98,8 @@ async def test_workspace_routes_fail_closed_without_host_dependencies(tmp_path) 
         access_authorizer=None,
     )
     app = create_app(ForgeApiSettings(database_path=tmp_path / "api.db"))
+    assert "/workspaces" in app.openapi()["paths"]
+    assert "/workspaces/{workspace_id}" in app.openapi()["paths"]
     route = get_route(router, "/workspaces")
 
     async with app.router.lifespan_context(app):
