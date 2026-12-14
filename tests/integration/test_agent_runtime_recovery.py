@@ -701,6 +701,7 @@ async def test_confirmed_not_executed_tool_runs_once_after_recovery(tmp_path) ->
         RuntimeEventType.TOOL_CALL_STARTED,
         RuntimeEventType.TOOL_CALL_COMPLETED,
     }] == [
+        RuntimeEventType.TOOL_CALL_STARTED,
         RuntimeEventType.TOOL_CALL_RECONCILED,
         RuntimeEventType.TOOL_CALL_STARTED,
         RuntimeEventType.TOOL_CALL_COMPLETED,
