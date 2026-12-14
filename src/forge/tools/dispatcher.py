@@ -1,9 +1,11 @@
 """校验、授权并执行模型提出的工具调用。"""
 
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from math import isfinite
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from jsonschema import Draft202012Validator
@@ -19,13 +21,16 @@ from forge.models import (
     ToolError,
     ToolResult,
 )
-from forge.runtime.stop_controller import StopController
 from forge.security.permissions import (
     PermissionAction,
     PermissionDecision,
     PermissionEngine,
 )
 from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
+
+if TYPE_CHECKING:
+    from forge.runtime.stop_controller import StopController
+
 
 # 工具必须显式提供异步处理函数；同步阻塞工作应由工具后端自行移入线程或子进程。
 ToolHandler = Callable[[Mapping[str, JsonValue]], Awaitable[str]]
@@ -82,6 +87,9 @@ class ToolDispatcher:
         stop_controller: StopController | None = None,
         tool_timeout_seconds: float = 30.0,
     ) -> None:
+        # 避免独立导入沙盒时通过 runtime.__init__ 循环加载 ToolDispatcher。
+        from forge.runtime.stop_controller import StopController
+
         if not isinstance(registry, ToolRegistry):
             raise TypeError("registry 必须是 ToolRegistry 实例")
         if isinstance(tool_timeout_seconds, bool) or not isinstance(
