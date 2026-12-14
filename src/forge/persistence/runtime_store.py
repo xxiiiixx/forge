@@ -18,12 +18,14 @@ from forge.events import (
     RuntimeEventType,
     ToolCallCompletedData,
     ToolCallFailedData,
+    ToolApprovalOutcome,
     ToolCallReconciledData,
     ToolCallReconciliationOutcome,
     ToolCallStartedData,
 )
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
+from forge.security.permissions import PermissionRequestBinding
 from forge.validation import normalize_utc_timestamp
 
 
@@ -49,6 +51,10 @@ class MessageSequenceConflictError(RuntimeStoreError):
 
 class ToolInvocationConflictError(RuntimeStoreError):
     """工具调用记录的生命周期、参数或结果关联发生冲突。"""
+
+
+class ToolApprovalConflictError(RuntimeStoreError):
+    """工具审批请求的绑定、状态或一次性决策发生冲突。"""
 
 
 class WorkerLeaseConflictError(RuntimeStoreError):
@@ -139,6 +145,14 @@ class StoredMessage(ImmutableModel):
     message: Message = Field(description="标准化且不可变的消息内容")
 
 
+
+
+class ToolApprovalStatus(StrEnum):
+    """持久化审批请求的生命周期状态。"""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
 class ToolInvocationStatus(StrEnum):
@@ -322,6 +336,88 @@ class StoredToolInvocation(ImmutableModel):
         return self
 
 
+class ToolApprovalDraft(ImmutableModel):
+    """与 waiting_for_approval 状态和审批事件原子创建的请求。"""
+
+    approval_id: UUID = Field(default_factory=uuid4, description="审批请求唯一标识")
+    binding: PermissionRequestBinding = Field(description="绑定运行、调用、参数和策略的审批指纹")
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="审批请求创建时间",
+    )
+
+    @field_validator("created_at")
+    @classmethod
+    def normalize_created_at(cls, value: datetime) -> datetime:
+        """将审批请求创建时间统一为 UTC。"""
+        return normalize_utc_timestamp(value, "created_at")
+
+
+class ToolApprovalResolutionDraft(ImmutableModel):
+    """待与运行状态和审批事件原子提交的一次性审批决策。"""
+
+    approval_id: UUID = Field(description="审批请求唯一标识")
+    outcome: ToolApprovalOutcome = Field(description="批准或拒绝")
+    reviewer_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="已认证的审批操作者标识",
+    )
+    resolved_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="审批决策时间",
+    )
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def validate_reviewer_id(cls, value: str) -> str:
+        """审批人标识必须是规范化的非空文本。"""
+        if not value or value != value.strip():
+            raise ValueError("reviewer_id 不能为空或包含首尾空白")
+        return value
+
+    @field_validator("resolved_at")
+    @classmethod
+    def normalize_resolved_at(cls, value: datetime) -> datetime:
+        """将审批决策时间统一为 UTC。"""
+        return normalize_utc_timestamp(value, "resolved_at")
+
+
+class StoredToolApproval(ImmutableModel):
+    """SQLite 中持久化的一次审批请求及其不可变决策记录。"""
+
+    approval_id: UUID = Field(description="审批请求唯一标识")
+    binding: PermissionRequestBinding = Field(description="不可变的审批请求绑定")
+    status: ToolApprovalStatus = Field(description="审批请求当前状态")
+    created_at: datetime = Field(description="审批请求创建时间")
+    resolved_at: datetime | None = Field(default=None, description="审批决策时间")
+    reviewer_id: str | None = Field(default=None, description="已认证的审批操作者标识")
+
+    @field_validator("created_at", "resolved_at")
+    @classmethod
+    def normalize_timestamps(
+        cls,
+        value: datetime | None,
+        info: object,
+    ) -> datetime | None:
+        """校验时间戳并统一为 UTC。"""
+        if value is None:
+            return None
+        return normalize_utc_timestamp(value, getattr(info, "field_name", "timestamp"))
+
+    @model_validator(mode="after")
+    def validate_lifecycle(self) -> "StoredToolApproval":
+        """确保待审批与已决策记录的时间和审批人字段一致。"""
+        if self.resolved_at is not None and self.resolved_at < self.created_at:
+            raise ValueError("resolved_at 不能早于 created_at")
+        if self.status == ToolApprovalStatus.PENDING:
+            if self.resolved_at is not None or self.reviewer_id is not None:
+                raise ValueError("pending 审批不能包含决策时间或审批人")
+        elif self.resolved_at is None or self.reviewer_id is None:
+            raise ValueError("已决策审批必须包含 resolved_at 和 reviewer_id")
+        return self
+
+
 class SQLiteRuntimeStore:
     """将 RunState、会话消息和 RuntimeEvent 写入同一个 SQLite 事务。
 
@@ -331,7 +427,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 4
+    _SCHEMA_VERSION = 5
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -615,6 +711,49 @@ class SQLiteRuntimeStore:
                     """
                     INSERT INTO runtime_store_schema_migrations (version, applied_at)
                     VALUES (4, ?)
+                    """,
+                    (datetime.now(UTC).isoformat(),),
+                )
+
+
+            if current_version < 5:
+                connection.execute(
+                    """
+                    CREATE TABLE tool_approvals (
+                        approval_id TEXT PRIMARY KEY,
+                        run_id TEXT NOT NULL,
+                        tool_call_id TEXT NOT NULL,
+                        binding_json TEXT NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN ('pending', 'approved', 'rejected')
+                        ),
+                        created_at TEXT NOT NULL,
+                        resolved_at TEXT,
+                        reviewer_id TEXT,
+                        UNIQUE (run_id, tool_call_id),
+                        FOREIGN KEY (run_id, tool_call_id)
+                            REFERENCES tool_invocations (run_id, tool_call_id)
+                            ON DELETE RESTRICT,
+                        CHECK (
+                            (status = 'pending' AND resolved_at IS NULL
+                             AND reviewer_id IS NULL)
+                            OR
+                            (status IN ('approved', 'rejected')
+                             AND resolved_at IS NOT NULL AND reviewer_id IS NOT NULL)
+                        )
+                    )
+                    """
+                )
+                connection.execute(
+                    """
+                    CREATE INDEX idx_tool_approvals_run_status
+                    ON tool_approvals (run_id, status, created_at)
+                    """
+                )
+                connection.execute(
+                    """
+                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
+                    VALUES (5, ?)
                     """,
                     (datetime.now(UTC).isoformat(),),
                 )
