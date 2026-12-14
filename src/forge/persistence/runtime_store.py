@@ -12,7 +12,13 @@ from uuid import UUID, uuid4
 from pydantic import Field, field_validator, model_validator
 
 from forge.base import ImmutableModel
-from forge.events import RunInterruptedData, RuntimeEvent, RuntimeEventType, ToolCallStartedData
+from forge.events import (
+    RunInterruptedData,
+    RuntimeEvent,
+    RuntimeEventType,
+    ToolCallReconciledData,
+    ToolCallStartedData,
+)
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
 from forge.validation import normalize_utc_timestamp
@@ -1636,6 +1642,56 @@ class SQLiteRuntimeStore:
             raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
         if set(reconciliation_ids) & (set(draft_ids) | set(result_ids)):
             raise ValueError("同一事务不能重复处理同一条工具调用记录")
+
+        result_by_id = {item.tool_call_id: item for item in invocation_result_items}
+        reconciliation_by_id = {
+            item.tool_call_id: item for item in reconciliation_items
+        }
+        reconciliation_events: dict[UUID, RuntimeEventDraft] = {}
+        for event in event_items:
+            if event.type != RuntimeEventType.TOOL_CALL_RECONCILED:
+                continue
+            if not isinstance(event.data, ToolCallReconciledData):
+                raise ValueError("TOOL_CALL_RECONCILED 必须使用 ToolCallReconciledData")
+            tool_call_id = event.data.tool_call_id
+            if tool_call_id in reconciliation_events:
+                raise ValueError("同一事务不能重复记录同一工具调用的人工对账事件")
+            reconciliation_events[tool_call_id] = event
+
+            if event.data.resolution == "not_executed":
+                draft = reconciliation_by_id.get(tool_call_id)
+                if (
+                    draft is None
+                    or event.data.result_message_id is not None
+                    or event.created_at != draft.reconciled_at
+                    or tool_call_id in result_by_id
+                ):
+                    raise ValueError("未执行对账事件必须与对应的 reconciliation draft 一致")
+            else:
+                draft = result_by_id.get(tool_call_id)
+                if (
+                    draft is None
+                    or event.data.result_message_id != draft.result_message_id
+                    or event.created_at != draft.finished_at
+                    or draft.result.name != event.data.name
+                    or draft.result.tool_call_id != tool_call_id
+                    or (
+                        event.data.resolution == "succeeded"
+                        and draft.result.error is not None
+                    )
+                    or (
+                        event.data.resolution == "failed"
+                        and draft.result.error is None
+                    )
+                ):
+                    raise ValueError("结果对账事件必须与同一事务中的工具结果一致")
+
+        if set(reconciliation_by_id) != {
+            tool_call_id
+            for tool_call_id, event in reconciliation_events.items()
+            if event.data.resolution == "not_executed"
+        }:
+            raise ValueError("每条未执行对账记录都必须有且只有一个审计事件")
 
         with self._event_store.transaction() as connection:
             row = self._get_run_row(connection, state.run_id)
