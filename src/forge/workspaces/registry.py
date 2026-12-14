@@ -388,6 +388,14 @@ class WorkspaceRegistry:
             # 持久化模式会在 get() 中重新确认 owner_id 和活动状态，确保
             # 其他进程注销后，旧 Registry 不能继续访问已撤销的目录。
             workspace = self.get(workspace_id)
+            if self._runtime_store is not None:
+                # 多文件补丁可能在进程中断后留下逐文件发布的中间状态。
+                # 在任何文件工具获得访问权之前，先用 SQLite 恢复日志完成事务。
+                from forge.workspaces.patching import (
+                    recover_pending_workspace_patch_transaction,
+                )
+
+                recover_pending_workspace_patch_transaction(self, workspace)
             yield workspace
 
     def list(self) -> tuple[Workspace, ...]:
@@ -403,6 +411,9 @@ class WorkspaceRegistry:
         """从登记表移除工作区，不删除也不修改其目录内容。"""
         if not isinstance(workspace_id, UUID):
             raise TypeError("workspace_id 必须是 UUID")
+        # 先恢复可能中断的补丁事务；仓储还会在注销事务中再次检查活动日志。
+        with self.access(workspace_id):
+            pass
         # get() 会在持久化模式下加载其他进程新登记的工作区并校验归属。
         workspace = self.get(workspace_id)
         with self._lock:
