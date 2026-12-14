@@ -1001,7 +1001,6 @@ class SQLiteRuntimeStore:
                 state.run_id,
                 lease_token,
                 at=lease_at,
-                allow_expired=state.status != RunStatus.RUNNING,
             )
             self._check_run_revision(row, state, expected_revision)
             self._check_message_cursor(connection, state)
@@ -1541,15 +1540,18 @@ class SQLiteRuntimeStore:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
+            previous_state = RunState.model_validate_json(row["payload_json"])
             self._check_run_lease_in_transaction(
                 connection,
                 state.run_id,
                 lease_token,
                 at=lease_at,
-                allow_expired=state.status != RunStatus.RUNNING,
+                allow_expired=(
+                    previous_state.status == RunStatus.INTERRUPTED
+                    and state.status == RunStatus.QUEUED
+                ),
             )
             self._check_run_revision(row, state, expected_revision)
-            previous_state = RunState.model_validate_json(row["payload_json"])
             if (
                 state.tool_call_count - previous_state.tool_call_count
                 != len(invocation_items)
