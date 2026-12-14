@@ -4,7 +4,7 @@
 
 > **当前状态（2026-12-14）：** 项目已完成核心数据协议、最小 Agent 执行循环、工具注册与调度，以及 SQLite 事件和运行状态仓储。AgentRuntime 已可选接入 SQLiteRuntimeStore，原子保存用户输入、模型响应、工具调用执行日志、工具结果、运行状态和生命周期事件。
 > RecoveryPlanner、RecoveryCoordinator 与 AgentRuntime.resume() 已完成安全恢复执行闭环。Worker 租约与心跳也已接入：AgentRuntime 认领任务后持续续租，所有运行状态和工具执行边界都验证 fencing token；WorkerLeaseReaper 会原子回收心跳过期或租约失效的 running 任务，并生成 interrupted 事件。最终回答消息、completed 状态、RUN_COMPLETED 事件及 Outbox 也在同一 SQLite 事务中提交，避免进程崩溃后留下不一致的半完成记录。
-> 当前仍未实现真实模型供应商、内置编程工具、工作区安全边界、完整审批与人工对账工作流、执行沙箱、FastAPI 或 Web 前端。WorkerLeaseReaper 已提供后台循环，但需要未来应用入口负责启动和停止。
+> 未知且不可安全重放的工具调用已支持第一版人工对账：可核实未执行后重新执行，或补录成功/失败结果，并原子记录结果消息、运行计数和审计事件。当前仍未实现真实模型供应商、内置编程工具、工作区安全边界、完整审批与操作者认证/授权、执行沙箱、FastAPI 或 Web 前端。WorkerLeaseReaper 已提供后台循环，但需要未来应用入口负责启动和停止。
 
 ## 项目方向
 
@@ -21,7 +21,7 @@
 | 模型适配 | 与供应商无关的异步 ModelAdapter 协议 | 没有真实供应商适配器；测试使用 ScriptedModelAdapter |
 | AgentRuntime | 模型响应、工具调用、工具结果和最终回答组成的执行闭环；持久化模式自动认领任务、维持 Worker 心跳，并在每次状态/工具提交时验证运行租约；最终回答与 completed 状态及完成事件原子提交 | 需要宿主应用启动 WorkerLeaseReaper；没有完整人工对账工作流 |
 | RecoveryPlanner | 校验消息游标、完整会话历史、工具调用关联、参数摘要、执行结果和剩余预算；生成 execute / replay / reuse_result / manual_review 动作 | 纯逻辑组件，不访问数据库、不修改状态、不执行工具 |
-| RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验，并通过 revision CAS 原子重新入队；支持重复接管已恢复的 queued 任务 | 不执行工具；未知且不可安全重放的调用仍保持中断状态，等待后续人工对账能力 |
+| RecoveryCoordinator | 读取 SQLite 快照、运行恢复校验，并通过 revision CAS 原子重新入队；可人工核对未知的非 replay_safe 工具调用并原子补录结果 | 不执行工具；外部事实核实由操作者负责，身份认证/授权与完整审批流程尚未实现 |
 | WorkerLeaseReaper | 周期检测 Worker/运行租约失效，原子将失联 running 任务标记为 interrupted 并写入事件 | 后台循环需由应用生命周期启动；只回收 running，不处理审批/输入等待任务 |
 | StopController | 模型轮数、运行时长、Token 预算及取消请求的执行边界检查 | 不能单独中断已经发出的模型请求或正在执行的工具 |
 | ToolRegistry / ToolDispatcher | 工具定义注册、JSON Schema 参数校验、授权回调、超时、输出大小限制；只读并发与 replay_safe 重放策略分别声明 | 没有内置文件、搜索、Shell 或 Git 工具；授权回调不包含审批工作流 |
@@ -36,7 +36,7 @@
 - 只读文件系统、代码搜索、补丁应用及 Git 工具。
 - 工作区登记、路径边界检查和完整的 PermissionEngine / 用户审批流程。
 - Docker 或其他隔离执行后端。
-- 对执行结果未知的非 replay_safe 工具进行人工对账与审批交互。
+- 对执行结果未知的非 replay_safe 工具进行人工对账；完整审批交互后续实现。
 - WorkerLeaseReaper 后台循环尚未接入未来 FastAPI/Worker 应用的启动与关闭生命周期。
 - SSE 事件流、断线续传和本地 API 身份认证。
 - FastAPI 服务、React + TypeScript Web 应用。
