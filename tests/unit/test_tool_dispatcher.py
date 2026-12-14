@@ -279,7 +279,9 @@ def test_dispatcher_exposes_permission_engine_for_runtime_coordination() -> None
     )
 
     assert dispatcher.permission_engine is engine
-    assert dispatcher.evaluate_permission(running_state(), make_call()).action == PermissionAction.ALLOW
+    decision = dispatcher.evaluate_permission(running_state(), make_call())
+    assert decision is not None
+    assert decision.action == PermissionAction.ALLOW
 
 
 @pytest.mark.asyncio
