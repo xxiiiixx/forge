@@ -11,11 +11,11 @@ import pytest
 from forge.events import (
     RunStartedData,
     RuntimeEventType,
-    ToolCallCompletedData,
-    ToolCallFailedData,
     ToolApprovalOutcome,
     ToolApprovalRequiredData,
     ToolApprovalResolvedData,
+    ToolCallCompletedData,
+    ToolCallFailedData,
     ToolCallStartedData,
 )
 from forge.models import (
@@ -33,16 +33,16 @@ from forge.persistence import (
     RuntimeEventDraft,
     SQLiteEventStore,
     SQLiteRuntimeStore,
+    RunConflictError,
     StoredToolInvocation,
+    ToolApprovalConflictError,
+    ToolApprovalDraft,
+    ToolApprovalResolutionDraft,
+    ToolApprovalStatus,
     ToolInvocationConflictError,
     ToolInvocationDraft,
     ToolInvocationResultDraft,
     ToolInvocationStatus,
-    ToolApprovalDraft,
-    ToolApprovalResolutionDraft,
-    ToolApprovalStatus,
-    ToolApprovalConflictError,
-    RunConflictError,
 )
 from forge.security.permissions import PermissionRequestBinding
 
@@ -672,7 +672,6 @@ def test_runtime_store_migrates_existing_schema_version_one(tmp_path) -> None:
             "UPDATE runtime_runs SET payload_json = ? WHERE run_id = ?",
             (json.dumps(legacy_payload), str(state.run_id)),
         )
-        connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_approvals")
         connection.execute("DROP TABLE tool_invocations")
         connection.execute("DROP TABLE runtime_run_leases")
