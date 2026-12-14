@@ -3,9 +3,9 @@
 from forge.workspaces.file_access import (
     WorkspaceCodeSearcher,
     WorkspaceFileDecodeError,
+    WorkspaceFileExistsError,
     WorkspaceFileReader,
     WorkspaceFileTooLargeError,
-    WorkspaceFileExistsError,
     WorkspaceFileWriter,
     WorkspaceSearchMatch,
     WorkspaceSearchResult,
