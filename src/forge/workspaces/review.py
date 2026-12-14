@@ -14,7 +14,11 @@ from pydantic import Field, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.validation import normalize_utc_timestamp
 from forge.workspaces.file_access import WorkspaceFileReader, WorkspaceFileTooLargeError
-from forge.workspaces.git_access import WorkspaceGitChange, WorkspaceGitFileStat, WorkspaceGitInspector
+from forge.workspaces.git_access import (
+    WorkspaceGitChange,
+    WorkspaceGitFileStat,
+    WorkspaceGitInspector,
+)
 from forge.workspaces.registry import (
     WorkspaceError,
     WorkspaceRegistry,
@@ -171,7 +175,11 @@ class WorkspaceChangeReview(ImmutableModel):
 
         ready = (
             self.sensitive_changes_omitted == 0
-            and all(item.hash_state in {"hashed", "deleted"} for item in self.files)
+            and "submodules_not_reviewed" not in self.warnings
+            and all(
+                item.hash_state in {"hashed", "deleted"} and not item.conflicted
+                for item in self.files
+            )
         )
         if self.verification_ready != ready:
             raise ValueError("verification_ready 与文件证据完整性不一致")
@@ -395,9 +403,18 @@ class WorkspaceChangeReviewer:
             if status.sensitive_changes_omitted:
                 warnings.add("some_sensitive_paths_were_omitted")
 
+            if any(item.conflicted for item in files):
+                warnings.add("merge_conflicts_require_manual_review")
+            if self._has_gitmodules(workspace_id, status.changes):
+                warnings.add("submodules_not_reviewed")
+
             verification_ready = (
                 status.sensitive_changes_omitted == 0
-                and all(item.hash_state in {"hashed", "deleted"} for item in files)
+                and "submodules_not_reviewed" not in warnings
+                and all(
+                    item.hash_state in {"hashed", "deleted"} and not item.conflicted
+                    for item in files
+                )
             )
             reviewed_at = normalize_utc_timestamp(self._clock(), "reviewed_at")
             payload: dict[str, object] = {
@@ -478,6 +495,20 @@ class WorkspaceChangeReviewer:
             reason=None if matches else "workspace_changed",
             checked_at=checked_at,
         )
+
+    def _has_gitmodules(
+        self,
+        workspace_id: UUID,
+        changes: tuple[WorkspaceGitChange, ...],
+    ) -> bool:
+        """检测仓库是否声明 Git submodule；其内容不在本审查器的授权范围内。"""
+        if any(change.path == ".gitmodules" for change in changes):
+            return True
+        try:
+            self._reader.read_bytes(workspace_id, ".gitmodules")
+        except WorkspaceError:
+            return False
+        return True
 
     def _review_file(
         self,
