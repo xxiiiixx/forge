@@ -305,6 +305,10 @@ def test_invocation_argument_digest_must_match_persisted_assistant_message(store
     queued = make_state()
     runtime_store.create_run(queued)
     running = queued.transition(RunStatus.RUNNING, at=STARTED)
+    running, _, _ = runtime_store.commit_run_update(
+        running,
+        expected_revision=0,
+    )
     call = make_tool_call()
     assistant = Message(
         role=MessageRole.ASSISTANT,

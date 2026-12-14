@@ -843,7 +843,7 @@ async def test_persistent_tool_error_saves_failed_tool_event(persistent_stores) 
     assert invocation is not None
     assert invocation.status == ToolInvocationStatus.FAILED
     assert invocation.started_at is None
-    assert events[2].data.error_code == "tool_not_found"
+    assert events[1].data.error_code == "tool_not_found"
 
 
 @pytest.mark.asyncio
