@@ -1109,6 +1109,30 @@ class AgentRuntime:
                     }
                 )
                 raise RecoveryBlockedError(blocked_plan)
+            approval = self._runtime_store.get_tool_approval_for_call(
+                plan.run_id,
+                action.tool_call_id,
+            )
+            if (
+                approval is not None
+                and approval.status == ToolApprovalStatus.APPROVED
+                and approval.consumed_at is not None
+                and action.kind == RecoveryActionKind.REPLAY
+            ):
+                issue = RecoveryIssue(
+                    code="approval_already_consumed",
+                    message="该工具调用的审批凭据已消费，不能在崩溃恢复时自动重放",
+                    tool_call_id=action.tool_call_id,
+                )
+                blocked_plan = plan.model_copy(
+                    update={
+                        "issues": (*plan.issues, issue),
+                        "validation": plan.validation.model_copy(
+                            update={"tool_calls_reconciled": False}
+                        ),
+                    }
+                )
+                raise RecoveryBlockedError(blocked_plan)
             if action.kind != RecoveryActionKind.REPLAY:
                 continue
             try:
