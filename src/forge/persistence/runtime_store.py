@@ -27,7 +27,7 @@ from forge.events import (
 )
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
-from forge.security.permissions import PermissionRequestBinding
+from forge.models.approval import PermissionRequestBinding
 from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
 
