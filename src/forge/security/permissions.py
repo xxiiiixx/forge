@@ -1,8 +1,11 @@
 """确定性的工具权限策略与审批请求绑定。"""
 
+from __future__ import annotations
+
 import hashlib
 import json
 from enum import StrEnum
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
 from pydantic import Field, field_validator, model_validator
@@ -10,7 +13,9 @@ from pydantic import Field, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.models import RunState, ToolCall
 from forge.models.approval import PermissionRequestBinding
-from forge.tools.registry import ToolDefinition
+
+if TYPE_CHECKING:
+    from forge.tools.registry import ToolDefinition
 from forge.validation import validate_non_blank, validate_trimmed_name
 
 
@@ -152,8 +157,8 @@ class PermissionEngine:
         """评估一次调用；未匹配规则时严格采用默认拒绝策略。"""
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
-        if not isinstance(tool, ToolDefinition):
-            raise TypeError("tool 必须是 ToolDefinition 实例")
+        if not isinstance(getattr(tool, "name", None), str):
+            raise TypeError("tool 必须提供字符串类型的 name")
         if not isinstance(call, ToolCall):
             raise TypeError("call 必须是 ToolCall 实例")
         if tool.name != call.name:
