@@ -295,17 +295,20 @@ class StoredToolInvocation(ImmutableModel):
                 )
             ):
                 raise ValueError("prepared 调用不能包含执行时间或结果")
-        elif self.status in {
-            ToolInvocationStatus.EXECUTING,
-            ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
-        }:
+        elif self.status == ToolInvocationStatus.EXECUTING:
             if self.started_at is None:
-                raise ValueError(f"{self.status.value} 调用必须包含 started_at")
+                raise ValueError("executing 调用必须包含 started_at")
             if any(
                 value is not None
                 for value in (self.finished_at, self.result_message_id, self.result)
             ):
-                raise ValueError(f"{self.status.value} 调用不能包含完成时间或结果")
+                raise ValueError("executing 调用不能包含完成时间或结果")
+        elif self.status == ToolInvocationStatus.RECONCILED_NOT_EXECUTED:
+            if any(
+                value is not None
+                for value in (self.started_at, self.finished_at, self.result_message_id, self.result)
+            ):
+                raise ValueError("reconciled_not_executed 调用不能包含执行时间或结果")
         elif self.status == ToolInvocationStatus.SUCCEEDED:
             if (
                 self.started_at is None
@@ -1364,6 +1367,7 @@ class SQLiteRuntimeStore:
             if invocation.status not in {
                 ToolInvocationStatus.PREPARED,
                 ToolInvocationStatus.EXECUTING,
+                ToolInvocationStatus.RECONCILED_NOT_EXECUTED,
             }:
                 raise ToolInvocationConflictError(
                     f"工具调用 {draft.tool_call_id} 已处于 {invocation.status.value}"
@@ -1441,7 +1445,7 @@ class SQLiteRuntimeStore:
             connection.execute(
                 """
                 UPDATE tool_invocations
-                SET status = ?
+                SET status = ?, started_at = NULL
                 WHERE run_id = ? AND tool_call_id = ? AND status = ?
                 """,
                 (
