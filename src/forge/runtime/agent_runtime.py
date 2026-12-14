@@ -44,7 +44,6 @@ from forge.persistence import (
     RunNotFoundError,
     RuntimeEventDraft,
     SQLiteRuntimeStore,
-    StoredToolApproval,
     ToolApprovalConflictError,
     ToolApprovalDraft,
     ToolApprovalResolutionDraft,
