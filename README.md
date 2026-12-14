@@ -97,7 +97,7 @@ uv run ruff check .
 uv run python -m compileall -q src tests
 ```
 
-Worker 租约与恢复（PR #22–26）、工作区安全边界与文件工具（PR #27–31、#38、#40）、确定性权限策略与审批运行时（PR #33–36）、宿主注入认证/授权的审批 API（PR #39）均已合并到 main。PR #40 的 GitHub Actions 验证 `565 passed`，Ruff 与 Python compileall 均通过。
+Worker 租约与恢复（PR #22–26）、工作区安全边界与文件工具（PR #27–31、#38、#40–#41）、确定性权限策略与审批运行时（PR #33–36）、宿主注入认证/授权的审批 API（PR #39）均已合并到 main。PR #41 的 GitHub Actions 验证 `580 passed`，Ruff 与 Python compileall 均通过。
 
 ## 设计文档
 
