@@ -94,7 +94,12 @@ def create_approval_router(
                 detail="审批 API 尚未配置身份认证和运行访问策略",
             )
         principal = await _maybe_await(principal_resolver(request))
-        if not isinstance(principal, str) or not principal or principal != principal.strip():
+        if (
+            not isinstance(principal, str)
+            or not principal
+            or len(principal) > 128
+            or principal != principal.strip()
+        ):
             raise HTTPException(status_code=401, detail="身份认证失败")
 
         store = getattr(request.app.state, "runtime_store", None)
