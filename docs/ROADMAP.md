@@ -129,12 +129,12 @@
 
 ## 最近一次验证
 
-- 对应 PR：#42（实现不可变工作区变更审查快照与有效性验证）
-- 相关前置合并：PR #22–#41（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环和宿主注入认证/授权的审批 API）
-- GitHub Actions：PR #42 Push #807
-- pytest：`593 passed`
+- 对应 PR：#44（将全部工作区工具与持久化审查账本组合为 AgentRuntime 工具集）
+- 相关前置合并：PR #22–#43（Worker 租约与恢复、工作区安全文件工具、只读 Git 检查、权限策略、审批账本、AgentRuntime 审批闭环、审批 API 和持久化工作区审查账本）
+- GitHub Actions：PR #44 Push #875
+- pytest：`602 passed`
 - Ruff：通过
 - Python compileall：通过
-- 本次新增覆盖：HEAD/index blob OID 与文件模式、NUL 分隔 numstat 和特殊文件名、暂存/未暂存行数、敏感路径内容不读取、嵌套未跟踪目录、删除/新增/冲突文件、自动化与依赖配置风险、快照稳定性、工作区变更检测、submodule 限制、证据不完整时 fail closed，以及 ToolDispatcher 授权和参数校验。
+- 本次新增覆盖：九个工作区工具统一注册、默认拒绝和显式只读授权、写入工具未授权时保持拒绝、审查账本使用可信 executing 调用上下文持久化，以及 AgentRuntime 与审查账本共享同一 SQLiteRuntimeStore。
 
 每次合并代码后，应根据最新 main 的实现和 CI 结果更新本路线图；不得仅因为 PR 合并就将尚未接通的端到端能力标记为完成。
