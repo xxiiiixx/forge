@@ -236,6 +236,26 @@ class ToolDispatcher:
             call.name in self._handlers or call.name in self._contextual_handlers
         )
 
+    def argument_error(self, call: ToolCall) -> ToolResult | None:
+        """审批前和执行前使用同一份参数契约，失败时只返回工具错误。"""
+        try:
+            tool = self._registry.get(call.name)
+        except ToolNotFoundError:
+            return self._error(call, "tool_not_found", "请求的工具未注册")
+        schema = cast(dict[str, JsonValue], tool.model_dump(mode="python")["parameters"])
+        arguments = cast(dict[str, JsonValue], call.model_dump(mode="python")["arguments"])
+        try:
+            _reject_remote_references(schema)
+            Draft202012Validator.check_schema(schema)
+            validator = Draft202012Validator(schema)
+            validator.validate(arguments)
+        except ValidationError:
+            return self._error(call, "invalid_tool_arguments", "工具参数不符合声明的 JSON Schema")
+        except Exception:
+            # 无效 Schema、无法解析的引用或校验器错误都必须 fail closed。
+            return self._error(call, "invalid_tool_schema", "工具参数 Schema 无效或无法安全解析")
+        return None
+
     async def _dispatch_one(
         self,
         state: RunState,
@@ -265,6 +285,9 @@ class ToolDispatcher:
                 return self._error(call, "permission_denied", decision.reason)
             if decision.action == PermissionAction.REQUIRE_APPROVAL:
                 if approved_binding is None:
+                    invalid = self.argument_error(call)
+                    if invalid is not None:
+                        return invalid
                     return self._error(call, "approval_required", decision.reason)
                 if approved_binding != decision.approval_binding:
                     return self._error(
@@ -290,18 +313,10 @@ class ToolDispatcher:
             if allowed is not True:
                 return self._error(call, "permission_denied", "工具调用未获得执行授权")
 
-        schema = cast(dict[str, JsonValue], tool.model_dump(mode="python")["parameters"])
+        invalid = self.argument_error(call)
+        if invalid is not None:
+            return invalid
         arguments = cast(dict[str, JsonValue], call.model_dump(mode="python")["arguments"])
-        try:
-            _reject_remote_references(schema)
-            Draft202012Validator.check_schema(schema)
-            validator = Draft202012Validator(schema)
-            validator.validate(arguments)
-        except ValidationError:
-            return self._error(call, "invalid_tool_arguments", "工具参数不符合声明的 JSON Schema")
-        except Exception:
-            # 无效 Schema、无法解析的引用或校验器错误都必须 fail closed。
-            return self._error(call, "invalid_tool_schema", "工具参数 Schema 无效或无法安全解析")
 
         # 必须先将执行边界写入持久化日志，再调用可能产生外部副作用的处理函数。
         # 回调异常向上传播，确保数据库不可用时不会继续执行工具。
