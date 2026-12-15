@@ -44,6 +44,7 @@ from forge.persistence import (
     RunNotFoundError,
     RuntimeEventDraft,
     SQLiteRuntimeStore,
+    StoredToolApproval,
     ToolApprovalConflictError,
     ToolApprovalDraft,
     ToolApprovalResolutionDraft,
@@ -68,11 +69,10 @@ class AgentRunResult(ImmutableModel):
 
     state: RunState = Field(description="本次执行结束时的运行状态快照")
     messages: tuple[Message, ...] = Field(
-        description="包含输入、assistant 响应和工具结果的完整消息序列",
+        description="包含输入、assistant 响应和工具结果的完整消息序列"
     )
     final_message: Message | None = Field(
-        default=None,
-        description="任务成功完成时的最终 assistant 消息",
+        default=None, description="任务成功完成时的最终 assistant 消息"
     )
 
     @model_validator(mode="after")
@@ -136,9 +136,7 @@ class AgentRuntime:
             if heartbeat_interval_seconds is None
             else heartbeat_interval_seconds
         )
-        if isinstance(heartbeat_interval, bool) or not isinstance(
-            heartbeat_interval, (int, float)
-        ):
+        if isinstance(heartbeat_interval, bool) or not isinstance(heartbeat_interval, (int, float)):
             raise TypeError("heartbeat_interval_seconds 必须是数字")
         if (
             not math.isfinite(heartbeat_interval)
@@ -155,11 +153,15 @@ class AgentRuntime:
             raise ValueError("worker_id 必须是 1 到 128 个字符且不能包含首尾空白")
 
         permission_engine = dispatcher.permission_engine
-        if runtime_store is None and permission_engine is not None and (
-            permission_engine.policy.default_action == PermissionAction.REQUIRE_APPROVAL
-            or any(
-                rule.action == PermissionAction.REQUIRE_APPROVAL
-                for rule in permission_engine.policy.rules
+        if (
+            runtime_store is None
+            and permission_engine is not None
+            and (
+                permission_engine.policy.default_action == PermissionAction.REQUIRE_APPROVAL
+                or any(
+                    rule.action == PermissionAction.REQUIRE_APPROVAL
+                    for rule in permission_engine.policy.rules
+                )
             )
         ):
             raise ValueError("require_approval 权限策略必须配置 SQLiteRuntimeStore")
@@ -186,15 +188,6 @@ class AgentRuntime:
         """认领持久化任务并维持 Worker 心跳；内存模式直接执行。"""
         if not isinstance(_approval_resume, bool):
             raise TypeError("_approval_resume 必须是布尔值")
-        if self._runtime_store is None:
-            if _approval_resume:
-                raise ValueError("审批恢复必须配置 SQLiteRuntimeStore")
-            return await self._run_owned(
-                state,
-                messages,
-                _recovery_plan=_recovery_plan,
-            )
-
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
         transcript = list(messages)
@@ -202,6 +195,15 @@ class AgentRuntime:
             raise ValueError("运行至少需要一条输入消息")
         if any(not isinstance(message, Message) for message in transcript):
             raise TypeError("messages 中的每一项都必须是 Message")
+        if self._runtime_store is None:
+            if _approval_resume:
+                raise ValueError("审批恢复必须配置 SQLiteRuntimeStore")
+            if _recovery_plan is not None:
+                raise ValueError("恢复执行必须配置 SQLiteRuntimeStore")
+            if transcript[-1].role != MessageRole.USER:
+                raise ValueError("新运行的输入必须以 user 消息结束")
+            return await self._run_owned(state, transcript)
+
         if _approval_resume:
             if (
                 _recovery_plan is not None
@@ -229,9 +231,7 @@ class AgentRuntime:
 
         worker_lease = self._ensure_worker_lease()
         run_lease = self._runtime_store.claim_run(
-            state.run_id,
-            self._worker_id,
-            worker_lease.lease_token,
+            state.run_id, self._worker_id, worker_lease.lease_token
         )
         self._run_leases[state.run_id] = run_lease
         run_task = asyncio.current_task()
@@ -243,20 +243,14 @@ class AgentRuntime:
         )
         try:
             result = await self._run_owned(
-                state,
-                messages,
-                _recovery_plan=_recovery_plan,
-                _approval_resume=_approval_resume,
+                state, transcript, _recovery_plan=_recovery_plan, _approval_resume=_approval_resume
             )
         except BaseException:
             self._release_run_lease_if_stopped(state.run_id, run_lease.lease_token)
             raise
         else:
             if result.state.status != RunStatus.RUNNING:
-                self._runtime_store.release_run_lease(
-                    state.run_id,
-                    run_lease.lease_token,
-                )
+                self._runtime_store.release_run_lease(state.run_id, run_lease.lease_token)
             return result
         finally:
             heartbeat_task.cancel()
@@ -281,16 +275,12 @@ class AgentRuntime:
             except WorkerLeaseLostError:
                 self._worker_lease = None
         self._worker_lease = self._runtime_store.register_worker(
-            self._worker_id,
-            lease_seconds=self._worker_lease_seconds,
+            self._worker_id, lease_seconds=self._worker_lease_seconds
         )
         return self._worker_lease
 
     async def _heartbeat_worker(
-        self,
-        run_task: asyncio.Task[object],
-        worker_lease: WorkerLease,
-        run_lease: RunLease,
+        self, run_task: asyncio.Task[object], worker_lease: WorkerLease, run_lease: RunLease
     ) -> None:
         """持续续租；当前运行租约丢失时取消执行，避免失去所有权后继续写入。"""
         if self._runtime_store is None:
@@ -322,10 +312,7 @@ class AgentRuntime:
         try:
             state = self._runtime_store.get_run(run_id)
             if state is not None and state.status != RunStatus.RUNNING:
-                self._runtime_store.release_run_lease(
-                    run_id,
-                    lease_token,
-                )
+                self._runtime_store.release_run_lease(run_id, lease_token)
         except Exception:
             # 数据库不可用或租约已被回收时，保留现状并允许租约自然过期。
             return
@@ -333,42 +320,13 @@ class AgentRuntime:
     async def _run_owned(
         self,
         state: RunState,
-        messages: Sequence[Message],
+        transcript: list[Message],
         *,
         _recovery_plan: RecoveryPlan | None = None,
         _approval_resume: bool = False,
     ) -> AgentRunResult:
-        """执行新任务，或由内部恢复入口传入已验证的恢复计划。
-
-        新任务输入必须以 user 消息结束。持久化新任务只接受 queued；
-        恢复任务由 resume() 重建历史并提供匹配当前状态 revision 的计划。
-        内存模式仍允许调用方传入已经 running 的状态。
-        """
-        if not isinstance(state, RunState):
-            raise TypeError("state 必须是 RunState 实例")
-
-        transcript = list(messages)
-        if not transcript:
-            raise ValueError("运行至少需要一条输入消息")
-        if any(not isinstance(message, Message) for message in transcript):
-            raise TypeError("messages 中的每一项都必须是 Message")
-        if _approval_resume:
-            if (
-                self._runtime_store is None
-                or state.status != RunStatus.QUEUED
-                or state.resume_count != 0
-                or state.last_interrupted_at is not None
-                or state.pending_approvals
-                or transcript[-1].role != MessageRole.ASSISTANT
-                or not transcript[-1].tool_calls
-            ):
-                raise RunConflictError("审批恢复必须包含原始 assistant 工具调用")
-        elif _recovery_plan is None:
-            if transcript[-1].role != MessageRole.USER:
-                raise ValueError("新运行的输入必须以 user 消息结束")
-        else:
-            if self._runtime_store is None:
-                raise ValueError("恢复执行必须配置 SQLiteRuntimeStore")
+        """run 已校验输入。取得租约后再次核对恢复计划的版本和消息游标。"""
+        if _recovery_plan is not None:
             if (
                 state.status != RunStatus.QUEUED
                 or state.resume_count < 1
@@ -380,72 +338,42 @@ class AgentRuntime:
                 raise RunConflictError("恢复计划与当前 queued 运行快照不一致")
 
         if self._runtime_store is not None:
-            if _approval_resume:
-                previous_state = state
-                state = state.transition(RunStatus.RUNNING, at=self._now())
-                resumed_event = self._event_draft(
+            previous_state = state
+            state = state.transition(RunStatus.RUNNING, at=self._now())
+            if _approval_resume or _recovery_plan is not None:
+                reason = (
+                    "全部审批已处理，恢复原始工具调用批次"
+                    if _approval_resume
+                    else "恢复任务开始执行"
+                )
+                event = self._event_draft(
                     state,
                     RuntimeEventType.RUN_STATUS_CHANGED,
                     RunStatusChangedData(
-                        from_status=RunStatus.QUEUED,
-                        to_status=RunStatus.RUNNING,
-                        reason="全部审批已处理，恢复原始工具调用批次",
+                        from_status=RunStatus.QUEUED, to_status=RunStatus.RUNNING, reason=reason
                     ),
                 )
-                state = self._commit_update(
-                    previous_state,
-                    state,
-                    events=(resumed_event,),
-                )
-                state, transcript, approval_stopped = await self._execute_approved_tool_batch(
-                    state,
-                    transcript,
-                )
-                if approval_stopped:
+                state = self._commit_update(previous_state, state, events=(event,))
+                if _approval_resume:
+                    state, transcript, stopped = await self._execute_approved_tool_batch(
+                        state, transcript
+                    )
+                else:
+                    state, transcript, stopped = await self._execute_recovery_actions(
+                        state, transcript, _recovery_plan
+                    )
+                if stopped:
                     return AgentRunResult(state=state, messages=tuple(transcript))
-            elif _recovery_plan is None:
-                if state.status != RunStatus.QUEUED:
-                    raise ValueError("持久化模式只接受 queued 新任务；恢复请使用 resume()")
-                self._runtime_store.create_run(state)
-                previous_state = state
-                state = state.transition(RunStatus.RUNNING, at=self._now())
-                started_event = self._event_draft(
+            else:
+                # 新任务已在认领租约前创建，初次提交仍检查 revision 与 fencing token。
+                event = self._event_draft(
                     state,
                     RuntimeEventType.RUN_STARTED,
                     RunStartedData(started_at=state.started_at or self._now()),
                 )
                 state = self._commit_update(
-                    previous_state,
-                    state,
-                    messages=(transcript[-1],),
-                    events=(started_event,),
+                    previous_state, state, messages=(transcript[-1],), events=(event,)
                 )
-            else:
-                previous_state = state
-                state = state.transition(RunStatus.RUNNING, at=self._now())
-                resumed_event = self._event_draft(
-                    state,
-                    RuntimeEventType.RUN_STATUS_CHANGED,
-                    RunStatusChangedData(
-                        from_status=RunStatus.QUEUED,
-                        to_status=RunStatus.RUNNING,
-                        reason="恢复任务开始执行",
-                    ),
-                )
-                state = self._commit_update(
-                    previous_state,
-                    state,
-                    events=(resumed_event,),
-                )
-                state, transcript, recovery_stopped = await self._execute_recovery_actions(
-                    state,
-                    transcript,
-                    _recovery_plan,
-                )
-                if recovery_stopped:
-                    return AgentRunResult(state=state, messages=tuple(transcript))
-        elif _recovery_plan is not None:
-            raise ValueError("内存模式不支持持久化任务恢复")
         elif state.status == RunStatus.QUEUED:
             state = state.transition(RunStatus.RUNNING, at=self._now())
         elif state.status != RunStatus.RUNNING:
@@ -462,45 +390,25 @@ class AgentRuntime:
 
             try:
                 response = await self._model_adapter.generate(
-                    messages=tuple(transcript),
-                    tools=self._dispatcher.registry.schemas(),
+                    messages=tuple(transcript), tools=self._dispatcher.registry.schemas()
                 )
             except asyncio.CancelledError as error:
                 self._persist_interrupted(state, error)
                 raise
-            except ModelAdapterError:
-                previous_state = state
-                state = state.record_model_step(None, at=self._now())
-                state = self._commit_update(previous_state, state)
-                previous_state = state
-                state = self._fail(
-                    state,
-                    "model_error",
-                    "模型请求失败，请检查模型适配器配置",
+            except Exception as error:
+                # 不保存供应商异常原文，避免泄露请求内容或密钥。
+                message = (
+                    "模型请求失败，请检查模型适配器配置"
+                    if isinstance(error, ModelAdapterError)
+                    else "模型请求发生未预期错误"
                 )
-                state = self._commit_failure(previous_state, state)
-                break
-            except Exception:
-                # 不把供应商异常原文写入运行状态，避免泄露密钥或请求细节。
-                previous_state = state
-                state = state.record_model_step(None, at=self._now())
-                state = self._commit_update(previous_state, state)
-                previous_state = state
-                state = self._fail(state, "model_error", "模型请求发生未预期错误")
-                state = self._commit_failure(previous_state, state)
+                state = self._model_failure(state, "model_error", message)
                 break
 
             if not isinstance(response, ModelResponse):
-                previous_state = state
-                state = state.record_model_step(None, at=self._now())
-                state = self._commit_update(previous_state, state)
-                previous_state = state
-                state = self._fail(
-                    state,
-                    "invalid_model_response",
-                    "模型适配器返回了无效响应",
+                state = self._model_failure(
+                    state, "invalid_model_response", "模型适配器返回了无效响应"
                 )
-                state = self._commit_failure(previous_state, state)
                 break
 
             # 响应已经返回，即使此时预算耗尽，也必须先记录模型用量和原始消息。
@@ -520,8 +428,7 @@ class AgentRuntime:
                 else:
                     try:
                         self._stop_controller.check_before_tool_call(
-                            state,
-                            requested_count=len(calls),
+                            state, requested_count=len(calls)
                         )
                     except StopRequested as error:
                         tool_stop = error
@@ -538,9 +445,7 @@ class AgentRuntime:
                 else 0
             )
             state = state.record_model_step(
-                response.usage,
-                tool_call_count=reserve_tool_calls,
-                at=self._now(),
+                response.usage, tool_call_count=reserve_tool_calls, at=self._now()
             )
             transcript.append(response.message)
 
@@ -567,20 +472,13 @@ class AgentRuntime:
             # 否则进程可能在消息落库后、终态提交前崩溃，恢复时重复请求模型。
             if response.finish_reason == FinishReason.END_TURN and response_stop is None:
                 if response.message.content is None or not response.message.content.strip():
-                    failed = self._fail(
-                        state,
-                        "empty_model_response",
-                        "模型未返回有效的最终文本",
-                    )
+                    failed = self._fail(state, "empty_model_response", "模型未返回有效的最终文本")
                     # 模型响应与失败终态合并为一次持久化更新，只递增一个 revision。
                     failed = RunState.model_validate(
-                        failed.model_dump(mode="python")
-                        | {"revision": previous_state.revision + 1}
+                        failed.model_dump(mode="python") | {"revision": previous_state.revision + 1}
                     )
                     state = self._commit_failure(
-                        previous_state,
-                        failed,
-                        messages=(response.message,),
+                        previous_state, failed, messages=(response.message,)
                     )
                 else:
                     completed = state.transition(RunStatus.COMPLETED, at=self._now())
@@ -622,9 +520,7 @@ class AgentRuntime:
                 if invalid_tool_calls:
                     previous_state = state
                     state = self._fail(
-                        state,
-                        "invalid_tool_calls",
-                        "模型返回的工具调用无效，未执行该批操作",
+                        state, "invalid_tool_calls", "模型返回的工具调用无效，未执行该批操作"
                     )
                     state = self._commit_failure(previous_state, state)
                     break
@@ -638,192 +534,24 @@ class AgentRuntime:
                 if self._runtime_store is not None:
                     waiting_state = self._create_tool_approval_requests(state, calls)
                     if waiting_state is not None:
-                        return AgentRunResult(
-                            state=waiting_state,
-                            messages=tuple(transcript),
-                        )
+                        return AgentRunResult(state=waiting_state, messages=tuple(transcript))
 
-                execution_failed = False
                 if self._runtime_store is None:
-                    # 内存模式保留只读工具并发；没有进程恢复账本需要逐个提交。
-                    try:
-                        self._stop_controller.check_runtime(state)
-                        results = await self._dispatcher.dispatch(
-                            state,
-                            calls,
-                            budget_prechecked=True,
-                        )
-                    except asyncio.CancelledError as error:
-                        self._persist_interrupted(state, error)
-                        raise
-                    except StopRequested as error:
-                        state = self._finish_for_stop_persisted(state, error)
-                        execution_failed = True
-                    except (TypeError, ValueError):
-                        previous_state = state
-                        state = self._fail(
-                            state,
-                            "invalid_tool_calls",
-                            "模型返回的工具调用无效，未执行该批操作",
-                        )
-                        state = self._commit_failure(previous_state, state)
-                        execution_failed = True
-                    except Exception:
-                        previous_state = state
-                        state = self._fail(
-                            state,
-                            "tool_dispatch_failed",
-                            "工具调度发生未预期错误",
-                        )
-                        state = self._commit_failure(previous_state, state)
-                        execution_failed = True
-
-                    if not execution_failed:
-                        if len(results) != len(calls) or any(
-                            not isinstance(result, ToolResult)
-                            or result.tool_call_id != call.id
-                            or result.name != call.name
-                            for call, result in zip(calls, results, strict=True)
-                        ):
-                            previous_state = state
-                            state = self._fail(
-                                state,
-                                "tool_result_mismatch",
-                                "工具调度结果与原始调用无法正确关联",
-                            )
-                            state = self._commit_failure(previous_state, state)
-                            execution_failed = True
-                        else:
-                            state = state.record_tool_results(len(calls), at=self._now())
-                            tool_messages = tuple(
-                                self._tool_message(result) for result in results
-                            )
-                            transcript.extend(tool_messages)
+                    # 无需写账本时，调度器可并发运行只读调用。
+                    state, results = await self._dispatch_checked(state, calls)
+                    if results is None:
+                        break
+                    state = state.record_tool_results(len(calls), at=self._now())
+                    transcript.extend(self._tool_message(result) for result in results)
                 else:
-                    # 持久化模式逐个执行并提交结果，避免批次前半部分已产生副作用、
-                    # 后半部分崩溃时，前半部分的已知结果仍被误标为未知。
+                    stopped = False
                     for call in calls:
-                        def mark_execution_started(
-                            started_call: ToolCall,
-                            *,
-                            state_snapshot: RunState = state,
-                        ) -> None:
-                            """在处理函数启动前原子记录执行边界和生命周期事件。"""
-                            if self._runtime_store is None:
-                                return
-                            started_event = self._event_draft(
-                                state_snapshot,
-                                RuntimeEventType.TOOL_CALL_STARTED,
-                                ToolCallStartedData(
-                                    tool_call_id=started_call.id,
-                                    name=started_call.name,
-                                ),
-                            )
-                            self._runtime_store.mark_tool_invocation_started(
-                                state_snapshot.run_id,
-                                started_call.id,
-                                event=started_event,
-                                at=started_event.created_at,
-                                lease_token=self._run_leases[state_snapshot.run_id].lease_token,
-                                        )
-
-                        try:
-                            self._stop_controller.check_runtime(state)
-                            call_results = await self._dispatcher.dispatch(
-                                state,
-                                (call,),
-                                on_execution_started=mark_execution_started,
-                                budget_prechecked=True,
-                            )
-                        except asyncio.CancelledError as error:
-                            self._persist_interrupted(state, error)
-                            raise
-                        except StopRequested as error:
-                            state = self._finish_for_stop_persisted(state, error)
-                            execution_failed = True
+                        state, stopped = await self._execute_one(state, transcript, call)
+                        if stopped:
                             break
-                        except (TypeError, ValueError):
-                            previous_state = state
-                            state = self._fail(
-                                state,
-                                "invalid_tool_calls",
-                                "模型返回的工具调用无效，未执行该批操作",
-                            )
-                            state = self._commit_failure(previous_state, state)
-                            execution_failed = True
-                            break
-                        except Exception:
-                            previous_state = state
-                            state = self._fail(
-                                state,
-                                "tool_dispatch_failed",
-                                "工具调度发生未预期错误",
-                            )
-                            state = self._commit_failure(previous_state, state)
-                            execution_failed = True
-                            break
-
-                        if (
-                            len(call_results) != 1
-                            or not isinstance(call_results[0], ToolResult)
-                            or call_results[0].tool_call_id != call.id
-                            or call_results[0].name != call.name
-                        ):
-                            previous_state = state
-                            state = self._fail(
-                                state,
-                                "tool_result_mismatch",
-                                "工具调度结果与原始调用无法正确关联",
-                            )
-                            state = self._commit_failure(previous_state, state)
-                            execution_failed = True
-                            break
-
-                        result = call_results[0]
-                        previous_state = state
-                        state = state.record_tool_results(1, at=self._now())
-                        tool_message = self._tool_message(result)
-                        if result.error is None:
-                            result_event = self._event_draft(
-                                state,
-                                RuntimeEventType.TOOL_CALL_COMPLETED,
-                                ToolCallCompletedData(
-                                    tool_call_id=call.id,
-                                    result_message_id=tool_message.id,
-                                    name=call.name,
-                                ),
-                            )
-                        else:
-                            result_event = self._event_draft(
-                                state,
-                                RuntimeEventType.TOOL_CALL_FAILED,
-                                ToolCallFailedData(
-                                    tool_call_id=call.id,
-                                    name=call.name,
-                                    error_code=result.error.code,
-                                    message=result.error.message,
-                                ),
-                            )
-                        result_draft = ToolInvocationResultDraft(
-                            tool_call_id=call.id,
-                            result_message_id=tool_message.id,
-                            result=result,
-                            finished_at=self._now(),
-                        )
-                        # 如果这笔事务失败，异常直接向上传播；不得把结果当成已保存。
-                        state = self._commit_update(
-                            previous_state,
-                            state,
-                            messages=(tool_message,),
-                            events=(result_event,),
-                            tool_invocation_results=(result_draft,),
-                        )
-                        transcript.append(tool_message)
-
-                if execution_failed:
-                    break
+                    if stopped:
+                        break
                 continue
-
 
             failure_details = {
                 FinishReason.MAX_TOKENS: (
@@ -845,20 +573,10 @@ class AgentRuntime:
             state = self._commit_failure(previous_state, state)
             break
 
-        return AgentRunResult(
-            state=state,
-            messages=tuple(transcript),
-            final_message=final_message,
-        )
-
+        return AgentRunResult(state=state, messages=tuple(transcript), final_message=final_message)
 
     async def resolve_tool_approval(
-        self,
-        run_id: UUID,
-        approval_id: UUID,
-        *,
-        approved: bool,
-        reviewer_id: str,
+        self, run_id: UUID, approval_id: UUID, *, approved: bool, reviewer_id: str
     ) -> AgentRunResult:
         """记录一次已认证用户的审批决定，并在全部审批完成后恢复原工具批次。
 
@@ -879,19 +597,14 @@ class AgentRuntime:
         if approval is None or approval.binding.run_id != run_id:
             raise ToolApprovalConflictError("审批请求不存在或不属于当前运行")
 
-        outcome = (
-            ToolApprovalOutcome.APPROVED if approved else ToolApprovalOutcome.REJECTED
-        )
-        expected_status = (
-            ToolApprovalStatus.APPROVED if approved else ToolApprovalStatus.REJECTED
-        )
+        outcome = ToolApprovalOutcome.APPROVED if approved else ToolApprovalOutcome.REJECTED
+        expected_status = ToolApprovalStatus.APPROVED if approved else ToolApprovalStatus.REJECTED
         if approval.status != ToolApprovalStatus.PENDING:
             if approval.status != expected_status:
                 raise ToolApprovalConflictError("审批请求已经以相反决策处理")
             if state.status == RunStatus.WAITING_FOR_APPROVAL:
                 return AgentRunResult(
-                    state=state,
-                    messages=tuple(self._load_session_history(state)),
+                    state=state, messages=tuple(self._load_session_history(state))
                 )
             if state.status == RunStatus.QUEUED:
                 if state.resume_count > 0 or state.last_interrupted_at is not None:
@@ -935,8 +648,7 @@ class AgentRuntime:
             resolved_at=self._now(),
         )
         next_state = state.resolve_approval(
-            approval.binding.tool_call_id,
-            at=resolution.resolved_at,
+            approval.binding.tool_call_id, at=resolution.resolved_at
         )
         event = RuntimeEventDraft(
             run_id=run_id,
@@ -954,10 +666,7 @@ class AgentRuntime:
             ),
         )
         next_state = self._commit_update(
-            state,
-            next_state,
-            events=(event,),
-            tool_approval_resolutions=(resolution,),
+            state, next_state, events=(event,), tool_approval_resolutions=(resolution,)
         )
         if next_state.status == RunStatus.WAITING_FOR_APPROVAL:
             return AgentRunResult(state=next_state, messages=tuple(transcript))
@@ -1020,8 +729,11 @@ class AgentRuntime:
 
     def _approval_batch_ready(self, state: RunState, transcript: Sequence[Message]) -> bool:
         """只检查最后一个调用批次。此前批次已消费的凭据不能授权或阻塞新调用。"""
-        if (not self._runtime_store or not transcript
-                or transcript[-1].role != MessageRole.ASSISTANT):
+        if (
+            not self._runtime_store
+            or not transcript
+            or transcript[-1].role != MessageRole.ASSISTANT
+        ):
             return False
         call_ids = {call.id for call in transcript[-1].tool_calls}
         batch = [
@@ -1056,11 +768,7 @@ class AgentRuntime:
                 break
         return [stored.message for stored in stored_messages]
 
-    def _validate_recovery_actions(
-        self,
-        plan: RecoveryPlan,
-        transcript: Sequence[Message],
-    ) -> None:
+    def _validate_recovery_actions(self, plan: RecoveryPlan, transcript: Sequence[Message]) -> None:
         """在重新入队前验证动作关联，并确保审批凭据不会被自动重放。"""
         if self._runtime_store is None:
             raise ValueError("恢复校验必须配置 SQLiteRuntimeStore")
@@ -1094,13 +802,9 @@ class AgentRuntime:
                 raise RecoveryBlockedError(blocked_plan)
 
             approval = self._runtime_store.get_tool_approval_for_call(
-                plan.run_id,
-                action.tool_call_id,
+                plan.run_id, action.tool_call_id
             )
-            decision = self._dispatcher.evaluate_permission(
-                recovery_state,
-                call,
-            )
+            decision = self._dispatcher.evaluate_permission(recovery_state, call)
             if action.kind == RecoveryActionKind.REPLAY:
                 if (
                     decision is not None
@@ -1161,10 +865,7 @@ class AgentRuntime:
                     raise RecoveryBlockedError(blocked_plan)
 
     async def _execute_recovery_actions(
-        self,
-        state: RunState,
-        transcript: list[Message],
-        plan: RecoveryPlan,
+        self, state: RunState, transcript: list[Message], plan: RecoveryPlan
     ) -> tuple[RunState, list[Message], bool]:
         """按原始调用顺序执行恢复动作，并复用已提交结果。"""
         if self._runtime_store is None:
@@ -1208,177 +909,20 @@ class AgentRuntime:
                         "首次执行动作对应的工具调用不再处于 prepared 或 not_executed"
                     )
             elif allow_replay and (
-                invocation.status != ToolInvocationStatus.EXECUTING
-                or not invocation.replay_safe
+                invocation.status != ToolInvocationStatus.EXECUTING or not invocation.replay_safe
             ):
                 raise RunConflictError("安全重放动作对应的工具调用状态或策略已变化")
 
-            approval = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
-            decision = self._dispatcher.evaluate_permission(state, call)
-            approval_id: UUID | None = None
-            approval_binding: PermissionRequestBinding | None = None
-            result: ToolResult | None = None
-            if approval is not None:
-                if (
-                    decision is None
-                    or decision.action != PermissionAction.REQUIRE_APPROVAL
-                    or decision.approval_binding != approval.binding
-                ):
-                    result = ToolResult(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error=ToolError(
-                            code="approval_stale",
-                            message="审批请求与当前权限策略不一致，工具未执行",
-                        ),
-                    )
-                elif approval.status == ToolApprovalStatus.PENDING:
-                    raise ToolApprovalConflictError("恢复时发现尚未处理的审批请求")
-                elif approval.status == ToolApprovalStatus.REJECTED:
-                    result = ToolResult(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error=ToolError(
-                            code="permission_denied",
-                            message="用户拒绝了该工具调用",
-                        ),
-                    )
-                elif approval.status == ToolApprovalStatus.APPROVED:
-                    if approval.consumed_at is not None:
-                        result = ToolResult(
-                            tool_call_id=call.id,
-                            name=call.name,
-                            error=ToolError(
-                                code="approval_already_consumed",
-                                message="审批凭据已经消费，拒绝重复执行",
-                            ),
-                        )
-                    else:
-                        approval_id = approval.approval_id
-                        approval_binding = approval.binding
-            elif decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL:
-                raise ToolApprovalConflictError("恢复时需要审批的调用没有审批记录")
-
-            if result is None:
-                def mark_execution_started(
-                    started_call: ToolCall,
-                    *,
-                    state_snapshot: RunState = state,
-                    allow_replay_snapshot: bool = allow_replay,
-                    approved_id: UUID | None = approval_id,
-                    approved_binding: PermissionRequestBinding | None = approval_binding,
-                ) -> None:
-                    """在恢复执行边界记录开始事件并消费审批凭据。"""
-                    event = self._event_draft(
-                        state_snapshot,
-                        RuntimeEventType.TOOL_CALL_STARTED,
-                        ToolCallStartedData(
-                            tool_call_id=started_call.id,
-                            name=started_call.name,
-                        ),
-                    )
-                    lease = self._run_leases.get(state_snapshot.run_id)
-                    self._runtime_store.mark_tool_invocation_started(
-                        state_snapshot.run_id,
-                        started_call.id,
-                        event=event,
-                        at=event.created_at,
-                        allow_replay=allow_replay_snapshot,
-                        approval_id=approved_id,
-                        approval_binding=approved_binding,
-                        lease_token=lease.lease_token if lease is not None else None,
-                    )
-
-                try:
-                    self._stop_controller.check_runtime(state)
-                    results = await self._dispatcher.dispatch(
-                        state,
-                        (call,),
-                        on_execution_started=mark_execution_started,
-                        budget_prechecked=True,
-                        approved_permissions=(
-                            {call.id: approval_binding}
-                            if approval_binding is not None
-                            else None
-                        ),
-                    )
-                except asyncio.CancelledError as error:
-                    self._persist_interrupted(state, error)
-                    raise
-                except StopRequested as error:
-                    state = self._finish_for_stop_persisted(state, error)
-                    return state, transcript, True
-                except Exception:
-                    previous_state = state
-                    failed = self._fail(
-                        state,
-                        "recovery_tool_dispatch_failed",
-                        "恢复期间工具调度发生未预期错误",
-                    )
-                    state = self._commit_failure(previous_state, failed)
-                    return state, transcript, True
-
-                if (
-                    len(results) != 1
-                    or not isinstance(results[0], ToolResult)
-                    or results[0].tool_call_id != call.id
-                    or results[0].name != call.name
-                ):
-                    previous_state = state
-                    failed = self._fail(
-                        state,
-                        "recovery_tool_result_mismatch",
-                        "恢复期间工具结果与原始调用无法正确关联",
-                    )
-                    state = self._commit_failure(previous_state, failed)
-                    return state, transcript, True
-                result = results[0]
-
-            previous_state = state
-            state = state.record_tool_results(1, at=self._now())
-            tool_message = self._tool_message(result)
-            if result.error is None:
-                result_event = self._event_draft(
-                    state,
-                    RuntimeEventType.TOOL_CALL_COMPLETED,
-                    ToolCallCompletedData(
-                        tool_call_id=call.id,
-                        result_message_id=tool_message.id,
-                        name=call.name,
-                    ),
-                )
-            else:
-                result_event = self._event_draft(
-                    state,
-                    RuntimeEventType.TOOL_CALL_FAILED,
-                    ToolCallFailedData(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error_code=result.error.code,
-                        message=result.error.message,
-                    ),
-                )
-            result_draft = ToolInvocationResultDraft(
-                tool_call_id=call.id,
-                result_message_id=tool_message.id,
-                result=result,
-                finished_at=self._now(),
+            state, stopped = await self._execute_one(
+                state, transcript, call, check_approval=True, recovery=True, replay=allow_replay
             )
-            state = self._commit_update(
-                previous_state,
-                state,
-                messages=(tool_message,),
-                events=(result_event,),
-                tool_invocation_results=(result_draft,),
-            )
-            transcript.append(tool_message)
+            if stopped:
+                return state, transcript, True
 
         return state, transcript, False
 
     def _create_tool_approval_requests(
-        self,
-        state: RunState,
-        calls: Sequence[ToolCall],
+        self, state: RunState, calls: Sequence[ToolCall]
     ) -> RunState | None:
         """先评估整批调用；需要审批时在任何处理函数启动前暂停并持久化。"""
         if self._runtime_store is None or self._dispatcher.permission_engine is None:
@@ -1398,12 +942,7 @@ class AgentRuntime:
                     raise ToolApprovalConflictError("运行正在执行时发现未处理的审批请求")
                 # 已处理的审批在恢复批次中验证；不能为同一调用创建第二张审批单。
                 continue
-            drafts.append(
-                ToolApprovalDraft(
-                    binding=binding,
-                    created_at=self._now(),
-                )
-            )
+            drafts.append(ToolApprovalDraft(binding=binding, created_at=self._now()))
 
         if not drafts:
             return None
@@ -1427,17 +966,10 @@ class AgentRuntime:
             )
             for draft in drafts
         )
-        return self._commit_update(
-            state,
-            waiting,
-            events=events,
-            tool_approvals=tuple(drafts),
-        )
+        return self._commit_update(state, waiting, events=events, tool_approvals=tuple(drafts))
 
     async def _execute_approved_tool_batch(
-        self,
-        state: RunState,
-        transcript: list[Message],
+        self, state: RunState, transcript: list[Message]
     ) -> tuple[RunState, list[Message], bool]:
         """按原始 assistant 调用顺序执行已批准/拒绝的批次并逐项提交结果。"""
         if self._runtime_store is None:
@@ -1453,178 +985,179 @@ class AgentRuntime:
             return waiting, transcript, True
 
         for call in calls:
-            approval = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
-            decision = self._dispatcher.evaluate_permission(state, call)
-            approval_id: UUID | None = None
-            approval_binding: PermissionRequestBinding | None = None
-            result: ToolResult | None = None
+            state, stopped = await self._execute_one(state, transcript, call, check_approval=True)
+            if stopped:
+                return state, transcript, True
+        return state, transcript, False
 
-            if approval is not None:
-                if (
-                    decision is None
-                    or decision.action != PermissionAction.REQUIRE_APPROVAL
-                    or decision.approval_binding != approval.binding
-                ):
-                    result = ToolResult(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error=ToolError(
-                            code="approval_stale",
-                            message="审批请求与当前权限策略不一致，工具未执行",
-                        ),
-                    )
-                elif approval.status == ToolApprovalStatus.PENDING:
-                    raise ToolApprovalConflictError("审批恢复时仍存在 pending 审批记录")
-                elif approval.status == ToolApprovalStatus.REJECTED:
-                    result = ToolResult(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error=ToolError(
-                            code="permission_denied",
-                            message="用户拒绝了该工具调用",
-                        ),
-                    )
-                elif approval.status == ToolApprovalStatus.APPROVED:
-                    if approval.consumed_at is not None:
-                        result = ToolResult(
-                            tool_call_id=call.id,
-                            name=call.name,
-                            error=ToolError(
-                                code="approval_already_consumed",
-                                message="审批凭据已经消费，拒绝重复执行",
-                            ),
-                        )
-                    else:
-                        approval_id = approval.approval_id
-                        approval_binding = approval.binding
-            elif decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL:
-                raise ToolApprovalConflictError("需要审批的工具调用没有持久化审批请求")
+    def _model_failure(self, state: RunState, code: str, message: str) -> RunState:
+        counted = self._commit_update(state, state.record_model_step(None, at=self._now()))
+        return self._commit_failure(counted, self._fail(counted, code, message))
 
-            if result is None:
-                def mark_execution_started(
-                    started_call: ToolCall,
-                    *,
-                    state_snapshot: RunState = state,
-                    approved_id: UUID | None = approval_id,
-                    approved_binding: PermissionRequestBinding | None = approval_binding,
-                ) -> None:
-                    """在处理函数启动前原子消费审批凭据并记录开始事件。"""
-                    started_event = self._event_draft(
-                        state_snapshot,
-                        RuntimeEventType.TOOL_CALL_STARTED,
-                        ToolCallStartedData(
-                            tool_call_id=started_call.id,
-                            name=started_call.name,
-                        ),
-                    )
-                    lease = self._run_leases.get(state_snapshot.run_id)
-                    self._runtime_store.mark_tool_invocation_started(
-                        state_snapshot.run_id,
-                        started_call.id,
-                        event=started_event,
-                        at=started_event.created_at,
-                        approval_id=approved_id,
-                        approval_binding=approved_binding,
-                        lease_token=lease.lease_token if lease is not None else None,
-                    )
+    def _check_approval(
+        self, state: RunState, call: ToolCall, recovery: bool
+    ) -> tuple[StoredToolApproval | None, ToolResult | None]:
+        """拒绝、失效、已消费的审批产生工具错误，不进入执行边界。"""
+        approval = self._runtime_store.get_tool_approval_for_call(state.run_id, call.id)
+        decision = self._dispatcher.evaluate_permission(state, call)
+        required = decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL
+        if approval is None:
+            if required:
+                raise ToolApprovalConflictError(
+                    "恢复时需要审批的调用没有审批记录"
+                    if recovery
+                    else "需要审批的工具调用没有持久化审批请求"
+                )
+            return None, None
+        if not required or decision.approval_binding != approval.binding:
+            code, message = "approval_stale", "审批请求与当前权限策略不一致，工具未执行"
+        elif approval.status == ToolApprovalStatus.PENDING:
+            raise ToolApprovalConflictError(
+                "恢复时发现尚未处理的审批请求" if recovery else "审批恢复时仍存在 pending 审批记录"
+            )
+        elif approval.status == ToolApprovalStatus.REJECTED:
+            code, message = "permission_denied", "用户拒绝了该工具调用"
+        elif approval.consumed_at is not None:
+            code, message = "approval_already_consumed", "审批凭据已经消费，拒绝重复执行"
+        else:
+            return approval, None
+        return None, ToolResult(
+            tool_call_id=call.id, name=call.name, error=ToolError(code=code, message=message)
+        )
 
-                try:
-                    self._stop_controller.check_runtime(state)
-                    call_results = await self._dispatcher.dispatch(
-                        state,
-                        (call,),
-                        on_execution_started=mark_execution_started,
-                        budget_prechecked=True,
-                        approved_permissions=(
-                            {call.id: approval_binding}
-                            if approval_binding is not None
-                            else None
-                        ),
-                    )
-                except asyncio.CancelledError as error:
-                    self._persist_interrupted(state, error)
-                    raise
-                except StopRequested as error:
-                    return self._finish_for_stop_persisted(state, error), transcript, True
-                except (TypeError, ValueError):
-                    failed = self._fail(
-                        state,
-                        "invalid_tool_calls",
-                        "模型返回的工具调用无效，未执行该批操作",
-                    )
-                    return self._commit_failure(state, failed), transcript, True
-                except Exception:
-                    failed = self._fail(
-                        state,
-                        "tool_dispatch_failed",
-                        "工具调度发生未预期错误",
-                    )
-                    return self._commit_failure(state, failed), transcript, True
-
-                if (
-                    len(call_results) != 1
-                    or not isinstance(call_results[0], ToolResult)
-                    or call_results[0].tool_call_id != call.id
-                    or call_results[0].name != call.name
-                ):
-                    failed = self._fail(
-                        state,
-                        "tool_result_mismatch",
-                        "工具调度结果与原始调用无法正确关联",
-                    )
-                    return self._commit_failure(state, failed), transcript, True
-                result = call_results[0]
-
-            previous_state = state
-            state = state.record_tool_results(1, at=self._now())
-            tool_message = self._tool_message(result)
-            if result.error is None:
-                result_event = self._event_draft(
-                    state,
-                    RuntimeEventType.TOOL_CALL_COMPLETED,
-                    ToolCallCompletedData(
-                        tool_call_id=call.id,
-                        result_message_id=tool_message.id,
-                        name=call.name,
-                    ),
+    async def _dispatch_checked(
+        self,
+        state: RunState,
+        calls: Sequence[ToolCall],
+        *,
+        on_start: Callable[[ToolCall], None] | None = None,
+        binding: PermissionRequestBinding | None = None,
+        recovery: bool = False,
+    ) -> tuple[RunState, tuple[ToolResult, ...] | None]:
+        """统一处理停止、取消、调度异常和结果关联，不捕获后续提交异常。"""
+        try:
+            self._stop_controller.check_runtime(state)
+            options = {}
+            if on_start is not None:
+                options["on_execution_started"] = on_start
+            if binding is not None:
+                options["approved_permissions"] = {binding.tool_call_id: binding}
+            results = await self._dispatcher.dispatch(
+                state, calls, budget_prechecked=True, **options
+            )
+        except asyncio.CancelledError as error:
+            self._persist_interrupted(state, error)
+            raise
+        except StopRequested as error:
+            return self._finish_for_stop_persisted(state, error), None
+        except Exception as error:
+            if recovery:
+                code, message = "recovery_tool_dispatch_failed", "恢复期间工具调度发生未预期错误"
+            elif isinstance(error, (TypeError, ValueError)):
+                code, message = "invalid_tool_calls", "模型返回的工具调用无效，未执行该批操作"
+            else:
+                code, message = "tool_dispatch_failed", "工具调度发生未预期错误"
+        else:
+            if len(results) == len(calls) and all(
+                isinstance(r, ToolResult) and r.tool_call_id == c.id and r.name == c.name
+                for c, r in zip(calls, results, strict=True)
+            ):
+                return state, results
+            if recovery:
+                code, message = (
+                    "recovery_tool_result_mismatch",
+                    "恢复期间工具结果与原始调用无法正确关联",
                 )
             else:
-                result_event = self._event_draft(
-                    state,
-                    RuntimeEventType.TOOL_CALL_FAILED,
-                    ToolCallFailedData(
-                        tool_call_id=call.id,
-                        name=call.name,
-                        error_code=result.error.code,
-                        message=result.error.message,
-                    ),
-                )
-            result_draft = ToolInvocationResultDraft(
-                tool_call_id=call.id,
-                result_message_id=tool_message.id,
-                result=result,
-                finished_at=self._now(),
-            )
-            state = self._commit_update(
-                previous_state,
-                state,
-                messages=(tool_message,),
-                events=(result_event,),
-                tool_invocation_results=(result_draft,),
-            )
-            transcript.append(tool_message)
+                code, message = "tool_result_mismatch", "工具调度结果与原始调用无法正确关联"
+        return self._commit_failure(state, self._fail(state, code, message)), None
 
-        return state, transcript, False
+    async def _execute_one(
+        self,
+        state: RunState,
+        transcript: list[Message],
+        call: ToolCall,
+        *,
+        check_approval: bool = False,
+        recovery: bool = False,
+        replay: bool = False,
+    ) -> tuple[RunState, bool]:
+        """每个持久化调用独立提交。下一项开始前，前一项必须已有可恢复的结果。"""
+        approval, result = (
+            self._check_approval(state, call, recovery) if check_approval else (None, None)
+        )
+        if result is None:
+            binding = approval.binding if approval else None
+
+            def mark_started(started: ToolCall) -> None:
+                event = self._event_draft(
+                    state,
+                    RuntimeEventType.TOOL_CALL_STARTED,
+                    ToolCallStartedData(tool_call_id=started.id, name=started.name),
+                )
+                lease = self._run_leases[state.run_id]
+                self._runtime_store.mark_tool_invocation_started(
+                    state.run_id,
+                    started.id,
+                    event=event,
+                    at=event.created_at,
+                    allow_replay=replay,
+                    approval_id=approval.approval_id if approval else None,
+                    approval_binding=binding,
+                    lease_token=lease.lease_token,
+                )
+
+            state, results = await self._dispatch_checked(
+                state, (call,), on_start=mark_started, binding=binding, recovery=recovery
+            )
+            if results is None:
+                return state, True
+            result = results[0]
+
+        previous_state = state
+        state = state.record_tool_results(1, at=self._now())
+        tool_message = self._tool_message(result)
+        if result.error is None:
+            result_event = self._event_draft(
+                state,
+                RuntimeEventType.TOOL_CALL_COMPLETED,
+                ToolCallCompletedData(
+                    tool_call_id=call.id, result_message_id=tool_message.id, name=call.name
+                ),
+            )
+        else:
+            result_event = self._event_draft(
+                state,
+                RuntimeEventType.TOOL_CALL_FAILED,
+                ToolCallFailedData(
+                    tool_call_id=call.id,
+                    name=call.name,
+                    error_code=result.error.code,
+                    message=result.error.message,
+                ),
+            )
+        result_draft = ToolInvocationResultDraft(
+            tool_call_id=call.id,
+            result_message_id=tool_message.id,
+            result=result,
+            finished_at=self._now(),
+        )
+        state = self._commit_update(
+            previous_state,
+            state,
+            messages=(tool_message,),
+            events=(result_event,),
+            tool_invocation_results=(result_draft,),
+        )
+        transcript.append(tool_message)
+        return state, False
 
     def _now(self) -> datetime:
         """读取注入时钟并规范化为 UTC。"""
         return normalize_utc_timestamp(self._clock(), "clock")
 
     def _event_draft(
-        self,
-        state: RunState,
-        event_type: RuntimeEventType,
-        data: RuntimeEventData,
+        self, state: RunState, event_type: RuntimeEventType, data: RuntimeEventData
     ) -> RuntimeEventDraft:
         """创建与即将提交的状态版本关联的事件草稿。"""
         return RuntimeEventDraft(
@@ -1654,9 +1187,7 @@ class AgentRuntime:
 
         message_items = tuple(messages)
         expected_session_sequence = (
-            self._runtime_store.latest_message_sequence(state.session_id)
-            if message_items
-            else None
+            self._runtime_store.latest_message_sequence(state.session_id) if message_items else None
         )
         committed_state, _, _ = self._runtime_store.commit_run_update(
             state,
@@ -1677,11 +1208,7 @@ class AgentRuntime:
         return committed_state
 
     def _commit_failure(
-        self,
-        previous_state: RunState,
-        state: RunState,
-        *,
-        messages: Sequence[Message] = (),
+        self, previous_state: RunState, state: RunState, *, messages: Sequence[Message] = ()
     ) -> RunState:
         """原子持久化失败终态、相关消息及脱敏错误事件。"""
         if self._runtime_store is None:
@@ -1691,23 +1218,11 @@ class AgentRuntime:
         event = self._event_draft(
             state,
             RuntimeEventType.RUN_FAILED,
-            RunFailedData(
-                error_code=state.failure.code,
-                message=state.failure.message,
-            ),
+            RunFailedData(error_code=state.failure.code, message=state.failure.message),
         )
-        return self._commit_update(
-            previous_state,
-            state,
-            messages=messages,
-            events=(event,),
-        )
+        return self._commit_update(previous_state, state, messages=messages, events=(event,))
 
-    def _finish_for_stop_persisted(
-        self,
-        state: RunState,
-        error: StopRequested,
-    ) -> RunState:
+    def _finish_for_stop_persisted(self, state: RunState, error: StopRequested) -> RunState:
         """将停止请求转换为终态，并在持久化模式下逐个提交状态迁移。"""
         if self._runtime_store is None:
             return self._finish_for_stop(state, error)
@@ -1718,16 +1233,10 @@ class AgentRuntime:
                 cancelling,
                 RuntimeEventType.RUN_STATUS_CHANGED,
                 RunStatusChangedData(
-                    from_status=state.status,
-                    to_status=RunStatus.CANCELLING,
-                    reason=str(error),
+                    from_status=state.status, to_status=RunStatus.CANCELLING, reason=str(error)
                 ),
             )
-            cancelling = self._commit_update(
-                state,
-                cancelling,
-                events=(status_event,),
-            )
+            cancelling = self._commit_update(state, cancelling, events=(status_event,))
 
             cancelled = cancelling.transition(RunStatus.CANCELLED, at=self._now())
             cancelled_event = self._event_draft(
@@ -1735,20 +1244,12 @@ class AgentRuntime:
                 RuntimeEventType.RUN_CANCELLED,
                 RunCancelledData(requested_by="user", reason="运行收到取消请求"),
             )
-            return self._commit_update(
-                cancelling,
-                cancelled,
-                events=(cancelled_event,),
-            )
+            return self._commit_update(cancelling, cancelled, events=(cancelled_event,))
 
         failed = self._finish_for_stop(state, error)
         return self._commit_failure(state, failed)
 
-    def _persist_interrupted(
-        self,
-        state: RunState,
-        cancellation: asyncio.CancelledError,
-    ) -> None:
+    def _persist_interrupted(self, state: RunState, cancellation: asyncio.CancelledError) -> None:
         """外部取消协程时记录 interrupted，保留后续恢复协调所需的状态。"""
         if self._runtime_store is None or state.status != RunStatus.RUNNING:
             return
@@ -1768,9 +1269,7 @@ class AgentRuntime:
     def _fail(self, state: RunState, code: str, message: str) -> RunState:
         """将运行安全地收敛到包含脱敏错误摘要的 failed 终态。"""
         return state.transition(
-            RunStatus.FAILED,
-            at=self._now(),
-            failure=RunFailure(code=code, message=message),
+            RunStatus.FAILED, at=self._now(), failure=RunFailure(code=code, message=message)
         )
 
     def _finish_for_stop(self, state: RunState, error: StopRequested) -> RunState:
@@ -1782,9 +1281,7 @@ class AgentRuntime:
                 return state.transition(RunStatus.CANCELLED, at=self._now())
 
         code = (
-            "budget_exceeded"
-            if error.reason == StopReason.BUDGET_EXHAUSTED
-            else error.reason.value
+            "budget_exceeded" if error.reason == StopReason.BUDGET_EXHAUSTED else error.reason.value
         )
         return self._fail(state, code, str(error))
 

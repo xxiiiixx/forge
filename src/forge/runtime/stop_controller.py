@@ -37,10 +37,7 @@ class StopRequested(RuntimeError):
         elif reason == StopReason.TOKEN_USAGE_UNKNOWN:
             message = f"{budget_name} 已配置上限，但累计 Token 用量未知，停止继续请求模型"
         else:
-            message = (
-                f"运行预算已耗尽：{budget_name}，"
-                f"上限为 {limit}，当前或预计用量为 {observed}"
-            )
+            message = f"运行预算已耗尽：{budget_name}，上限为 {limit}，当前或预计用量为 {observed}"
         super().__init__(message)
 
 
@@ -74,12 +71,7 @@ class StopController:
 
         self._check_token_budgets(state)
 
-    def check_before_tool_call(
-        self,
-        state: RunState,
-        *,
-        requested_count: int = 1,
-    ) -> None:
+    def check_before_tool_call(self, state: RunState, *, requested_count: int = 1) -> None:
         """在工具调度前预检整批调用，避免批量请求部分越过工具次数上限。"""
         if isinstance(requested_count, bool) or not isinstance(requested_count, int):
             raise TypeError("requested_count 必须是整数")
@@ -149,9 +141,7 @@ class StopController:
             if observed is None:
                 if state.step_count > 0:
                     raise StopRequested(
-                        StopReason.TOKEN_USAGE_UNKNOWN,
-                        budget_name=budget_name,
-                        limit=limit,
+                        StopReason.TOKEN_USAGE_UNKNOWN, budget_name=budget_name, limit=limit
                     )
                 continue
 

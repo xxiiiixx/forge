@@ -15,12 +15,7 @@ def normalize_utc_timestamp(value: datetime, field_name: str) -> datetime:
     return value.astimezone(UTC)
 
 
-def validate_non_blank(
-    value: str,
-    field_name: str,
-    *,
-    message: str | None = None,
-) -> str:
+def validate_non_blank(value: str, field_name: str, *, message: str | None = None) -> str:
     """拒绝空白文本，但保留原始字符串内容。"""
     if not value.strip():
         raise ValueError(message or f"{field_name} 不能为空")
@@ -41,3 +36,8 @@ def validate_optional_non_blank(value: str | None, field_name: str) -> str | Non
     if value is not None and not value.strip():
         raise ValueError(f"{field_name} 不能是空白字符串")
     return value
+
+
+def validate_limit(name: str, value: int, minimum: int, maximum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} 必须是 {minimum} 到 {maximum} 之间的整数")

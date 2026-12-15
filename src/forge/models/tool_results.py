@@ -16,7 +16,6 @@ from forge.validation import (
 class ToolError(ImmutableModel):
     """可安全返回给模型和用户的工具错误信息。"""
 
-
     code: str = Field(
         min_length=1,
         max_length=MACHINE_CODE_MAX_LENGTH,
@@ -24,9 +23,7 @@ class ToolError(ImmutableModel):
         description="稳定的机器可读错误代码",
     )
     message: str = Field(
-        min_length=1,
-        max_length=4000,
-        description="经过脱敏处理、可供模型理解的错误描述",
+        min_length=1, max_length=4000, description="经过脱敏处理、可供模型理解的错误描述"
     )
 
     @field_validator("message")
@@ -39,21 +36,14 @@ class ToolError(ImmutableModel):
 class ToolResult(ImmutableModel):
     """描述一次工具调用的最终结果，不包含执行过程状态。"""
 
-
     tool_call_id: UUID = Field(description="对应 ToolCall 的 Forge 内部唯一标识")
     name: str = Field(
         min_length=1,
         max_length=256,
         description="实际执行的工具名称，必须与对应 ToolCall 的名称一致",
     )
-    content: str | None = Field(
-        default=None,
-        description="成功时的文本结果；允许空字符串",
-    )
-    error: ToolError | None = Field(
-        default=None,
-        description="失败时的结构化错误；与 content 互斥",
-    )
+    content: str | None = Field(default=None, description="成功时的文本结果；允许空字符串")
+    error: ToolError | None = Field(default=None, description="失败时的结构化错误；与 content 互斥")
 
     @field_validator("name")
     @classmethod

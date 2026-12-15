@@ -23,12 +23,10 @@ class FinishReason(StrEnum):
 class ModelResponse(ImmutableModel):
     """模型适配器返回给运行时的统一完整响应。"""
 
-
     message: Message = Field(description="模型生成的 assistant 消息")
     finish_reason: FinishReason = Field(description="模型本轮响应的结束原因")
     usage: TokenUsage | None = Field(
-        default=None,
-        description="模型提供的 Token 使用统计；未知时为空",
+        default=None, description="模型提供的 Token 使用统计；未知时为空"
     )
     source_id: str | None = Field(
         default=None,
@@ -37,9 +35,7 @@ class ModelResponse(ImmutableModel):
         description="模型供应商的原始响应标识，仅用于追踪",
     )
     is_refusal: bool = Field(
-        default=False,
-        strict=True,
-        description="供应商是否明确将本次响应标记为拒绝",
+        default=False, strict=True, description="供应商是否明确将本次响应标记为拒绝"
     )
 
     @field_validator("source_id")

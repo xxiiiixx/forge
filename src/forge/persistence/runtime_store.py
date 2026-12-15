@@ -28,7 +28,9 @@ from forge.events import (
 )
 from forge.models import Message, MessageRole, RunState, RunStatus, ToolCall, ToolResult
 from forge.models.approval import PermissionRequestBinding
+from forge.models.tool_calls import arguments_sha256 as _tool_arguments_sha256
 from forge.persistence.event_store import RuntimeEventDraft, SQLiteEventStore
+from forge.persistence.migrations import MIGRATIONS
 from forge.validation import normalize_utc_timestamp, validate_trimmed_name
 
 
@@ -156,8 +158,6 @@ class StoredMessage(ImmutableModel):
     message: Message = Field(description="标准化且不可变的消息内容")
 
 
-
-
 class ToolApprovalStatus(StrEnum):
     """持久化审批请求的生命周期状态。"""
 
@@ -176,19 +176,6 @@ class ToolInvocationStatus(StrEnum):
     FAILED = "failed"  # 失败结果和 tool 消息已原子持久化。
 
 
-def _tool_arguments_sha256(call: ToolCall) -> str:
-    """对规范化 JSON 参数计算摘要，恢复时用于校验调用内容未被替换。"""
-    arguments = call.model_dump(mode="json")["arguments"]
-    payload = json.dumps(
-        arguments,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
 class ToolInvocationDraft(ImmutableModel):
     """与 assistant 工具调用消息一起创建的待执行记录。"""
 
@@ -203,12 +190,10 @@ class ToolInvocationDraft(ImmutableModel):
         description="规范化工具参数的 SHA-256 摘要",
     )
     replay_safe: bool = Field(
-        strict=True,
-        description="工具实现是否明确保证在结果未知时可以安全重放",
+        strict=True, description="工具实现是否明确保证在结果未知时可以安全重放"
     )
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="调用记录创建时间",
+        default_factory=lambda: datetime.now(UTC), description="调用记录创建时间"
     )
 
     @field_validator("created_at")
@@ -247,8 +232,7 @@ class ToolInvocationResultDraft(ImmutableModel):
     result_message_id: UUID = Field(description="本次结果对应的 tool 消息标识")
     result: ToolResult = Field(description="规范化的成功或失败结果")
     finished_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="工具结果完成并准备持久化的时间",
+        default_factory=lambda: datetime.now(UTC), description="工具结果完成并准备持久化的时间"
     )
 
     @field_validator("finished_at")
@@ -281,11 +265,7 @@ class StoredToolInvocation(ImmutableModel):
 
     @field_validator("created_at", "started_at", "finished_at")
     @classmethod
-    def normalize_timestamps(
-        cls,
-        value: datetime | None,
-        info: object,
-    ) -> datetime | None:
+    def normalize_timestamps(cls, value: datetime | None, info: object) -> datetime | None:
         """校验持久化时间戳并统一转换为 UTC。"""
         if value is None:
             return None
@@ -353,8 +333,7 @@ class ToolApprovalDraft(ImmutableModel):
     approval_id: UUID = Field(default_factory=uuid4, description="审批请求唯一标识")
     binding: PermissionRequestBinding = Field(description="绑定运行、调用、参数和策略的审批指纹")
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="审批请求创建时间",
+        default_factory=lambda: datetime.now(UTC), description="审批请求创建时间"
     )
 
     @field_validator("created_at")
@@ -369,14 +348,9 @@ class ToolApprovalResolutionDraft(ImmutableModel):
 
     approval_id: UUID = Field(description="审批请求唯一标识")
     outcome: ToolApprovalOutcome = Field(description="批准或拒绝")
-    reviewer_id: str = Field(
-        min_length=1,
-        max_length=128,
-        description="已认证的审批操作者标识",
-    )
+    reviewer_id: str = Field(min_length=1, max_length=128, description="已认证的审批操作者标识")
     resolved_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="审批决策时间",
+        default_factory=lambda: datetime.now(UTC), description="审批决策时间"
     )
 
     @field_validator("reviewer_id")
@@ -401,10 +375,7 @@ class StoredToolApproval(ImmutableModel):
     created_at: datetime = Field(description="审批请求创建时间")
     resolved_at: datetime | None = Field(default=None, description="审批决策时间")
     reviewer_id: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=128,
-        description="已认证的审批操作者标识",
+        default=None, min_length=1, max_length=128, description="已认证的审批操作者标识"
     )
     consumed_at: datetime | None = Field(default=None, description="审批凭据首次越过执行边界的时间")
 
@@ -418,11 +389,7 @@ class StoredToolApproval(ImmutableModel):
 
     @field_validator("created_at", "resolved_at", "consumed_at")
     @classmethod
-    def normalize_timestamps(
-        cls,
-        value: datetime | None,
-        info: object,
-    ) -> datetime | None:
+    def normalize_timestamps(cls, value: datetime | None, info: object) -> datetime | None:
         """校验时间戳并统一为 UTC。"""
         if value is None:
             return None
@@ -454,10 +421,7 @@ class WorkspaceChangeReviewRecord(ImmutableModel):
     tool_call_id: UUID = Field(description="生成该审查的工具调用")
     workspace_id: UUID = Field(description="被审查的工作区")
     snapshot_sha256: str = Field(
-        min_length=64,
-        max_length=64,
-        pattern=r"^[0-9a-f]{64}$",
-        description="规范化审查快照摘要",
+        min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$", description="规范化审查快照摘要"
     )
     verification_ready: bool = Field(strict=True, description="原审查是否具备完整验证证据")
     review_json: str = Field(min_length=1, description="完整的结构化审查快照 JSON")
@@ -493,10 +457,7 @@ class WorkspaceChangeReviewRecord(ImmutableModel):
             if key not in {"review_id", "reviewed_at", "snapshot_sha256"}
         }
         encoded = json.dumps(
-            digest_payload,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=False,
+            digest_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
         if hashlib.sha256(encoded).hexdigest() != self.snapshot_sha256:
             raise ValueError("review_json 内容与 snapshot_sha256 不匹配")
@@ -506,8 +467,7 @@ class WorkspaceChangeReviewRecord(ImmutableModel):
             raise ValueError("review_json 必须包含 reviewed_at 时间戳")
         try:
             payload_timestamp = normalize_utc_timestamp(
-                datetime.fromisoformat(reviewed_at),
-                "reviewed_at",
+                datetime.fromisoformat(reviewed_at), "reviewed_at"
             )
         except (TypeError, ValueError) as error:
             raise ValueError("review_json 的 reviewed_at 必须是有效时区时间") from error
@@ -525,15 +485,10 @@ class WorkspaceChangeReviewVerificationRecord(ImmutableModel):
     tool_call_id: UUID = Field(description="执行验证的工具调用")
     workspace_id: UUID = Field(description="被验证的工作区")
     expected_snapshot_sha256: str = Field(
-        min_length=64,
-        max_length=64,
-        pattern=r"^[0-9a-f]{64}$",
-        description="原始审查快照摘要",
+        min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$", description="原始审查快照摘要"
     )
     actual_snapshot_sha256: str | None = Field(
-        default=None,
-        pattern=r"^[0-9a-f]{64}$",
-        description="重新审查得到的当前快照摘要",
+        default=None, pattern=r"^[0-9a-f]{64}$", description="重新审查得到的当前快照摘要"
     )
     verifiable: bool = Field(strict=True, description="两侧证据是否都完整")
     matches: bool | None = Field(default=None, description="当前快照是否匹配原始快照")
@@ -553,23 +508,16 @@ class WorkspaceChangeReviewVerificationRecord(ImmutableModel):
             raise ValueError("matches 必须且只能在 verifiable=true 时提供")
         if self.verifiable and self.actual_snapshot_sha256 is None:
             raise ValueError("可验证结果必须包含 actual_snapshot_sha256")
-        if self.matches is True and (
-            self.actual_snapshot_sha256 != self.expected_snapshot_sha256
-        ):
+        if self.matches is True and (self.actual_snapshot_sha256 != self.expected_snapshot_sha256):
             raise ValueError("matches=true 时两个快照摘要必须一致")
-        if self.matches is False and (
-            self.actual_snapshot_sha256 == self.expected_snapshot_sha256
-        ):
+        if self.matches is False and (self.actual_snapshot_sha256 == self.expected_snapshot_sha256):
             raise ValueError("matches=false 时两个快照摘要不能一致")
         if (
             self.reason == "original_review_not_verifiable"
             and self.actual_snapshot_sha256 is not None
         ):
             raise ValueError("原始审查证据不完整时不能声称已取得当前摘要")
-        if (
-            self.reason == "current_review_not_verifiable"
-            and self.actual_snapshot_sha256 is None
-        ):
+        if self.reason == "current_review_not_verifiable" and self.actual_snapshot_sha256 is None:
             raise ValueError("当前审查证据不完整时必须保留实际审查摘要")
         try:
             payload = json.loads(self.verification_json)
@@ -612,8 +560,7 @@ class WorkspaceRegistrationRecord(ImmutableModel):
     root_inode: int = Field(ge=0, strict=True, description="登记时根目录 inode 标识")
     registered_at: datetime = Field(description="工作区登记时间")
     unregistered_at: datetime | None = Field(
-        default=None,
-        description="注销时间；为空表示当前仍有效",
+        default=None, description="注销时间；为空表示当前仍有效"
     )
 
     @field_validator("owner_id", "name")
@@ -660,7 +607,7 @@ class SQLiteRuntimeStore:
     """
 
     # 独立于 EventStore 的迁移版本，运行仓储结构变化时递增。
-    _SCHEMA_VERSION = 7
+    _SCHEMA_VERSION = len(MIGRATIONS)
     # 消息分页上限，避免一次查询加载过多会话历史。
     _MAX_MESSAGE_PAGE_SIZE = 1000
 
@@ -682,546 +629,25 @@ class SQLiteRuntimeStore:
                 """
             )
             row = connection.execute(
-                """
-                SELECT COALESCE(MAX(version), 0) AS version
-                FROM runtime_store_schema_migrations
-                """
+                "SELECT COALESCE(MAX(version), 0) AS version FROM runtime_store_schema_migrations"
             ).fetchone()
             current_version = int(row["version"])
 
             if current_version > self._SCHEMA_VERSION:
-                raise RuntimeStoreError(
-                    "运行仓储数据库版本高于当前代码支持的版本"
-                )
+                raise RuntimeStoreError("运行仓储数据库版本高于当前代码支持的版本")
 
-            if current_version < 1:
+            # executescript 会隐式提交，必须逐条执行并在同一事务内记录版本。
+            for version in range(current_version + 1, self._SCHEMA_VERSION + 1):
+                for statement in MIGRATIONS[version - 1]:
+                    connection.execute(statement)
                 connection.execute(
-                    """
-                    CREATE TABLE runtime_runs (
-                        run_id TEXT PRIMARY KEY,
-                        session_id TEXT NOT NULL,
-                        revision INTEGER NOT NULL CHECK (revision >= 0),
-                        status TEXT NOT NULL,
-                        payload_json TEXT NOT NULL
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_runtime_runs_session
-                    ON runtime_runs (session_id, status)
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TABLE session_messages (
-                        session_id TEXT NOT NULL,
-                        sequence INTEGER NOT NULL CHECK (sequence > 0),
-                        message_id TEXT NOT NULL UNIQUE,
-                        run_id TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        payload_json TEXT NOT NULL,
-                        PRIMARY KEY (session_id, sequence),
-                        FOREIGN KEY (run_id)
-                            REFERENCES runtime_runs (run_id)
-                            ON DELETE RESTRICT
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_session_messages_run
-                    ON session_messages (run_id, sequence)
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (1, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-                current_version = 1
-
-            if current_version < 2:
-                connection.execute(
-                    """
-                    CREATE TABLE tool_invocations (
-                        run_id TEXT NOT NULL,
-                        tool_call_id TEXT NOT NULL,
-                        assistant_message_id TEXT NOT NULL,
-                        call_index INTEGER NOT NULL CHECK (call_index >= 0),
-                        name TEXT NOT NULL,
-                        arguments_sha256 TEXT NOT NULL CHECK (length(arguments_sha256) = 64),
-                        replay_safe INTEGER NOT NULL CHECK (replay_safe IN (0, 1)),
-                        status TEXT NOT NULL CHECK (
-                            status IN ('prepared', 'executing', 'succeeded', 'failed')
-                        ),
-                        created_at TEXT NOT NULL,
-                        started_at TEXT,
-                        finished_at TEXT,
-                        result_message_id TEXT,
-                        result_json TEXT,
-                        PRIMARY KEY (run_id, tool_call_id),
-                        UNIQUE (run_id, assistant_message_id, call_index),
-                        FOREIGN KEY (run_id)
-                            REFERENCES runtime_runs (run_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (assistant_message_id)
-                            REFERENCES session_messages (message_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (result_message_id)
-                            REFERENCES session_messages (message_id)
-                            ON DELETE RESTRICT,
-                        CHECK (
-                            (status = 'prepared' AND started_at IS NULL
-                             AND finished_at IS NULL AND result_message_id IS NULL
-                             AND result_json IS NULL)
-                            OR
-                            (status = 'executing' AND started_at IS NOT NULL
-                             AND finished_at IS NULL AND result_message_id IS NULL
-                             AND result_json IS NULL)
-                            OR
-                            (status = 'succeeded' AND started_at IS NOT NULL
-                             AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
-                             AND result_json IS NOT NULL)
-                            OR
-                            (status = 'failed' AND finished_at IS NOT NULL
-                             AND result_message_id IS NOT NULL AND result_json IS NOT NULL)
-                        )
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_tool_invocations_run_status
-                    ON tool_invocations (run_id, status, created_at)
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (2, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-                current_version = 2
-
-            if current_version < 3:
-                connection.execute(
-                    """
-                    CREATE TABLE runtime_workers (
-                        worker_id TEXT PRIMARY KEY,
-                        lease_token TEXT NOT NULL,
-                        registered_at TEXT NOT NULL,
-                        heartbeat_at TEXT NOT NULL,
-                        lease_expires_at TEXT NOT NULL
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_runtime_workers_expiry
-                    ON runtime_workers (lease_expires_at)
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TABLE runtime_run_leases (
-                        run_id TEXT PRIMARY KEY,
-                        worker_id TEXT NOT NULL,
-                        worker_lease_token TEXT NOT NULL,
-                        lease_token TEXT NOT NULL,
-                        generation INTEGER NOT NULL CHECK (generation > 0),
-                        acquired_at TEXT NOT NULL,
-                        heartbeat_at TEXT NOT NULL,
-                        lease_expires_at TEXT NOT NULL,
-                        FOREIGN KEY (run_id)
-                            REFERENCES runtime_runs (run_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (worker_id)
-                            REFERENCES runtime_workers (worker_id)
-                            ON DELETE RESTRICT
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_runtime_run_leases_expiry
-                    ON runtime_run_leases (lease_expires_at, worker_id)
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (3, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-                current_version = 3
-
-            if current_version < 4:
-                # SQLite 不能直接修改 CHECK 约束；重建调用表并复制已有执行账本。
-                connection.execute(
-                    "ALTER TABLE tool_invocations RENAME TO tool_invocations_v3"
-                )
-                connection.execute(
-                    """
-                    CREATE TABLE tool_invocations (
-                        run_id TEXT NOT NULL,
-                        tool_call_id TEXT NOT NULL,
-                        assistant_message_id TEXT NOT NULL,
-                        call_index INTEGER NOT NULL CHECK (call_index >= 0),
-                        name TEXT NOT NULL,
-                        arguments_sha256 TEXT NOT NULL CHECK (length(arguments_sha256) = 64),
-                        replay_safe INTEGER NOT NULL CHECK (replay_safe IN (0, 1)),
-                        status TEXT NOT NULL CHECK (
-                            status IN (
-                                'prepared', 'executing', 'not_executed', 'succeeded', 'failed'
-                            )
-                        ),
-                        created_at TEXT NOT NULL,
-                        started_at TEXT,
-                        finished_at TEXT,
-                        result_message_id TEXT,
-                        result_json TEXT,
-                        PRIMARY KEY (run_id, tool_call_id),
-                        UNIQUE (run_id, assistant_message_id, call_index),
-                        FOREIGN KEY (run_id)
-                            REFERENCES runtime_runs (run_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (assistant_message_id)
-                            REFERENCES session_messages (message_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (result_message_id)
-                            REFERENCES session_messages (message_id)
-                            ON DELETE RESTRICT,
-                        CHECK (
-                            (status = 'prepared' AND started_at IS NULL
-                             AND finished_at IS NULL AND result_message_id IS NULL
-                             AND result_json IS NULL)
-                            OR
-                            (status = 'executing' AND started_at IS NOT NULL
-                             AND finished_at IS NULL AND result_message_id IS NULL
-                             AND result_json IS NULL)
-                            OR
-                            (status = 'not_executed' AND replay_safe = 0
-                             AND started_at IS NOT NULL AND finished_at IS NOT NULL
-                             AND result_message_id IS NULL AND result_json IS NULL)
-                            OR
-                            (status = 'succeeded' AND started_at IS NOT NULL
-                             AND finished_at IS NOT NULL AND result_message_id IS NOT NULL
-                             AND result_json IS NOT NULL)
-                            OR
-                            (status = 'failed' AND finished_at IS NOT NULL
-                             AND result_message_id IS NOT NULL AND result_json IS NOT NULL)
-                        )
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO tool_invocations (
-                        run_id, tool_call_id, assistant_message_id, call_index, name,
-                        arguments_sha256, replay_safe, status, created_at, started_at,
-                        finished_at, result_message_id, result_json
-                    )
-                    SELECT
-                        run_id, tool_call_id, assistant_message_id, call_index, name,
-                        arguments_sha256, replay_safe, status, created_at, started_at,
-                        finished_at, result_message_id, result_json
-                    FROM tool_invocations_v3
-                    """
-                )
-                connection.execute("DROP TABLE tool_invocations_v3")
-                connection.execute(
-                    """
-                    CREATE INDEX idx_tool_invocations_run_status
-                    ON tool_invocations (run_id, status, created_at)
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (4, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-
-
-            if current_version < 5:
-                connection.execute(
-                    """
-                    CREATE TABLE tool_approvals (
-                        approval_id TEXT PRIMARY KEY,
-                        run_id TEXT NOT NULL,
-                        tool_call_id TEXT NOT NULL,
-                        binding_json TEXT NOT NULL,
-                        status TEXT NOT NULL CHECK (
-                            status IN ('pending', 'approved', 'rejected')
-                        ),
-                        created_at TEXT NOT NULL,
-                        resolved_at TEXT,
-                        reviewer_id TEXT,
-                        consumed_at TEXT,
-                        UNIQUE (run_id, tool_call_id),
-                        FOREIGN KEY (run_id, tool_call_id)
-                            REFERENCES tool_invocations (run_id, tool_call_id)
-                            ON DELETE RESTRICT,
-                        CHECK (
-                            (status = 'pending' AND resolved_at IS NULL
-                             AND reviewer_id IS NULL)
-                            OR
-                            (status IN ('approved', 'rejected')
-                             AND resolved_at IS NOT NULL AND reviewer_id IS NOT NULL)
-                        ),
-                        CHECK (
-                            consumed_at IS NULL
-                            OR (status = 'approved' AND resolved_at IS NOT NULL
-                                AND consumed_at >= resolved_at)
-                        )
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_tool_approvals_run_status
-                    ON tool_approvals (run_id, status, created_at)
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (5, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-                current_version = 5
-
-            if current_version < 6:
-                connection.execute(
-                    """
-                    CREATE TABLE workspace_change_reviews (
-                        review_id TEXT PRIMARY KEY,
-                        run_id TEXT NOT NULL,
-                        tool_call_id TEXT NOT NULL,
-                        workspace_id TEXT NOT NULL,
-                        snapshot_sha256 TEXT NOT NULL
-                            CHECK (
-                                length(snapshot_sha256) = 64
-                                AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
-                            ),
-                        verification_ready INTEGER NOT NULL
-                            CHECK (verification_ready IN (0, 1)),
-                        review_json TEXT NOT NULL,
-                        recorded_at TEXT NOT NULL,
-                        UNIQUE (run_id, tool_call_id),
-                        FOREIGN KEY (run_id, tool_call_id)
-                            REFERENCES tool_invocations (run_id, tool_call_id)
-                            ON DELETE RESTRICT
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_workspace_reviews_workspace
-                    ON workspace_change_reviews (workspace_id, recorded_at, review_id)
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_workspace_reviews_run
-                    ON workspace_change_reviews (run_id, recorded_at, review_id)
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_change_reviews_no_update
-                    BEFORE UPDATE ON workspace_change_reviews
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace change review records are immutable');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_change_reviews_no_delete
-                    BEFORE DELETE ON workspace_change_reviews
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace change review records are immutable');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TABLE workspace_change_review_verifications (
-                        verification_id TEXT PRIMARY KEY,
-                        review_id TEXT NOT NULL,
-                        run_id TEXT NOT NULL,
-                        tool_call_id TEXT NOT NULL,
-                        workspace_id TEXT NOT NULL,
-                        expected_snapshot_sha256 TEXT NOT NULL
-                            CHECK (
-                                length(expected_snapshot_sha256) = 64
-                                AND expected_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
-                            ),
-                        actual_snapshot_sha256 TEXT
-                            CHECK (
-                                actual_snapshot_sha256 IS NULL
-                                OR (
-                                    length(actual_snapshot_sha256) = 64
-                                    AND actual_snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
-                                )
-                            ),
-                        verifiable INTEGER NOT NULL CHECK (verifiable IN (0, 1)),
-                        matches INTEGER CHECK (matches IS NULL OR matches IN (0, 1)),
-                        reason TEXT,
-                        verification_json TEXT NOT NULL,
-                        recorded_at TEXT NOT NULL,
-                        UNIQUE (run_id, tool_call_id),
-                        FOREIGN KEY (review_id)
-                            REFERENCES workspace_change_reviews (review_id)
-                            ON DELETE RESTRICT,
-                        FOREIGN KEY (run_id, tool_call_id)
-                            REFERENCES tool_invocations (run_id, tool_call_id)
-                            ON DELETE RESTRICT,
-                        CHECK (
-                            (verifiable = 1 AND matches IS NOT NULL)
-                            OR (verifiable = 0 AND matches IS NULL)
-                        ),
-                        CHECK (
-                            (matches = 1 AND reason IS NULL)
-                            OR (matches = 0 AND reason = 'workspace_changed')
-                            OR (
-                                verifiable = 0
-                                AND reason IN (
-                                    'original_review_not_verifiable',
-                                    'current_review_not_verifiable'
-                                )
-                            )
-                        )
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_workspace_review_verifications_review
-                    ON workspace_change_review_verifications
-                        (review_id, recorded_at, verification_id)
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_review_verifications_no_update
-                    BEFORE UPDATE ON workspace_change_review_verifications
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace review verification records are immutable');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_review_verifications_no_delete
-                    BEFORE DELETE ON workspace_change_review_verifications
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace review verification records are immutable');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (6, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
-                )
-
-            if current_version < 7:
-                connection.execute(
-                    """
-                    CREATE TABLE workspace_registrations (
-                        workspace_id TEXT PRIMARY KEY,
-                        owner_id TEXT NOT NULL,
-                        name TEXT NOT NULL,
-                        name_key TEXT NOT NULL,
-                        root_path TEXT NOT NULL,
-                        root_device INTEGER NOT NULL CHECK (root_device >= 0),
-                        root_inode INTEGER NOT NULL CHECK (root_inode >= 0),
-                        registered_at TEXT NOT NULL,
-                        unregistered_at TEXT,
-                        CHECK (
-                            unregistered_at IS NULL
-                            OR unregistered_at >= registered_at
-                        )
-                    )
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE UNIQUE INDEX idx_workspace_registrations_owner_name_active
-                    ON workspace_registrations (owner_id, name_key)
-                    WHERE unregistered_at IS NULL
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE UNIQUE INDEX idx_workspace_registrations_owner_root_active
-                    ON workspace_registrations (owner_id, root_path)
-                    WHERE unregistered_at IS NULL
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE INDEX idx_workspace_registrations_owner_active
-                    ON workspace_registrations (owner_id, registered_at, workspace_id)
-                    WHERE unregistered_at IS NULL
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_registrations_identity_immutable
-                    BEFORE UPDATE OF
-                        workspace_id, owner_id, name, name_key, root_path,
-                        root_device, root_inode, registered_at
-                    ON workspace_registrations
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace registration identity is immutable');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_registrations_unregister_once
-                    BEFORE UPDATE OF unregistered_at ON workspace_registrations
-                    WHEN OLD.unregistered_at IS NOT NULL OR NEW.unregistered_at IS NULL
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace registration can only be unregistered once');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    CREATE TRIGGER workspace_registrations_no_delete
-                    BEFORE DELETE ON workspace_registrations
-                    BEGIN
-                        SELECT RAISE(ABORT, 'workspace registrations cannot be deleted');
-                    END
-                    """
-                )
-                connection.execute(
-                    """
-                    INSERT INTO runtime_store_schema_migrations (version, applied_at)
-                    VALUES (7, ?)
-                    """,
-                    (datetime.now(UTC).isoformat(),),
+                    "INSERT INTO runtime_store_schema_migrations (version, applied_at) "
+                    "VALUES (?, ?)",
+                    (version, datetime.now(UTC).isoformat()),
                 )
 
     def register_worker(
-        self,
-        worker_id: str,
-        *,
-        lease_seconds: float = 30.0,
-        now: datetime | None = None,
+        self, worker_id: str, *, lease_seconds: float = 30.0, now: datetime | None = None
     ) -> WorkerLease:
         """注册 Worker；仅允许创建新租约或接管已过期的同名 Worker。"""
         worker_id = self._validate_worker_id(worker_id)
@@ -1239,12 +665,10 @@ class SQLiteRuntimeStore:
                 if current_expiry > timestamp:
                     raise WorkerLeaseConflictError(f"worker_id={worker_id} 仍持有有效租约")
                 connection.execute(
-                    """
-                    UPDATE runtime_workers
+                    """UPDATE runtime_workers
                     SET lease_token = ?, registered_at = ?, heartbeat_at = ?,
                         lease_expires_at = ?
-                    WHERE worker_id = ?
-                    """,
+                    WHERE worker_id = ?""",
                     (
                         str(token),
                         self._encode_lease_timestamp(timestamp),
@@ -1255,11 +679,9 @@ class SQLiteRuntimeStore:
                 )
             else:
                 connection.execute(
-                    """
-                    INSERT INTO runtime_workers (
+                    """INSERT INTO runtime_workers (
                         worker_id, lease_token, registered_at, heartbeat_at, lease_expires_at
-                    ) VALUES (?, ?, ?, ?, ?)
-                    """,
+                    ) VALUES (?, ?, ?, ?, ?)""",
                     (
                         worker_id,
                         str(token),
@@ -1303,26 +725,22 @@ class SQLiteRuntimeStore:
             timestamp_text = self._encode_lease_timestamp(timestamp)
             expires_text = self._encode_lease_timestamp(expires_at)
             cursor = connection.execute(
-                """
-                UPDATE runtime_workers
+                """UPDATE runtime_workers
                 SET heartbeat_at = ?, lease_expires_at = ?
-                WHERE worker_id = ? AND lease_token = ? AND lease_expires_at > ?
-                """,
+                WHERE worker_id = ? AND lease_token = ? AND lease_expires_at > ?""",
                 (timestamp_text, expires_text, worker_id, str(lease_token), timestamp_text),
             )
             if cursor.rowcount != 1:
                 raise WorkerLeaseLostError(f"worker_id={worker_id} 的心跳租约已失效")
             connection.execute(
-                """
-                UPDATE runtime_run_leases
+                """UPDATE runtime_run_leases
                 SET heartbeat_at = ?, lease_expires_at = ?
                 WHERE worker_id = ? AND worker_lease_token = ?
                   AND EXISTS (
                       SELECT 1 FROM runtime_runs
                       WHERE runtime_runs.run_id = runtime_run_leases.run_id
                         AND runtime_runs.status = 'running'
-                  )
-                """,
+                  )""",
                 (timestamp_text, expires_text, worker_id, str(lease_token)),
             )
             if run_id is not None:
@@ -1330,14 +748,10 @@ class SQLiteRuntimeStore:
                 if run_row is None or run_row["status"] != RunStatus.RUNNING.value:
                     raise RunLeaseLostError(f"run_id={run_id} 已不处于 running 状态")
                 self._check_run_lease_in_transaction(
-                    connection,
-                    run_id,
-                    run_lease_token,
-                    at=timestamp,
+                    connection, run_id, run_lease_token, at=timestamp
                 )
             row = connection.execute(
-                "SELECT registered_at FROM runtime_workers WHERE worker_id = ?",
-                (worker_id,),
+                "SELECT registered_at FROM runtime_workers WHERE worker_id = ?", (worker_id,)
             ).fetchone()
         return WorkerLease(
             worker_id=worker_id,
@@ -1348,12 +762,7 @@ class SQLiteRuntimeStore:
         )
 
     def claim_run(
-        self,
-        run_id: UUID,
-        worker_id: str,
-        worker_lease_token: UUID,
-        *,
-        now: datetime | None = None,
+        self, run_id: UUID, worker_id: str, worker_lease_token: UUID, *, now: datetime | None = None
     ) -> RunLease:
         """使用有效 Worker 租约认领 queued 任务，并生成 fencing generation。"""
         if not isinstance(run_id, UUID):
@@ -1365,10 +774,7 @@ class SQLiteRuntimeStore:
             timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
             timestamp_text = self._encode_lease_timestamp(timestamp)
             worker = connection.execute(
-                """
-                SELECT lease_token, lease_expires_at
-                FROM runtime_workers WHERE worker_id = ?
-                """,
+                "SELECT lease_token, lease_expires_at FROM runtime_workers WHERE worker_id = ?",
                 (worker_id,),
             ).fetchone()
             if (
@@ -1386,13 +792,11 @@ class SQLiteRuntimeStore:
                 raise RunConflictError("只有 queued 状态的任务才能被 Worker 认领")
 
             previous = connection.execute(
-                """
-                SELECT l.*, w.lease_token AS current_worker_token,
+                """SELECT l.*, w.lease_token AS current_worker_token,
                        w.lease_expires_at AS worker_expires_at
                 FROM runtime_run_leases AS l
                 LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
-                WHERE l.run_id = ?
-                """,
+                WHERE l.run_id = ?""",
                 (str(run_id),),
             ).fetchone()
             generation = 1
@@ -1411,13 +815,11 @@ class SQLiteRuntimeStore:
                 if previous_is_active:
                     raise RunLeaseConflictError(f"run_id={run_id} 已被有效 Worker 认领")
                 connection.execute(
-                    """
-                    UPDATE runtime_run_leases
+                    """UPDATE runtime_run_leases
                     SET worker_id = ?, worker_lease_token = ?, lease_token = ?,
                         generation = ?, acquired_at = ?, heartbeat_at = ?,
                         lease_expires_at = ?
-                    WHERE run_id = ?
-                    """,
+                    WHERE run_id = ?""",
                     (
                         worker_id,
                         str(worker_lease_token),
@@ -1430,18 +832,15 @@ class SQLiteRuntimeStore:
                     ),
                 )
                 row = connection.execute(
-                    "SELECT * FROM runtime_run_leases WHERE run_id = ?",
-                    (str(run_id),),
+                    "SELECT * FROM runtime_run_leases WHERE run_id = ?", (str(run_id),)
                 ).fetchone()
             else:
                 token = uuid4()
                 connection.execute(
-                    """
-                    INSERT INTO runtime_run_leases (
+                    """INSERT INTO runtime_run_leases (
                         run_id, worker_id, worker_lease_token, lease_token,
                         generation, acquired_at, heartbeat_at, lease_expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         str(run_id),
                         worker_id,
@@ -1454,8 +853,7 @@ class SQLiteRuntimeStore:
                     ),
                 )
                 row = connection.execute(
-                    "SELECT * FROM runtime_run_leases WHERE run_id = ?",
-                    (str(run_id),),
+                    "SELECT * FROM runtime_run_leases WHERE run_id = ?", (str(run_id),)
                 ).fetchone()
         return self._run_lease_from_row(row)
 
@@ -1465,17 +863,12 @@ class SQLiteRuntimeStore:
             raise TypeError("run_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                "SELECT * FROM runtime_run_leases WHERE run_id = ?",
-                (str(run_id),),
+                "SELECT * FROM runtime_run_leases WHERE run_id = ?", (str(run_id),)
             ).fetchone()
         return self._run_lease_from_row(row) if row is not None else None
 
     def release_run_lease(
-        self,
-        run_id: UUID,
-        lease_token: UUID,
-        *,
-        now: datetime | None = None,
+        self, run_id: UUID, lease_token: UUID, *, now: datetime | None = None
     ) -> bool:
         """释放已不处于 running 的运行租约；运行中任务必须等待完成或租约过期。"""
         if not isinstance(run_id, UUID) or not isinstance(lease_token, UUID):
@@ -1490,20 +883,15 @@ class SQLiteRuntimeStore:
                 normalize_utc_timestamp(now or datetime.now(UTC), "now")
             )
             cursor = connection.execute(
-                """
-                UPDATE runtime_run_leases
+                """UPDATE runtime_run_leases
                 SET heartbeat_at = ?, lease_expires_at = ?
-                WHERE run_id = ? AND lease_token = ?
-                """,
+                WHERE run_id = ? AND lease_token = ?""",
                 (released_at, released_at, str(run_id), str(lease_token)),
             )
             return cursor.rowcount == 1
 
     def reap_expired_runs(
-        self,
-        *,
-        now: datetime | None = None,
-        limit: int = 100,
+        self, *, now: datetime | None = None, limit: int = 100
     ) -> tuple[RunState, ...]:
         """将心跳或运行租约过期的 running 任务原子标记为 interrupted。"""
         self._validate_page_size(limit)
@@ -1511,8 +899,7 @@ class SQLiteRuntimeStore:
             timestamp = normalize_utc_timestamp(now or datetime.now(UTC), "now")
             timestamp_text = self._encode_lease_timestamp(timestamp)
             rows = connection.execute(
-                """
-                SELECT r.run_id, r.payload_json, l.lease_token
+                """SELECT r.run_id, r.payload_json, l.lease_token
                 FROM runtime_runs AS r
                 LEFT JOIN runtime_run_leases AS l ON l.run_id = r.run_id
                 LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
@@ -1525,8 +912,7 @@ class SQLiteRuntimeStore:
                       OR w.lease_expires_at <= ?
                   )
                 ORDER BY COALESCE(l.lease_expires_at, '') ASC, r.run_id ASC
-                LIMIT ?
-                """,
+                LIMIT ?""",
                 (RunStatus.RUNNING.value, timestamp_text, timestamp_text, limit),
             ).fetchall()
             interrupted_runs: list[RunState] = []
@@ -1541,16 +927,12 @@ class SQLiteRuntimeStore:
                     type=RuntimeEventType.RUN_INTERRUPTED,
                     created_at=timestamp,
                     state_revision=interrupted.revision,
-                    data=RunInterruptedData(
-                        reason="Worker 心跳或运行租约过期，任务已被安全回收"
-                    ),
+                    data=RunInterruptedData(reason="Worker 心跳或运行租约过期，任务已被安全回收"),
                 )
                 cursor = connection.execute(
-                    """
-                    UPDATE runtime_runs
+                    """UPDATE runtime_runs
                     SET revision = ?, status = ?, payload_json = ?
-                    WHERE run_id = ? AND revision = ? AND status = ?
-                    """,
+                    WHERE run_id = ? AND revision = ? AND status = ?""",
                     (
                         interrupted.revision,
                         interrupted.status.value,
@@ -1615,14 +997,12 @@ class SQLiteRuntimeStore:
         """在业务写事务内校验 fencing token 和双层租约有效期。"""
         timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "lease_at")
         row = connection.execute(
-            """
-            SELECT l.lease_token, l.worker_lease_token, l.lease_expires_at,
+            """SELECT l.lease_token, l.worker_lease_token, l.lease_expires_at,
                    w.lease_token AS current_worker_token,
                    w.lease_expires_at AS worker_expires_at
             FROM runtime_run_leases AS l
             LEFT JOIN runtime_workers AS w ON w.worker_id = l.worker_id
-            WHERE l.run_id = ?
-            """,
+            WHERE l.run_id = ?""",
             (str(run_id),),
         ).fetchone()
         if row is None:
@@ -1660,8 +1040,7 @@ class SQLiteRuntimeStore:
 
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                "SELECT payload_json FROM runtime_runs WHERE run_id = ?",
-                (str(state.run_id),),
+                "SELECT payload_json FROM runtime_runs WHERE run_id = ?", (str(state.run_id),)
             ).fetchone()
             if row is not None:
                 stored = RunState.model_validate_json(row["payload_json"])
@@ -1678,8 +1057,7 @@ class SQLiteRuntimeStore:
             raise TypeError("run_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                "SELECT payload_json FROM runtime_runs WHERE run_id = ?",
-                (str(run_id),),
+                "SELECT payload_json FROM runtime_runs WHERE run_id = ?", (str(run_id),)
             ).fetchone()
         if row is None:
             return None
@@ -1699,21 +1077,14 @@ class SQLiteRuntimeStore:
             row = self._get_run_row(connection, state.run_id)
             if row is None:
                 raise RunNotFoundError(f"run_id={state.run_id} 不存在")
-            self._check_run_lease_in_transaction(
-                connection,
-                state.run_id,
-                lease_token,
-                at=lease_at,
-            )
+            self._check_run_lease_in_transaction(connection, state.run_id, lease_token, at=lease_at)
             self._check_run_revision(row, state, expected_revision)
             self._check_message_cursor(connection, state)
 
             connection.execute(
-                """
-                UPDATE runtime_runs
+                """UPDATE runtime_runs
                 SET revision = ?, status = ?, payload_json = ?
-                WHERE run_id = ? AND revision = ?
-                """,
+                WHERE run_id = ? AND revision = ?""",
                 (
                     state.revision,
                     state.status.value,
@@ -1768,12 +1139,7 @@ class SQLiteRuntimeStore:
             return ()
 
         with self._event_store.transaction() as connection:
-            self._check_run_lease_in_transaction(
-                connection,
-                run_id,
-                lease_token,
-                at=lease_at,
-            )
+            self._check_run_lease_in_transaction(connection, run_id, lease_token, at=lease_at)
             return self._append_messages_in_transaction(
                 connection,
                 session_id,
@@ -1782,21 +1148,13 @@ class SQLiteRuntimeStore:
                 expected_session_sequence=expected_session_sequence,
             )
 
-
-    def get_tool_invocation(
-        self,
-        run_id: UUID,
-        tool_call_id: UUID,
-    ) -> StoredToolInvocation | None:
+    def get_tool_invocation(self, run_id: UUID, tool_call_id: UUID) -> StoredToolInvocation | None:
         """读取单次工具调用的持久化执行阶段和结果。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
         return self._stored_tool_invocation(row) if row is not None else None
@@ -1809,18 +1167,15 @@ class SQLiteRuntimeStore:
             if self._get_run_row(connection, run_id) is None:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
             rows = connection.execute(
-                """
-                SELECT tool_invocations.*
+                """SELECT tool_invocations.*
                 FROM tool_invocations
                 JOIN session_messages
                     ON session_messages.message_id = tool_invocations.assistant_message_id
                 WHERE tool_invocations.run_id = ?
-                ORDER BY session_messages.sequence ASC, tool_invocations.call_index ASC
-                """,
+                ORDER BY session_messages.sequence ASC, tool_invocations.call_index ASC""",
                 (str(run_id),),
             ).fetchall()
         return tuple(self._stored_tool_invocation(row) for row in rows)
-
 
     def get_tool_approval(self, approval_id: UUID) -> StoredToolApproval | None:
         """按审批请求 ID 读取审批状态和不可变绑定。"""
@@ -1828,25 +1183,19 @@ class SQLiteRuntimeStore:
             raise TypeError("approval_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                "SELECT * FROM tool_approvals WHERE approval_id = ?",
-                (str(approval_id),),
+                "SELECT * FROM tool_approvals WHERE approval_id = ?", (str(approval_id),)
             ).fetchone()
         return self._stored_tool_approval(row) if row is not None else None
 
     def get_tool_approval_for_call(
-        self,
-        run_id: UUID,
-        tool_call_id: UUID,
+        self, run_id: UUID, tool_call_id: UUID
     ) -> StoredToolApproval | None:
         """按运行和工具调用读取唯一审批请求。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM tool_approvals
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_approvals WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
         return self._stored_tool_approval(row) if row is not None else None
@@ -1859,11 +1208,9 @@ class SQLiteRuntimeStore:
             if self._get_run_row(connection, run_id) is None:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
             rows = connection.execute(
-                """
-                SELECT * FROM tool_approvals
+                """SELECT * FROM tool_approvals
                 WHERE run_id = ?
-                ORDER BY created_at ASC, approval_id ASC
-                """,
+                ORDER BY created_at ASC, approval_id ASC""",
                 (str(run_id),),
             ).fetchall()
         return tuple(self._stored_tool_approval(row) for row in rows)
@@ -1879,8 +1226,7 @@ class SQLiteRuntimeStore:
         return owner_id
 
     def register_workspace_registration(
-        self,
-        record: WorkspaceRegistrationRecord,
+        self, record: WorkspaceRegistrationRecord
     ) -> WorkspaceRegistrationRecord:
         """追加工作区登记；唯一约束按 owner_id 隔离名称和根路径。"""
         if not isinstance(record, WorkspaceRegistrationRecord):
@@ -1894,12 +1240,10 @@ class SQLiteRuntimeStore:
         with self._event_store.transaction() as connection:
             try:
                 connection.execute(
-                    """
-                    INSERT INTO workspace_registrations (
+                    """INSERT INTO workspace_registrations (
                         workspace_id, owner_id, name, name_key, root_path,
                         root_device, root_inode, registered_at, unregistered_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                    """,
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
                     (
                         str(record.workspace_id),
                         record.owner_id,
@@ -1918,10 +1262,7 @@ class SQLiteRuntimeStore:
         return record
 
     def list_workspace_registrations(
-        self,
-        owner_id: str,
-        *,
-        include_unregistered: bool = False,
+        self, owner_id: str, *, include_unregistered: bool = False
     ) -> tuple[WorkspaceRegistrationRecord, ...]:
         """只读取指定安全主体的工作区登记；默认隐藏已注销记录。"""
         owner_id = self._validate_workspace_owner_id(owner_id)
@@ -1937,9 +1278,7 @@ class SQLiteRuntimeStore:
         return tuple(self._stored_workspace_registration(row) for row in rows)
 
     def get_workspace_registration(
-        self,
-        owner_id: str,
-        workspace_id: UUID,
+        self, owner_id: str, workspace_id: UUID
     ) -> WorkspaceRegistrationRecord | None:
         """按安全主体读取仍有效的工作区登记，避免跨主体枚举。"""
         owner_id = self._validate_workspace_owner_id(owner_id)
@@ -1947,20 +1286,14 @@ class SQLiteRuntimeStore:
             raise TypeError("workspace_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT * FROM workspace_registrations
-                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
-                """,
+                """SELECT * FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL""",
                 (owner_id, str(workspace_id)),
             ).fetchone()
         return self._stored_workspace_registration(row) if row is not None else None
 
     def unregister_workspace_registration(
-        self,
-        owner_id: str,
-        workspace_id: UUID,
-        *,
-        at: datetime | None = None,
+        self, owner_id: str, workspace_id: UUID, *, at: datetime | None = None
     ) -> bool:
         """按 owner_id 原子注销工作区；保留原始登记证据且只能注销一次。"""
         owner_id = self._validate_workspace_owner_id(owner_id)
@@ -1969,10 +1302,8 @@ class SQLiteRuntimeStore:
         timestamp = normalize_utc_timestamp(at or datetime.now(UTC), "at")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT registered_at FROM workspace_registrations
-                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
-                """,
+                """SELECT registered_at FROM workspace_registrations
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL""",
                 (owner_id, str(workspace_id)),
             ).fetchone()
             if row is None:
@@ -1982,49 +1313,47 @@ class SQLiteRuntimeStore:
                 raise ValueError("工作区注销时间不能早于登记时间")
 
             cursor = connection.execute(
-                """
-                UPDATE workspace_registrations
+                """UPDATE workspace_registrations
                 SET unregistered_at = ?
-                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL
-                """,
-                (
-                    timestamp.isoformat(timespec="microseconds"),
-                    owner_id,
-                    str(workspace_id),
-                ),
+                WHERE owner_id = ? AND workspace_id = ? AND unregistered_at IS NULL""",
+                (timestamp.isoformat(timespec="microseconds"), owner_id, str(workspace_id)),
             )
             return cursor.rowcount == 1
 
+    @staticmethod
+    def _require_active_review(
+        connection: sqlite3.Connection, run_id: UUID, tool_call_id: UUID, name: str, error: str
+    ) -> None:
+        """只允许与对应执行中调用关联的审查读写，和后续操作共享事务。"""
+        row = connection.execute(
+            "SELECT name, status FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
+            (str(run_id), str(tool_call_id)),
+        ).fetchone()
+        if (
+            row is None
+            or row["name"] != name
+            or row["status"] != ToolInvocationStatus.EXECUTING.value
+        ):
+            raise WorkspaceChangeReviewConflictError(error)
+
     def record_workspace_change_review(
-        self,
-        record: WorkspaceChangeReviewRecord,
+        self, record: WorkspaceChangeReviewRecord
     ) -> WorkspaceChangeReviewRecord:
         """将审查快照追加到账本；同一工具调用重放只返回原记录。"""
         if not isinstance(record, WorkspaceChangeReviewRecord):
             raise TypeError("record 必须是 WorkspaceChangeReviewRecord 实例")
 
         with self._event_store.transaction() as connection:
-            invocation = connection.execute(
-                """
-                SELECT name, status FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
-                (str(record.run_id), str(record.tool_call_id)),
-            ).fetchone()
-            if (
-                invocation is None
-                or invocation["name"] != "workspace.review_changes"
-                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
-            ):
-                raise WorkspaceChangeReviewConflictError(
-                    "审查记录必须关联正在执行的 workspace.review_changes 工具调用"
-                )
+            self._require_active_review(
+                connection,
+                record.run_id,
+                record.tool_call_id,
+                "workspace.review_changes",
+                "审查记录必须关联正在执行的 workspace.review_changes 工具调用",
+            )
 
             existing = connection.execute(
-                """
-                SELECT * FROM workspace_change_reviews
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM workspace_change_reviews WHERE run_id = ? AND tool_call_id = ?",
                 (str(record.run_id), str(record.tool_call_id)),
             ).fetchone()
             if existing is not None:
@@ -2042,12 +1371,10 @@ class SQLiteRuntimeStore:
 
             try:
                 connection.execute(
-                    """
-                    INSERT INTO workspace_change_reviews (
+                    """INSERT INTO workspace_change_reviews (
                         review_id, run_id, tool_call_id, workspace_id,
                         snapshot_sha256, verification_ready, review_json, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         str(record.review_id),
                         str(record.run_id),
@@ -2066,58 +1393,37 @@ class SQLiteRuntimeStore:
         return record
 
     def get_workspace_change_review_for_tool_call(
-        self,
-        run_id: UUID,
-        tool_call_id: UUID,
+        self, run_id: UUID, tool_call_id: UUID
     ) -> WorkspaceChangeReviewRecord | None:
         """读取正在执行调用的既有审查证据，用于崩溃后的幂等重放。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
         with self._event_store.transaction() as connection:
-            invocation = connection.execute(
-                """
-                SELECT name, status FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
-                (str(run_id), str(tool_call_id)),
-            ).fetchone()
-            if (
-                invocation is None
-                or invocation["name"] != "workspace.review_changes"
-                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
-            ):
-                raise WorkspaceChangeReviewConflictError(
-                    "只有正在执行的 workspace.review_changes 调用才能读取重放记录"
-                )
+            self._require_active_review(
+                connection,
+                run_id,
+                tool_call_id,
+                "workspace.review_changes",
+                "只有正在执行的 workspace.review_changes 调用才能读取重放记录",
+            )
             row = connection.execute(
-                """
-                SELECT * FROM workspace_change_reviews
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM workspace_change_reviews WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
         return self._stored_workspace_change_review(row) if row is not None else None
 
-    def get_workspace_change_review(
-        self,
-        review_id: UUID,
-    ) -> WorkspaceChangeReviewRecord | None:
+    def get_workspace_change_review(self, review_id: UUID) -> WorkspaceChangeReviewRecord | None:
         """按审查 ID 读取完整的不可变快照。"""
         if not isinstance(review_id, UUID):
             raise TypeError("review_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                "SELECT * FROM workspace_change_reviews WHERE review_id = ?",
-                (str(review_id),),
+                "SELECT * FROM workspace_change_reviews WHERE review_id = ?", (str(review_id),)
             ).fetchone()
         return self._stored_workspace_change_review(row) if row is not None else None
 
     def list_workspace_change_reviews(
-        self,
-        *,
-        workspace_id: UUID | None = None,
-        run_id: UUID | None = None,
-        limit: int = 100,
+        self, *, workspace_id: UUID | None = None, run_id: UUID | None = None, limit: int = 100
     ) -> tuple[WorkspaceChangeReviewRecord, ...]:
         """按工作区或运行列出审查记录，最新记录优先；至少需要一个过滤条件。"""
         if workspace_id is not None and not isinstance(workspace_id, UUID):
@@ -2150,36 +1456,25 @@ class SQLiteRuntimeStore:
         return tuple(self._stored_workspace_change_review(row) for row in rows)
 
     def record_workspace_change_review_verification(
-        self,
-        record: WorkspaceChangeReviewVerificationRecord,
+        self, record: WorkspaceChangeReviewVerificationRecord
     ) -> WorkspaceChangeReviewVerificationRecord:
         """追加快照验证结果；同一工具调用重放只返回原结果。"""
         if not isinstance(record, WorkspaceChangeReviewVerificationRecord):
             raise TypeError("record 必须是 WorkspaceChangeReviewVerificationRecord 实例")
 
         with self._event_store.transaction() as connection:
-            invocation = connection.execute(
-                """
-                SELECT name, status FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
-                (str(record.run_id), str(record.tool_call_id)),
-            ).fetchone()
-            if (
-                invocation is None
-                or invocation["name"] != "workspace.verify_changes"
-                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
-            ):
-                raise WorkspaceChangeReviewConflictError(
-                    "验证记录必须关联正在执行的 workspace.verify_changes 工具调用"
-                )
+            self._require_active_review(
+                connection,
+                record.run_id,
+                record.tool_call_id,
+                "workspace.verify_changes",
+                "验证记录必须关联正在执行的 workspace.verify_changes 工具调用",
+            )
 
             review_row = connection.execute(
-                """
-                SELECT workspace_id, snapshot_sha256
+                """SELECT workspace_id, snapshot_sha256
                 FROM workspace_change_reviews
-                WHERE review_id = ?
-                """,
+                WHERE review_id = ?""",
                 (str(record.review_id),),
             ).fetchone()
             if (
@@ -2192,10 +1487,8 @@ class SQLiteRuntimeStore:
                 )
 
             existing = connection.execute(
-                """
-                SELECT * FROM workspace_change_review_verifications
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                """SELECT * FROM workspace_change_review_verifications
+                WHERE run_id = ? AND tool_call_id = ?""",
                 (str(record.run_id), str(record.tool_call_id)),
             ).fetchone()
             if existing is not None:
@@ -2217,13 +1510,11 @@ class SQLiteRuntimeStore:
 
             try:
                 connection.execute(
-                    """
-                    INSERT INTO workspace_change_review_verifications (
+                    """INSERT INTO workspace_change_review_verifications (
                         verification_id, review_id, run_id, tool_call_id, workspace_id,
                         expected_snapshot_sha256, actual_snapshot_sha256, verifiable,
                         matches, reason, verification_json, recorded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         str(record.verification_id),
                         str(record.review_id),
@@ -2246,47 +1537,28 @@ class SQLiteRuntimeStore:
         return record
 
     def get_workspace_change_review_verification_for_tool_call(
-        self,
-        run_id: UUID,
-        tool_call_id: UUID,
+        self, run_id: UUID, tool_call_id: UUID
     ) -> WorkspaceChangeReviewVerificationRecord | None:
         """读取正在执行调用的既有验证结果，用于崩溃后的幂等重放。"""
         if not isinstance(run_id, UUID) or not isinstance(tool_call_id, UUID):
             raise TypeError("run_id 和 tool_call_id 必须是 UUID")
         with self._event_store.transaction() as connection:
-            invocation = connection.execute(
-                """
-                SELECT name, status FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
-                (str(run_id), str(tool_call_id)),
-            ).fetchone()
-            if (
-                invocation is None
-                or invocation["name"] != "workspace.verify_changes"
-                or invocation["status"] != ToolInvocationStatus.EXECUTING.value
-            ):
-                raise WorkspaceChangeReviewConflictError(
-                    "只有正在执行的 workspace.verify_changes 调用才能读取重放记录"
-                )
+            self._require_active_review(
+                connection,
+                run_id,
+                tool_call_id,
+                "workspace.verify_changes",
+                "只有正在执行的 workspace.verify_changes 调用才能读取重放记录",
+            )
             row = connection.execute(
-                """
-                SELECT * FROM workspace_change_review_verifications
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                """SELECT * FROM workspace_change_review_verifications
+                WHERE run_id = ? AND tool_call_id = ?""",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
-        return (
-            self._stored_workspace_change_review_verification(row)
-            if row is not None
-            else None
-        )
+        return self._stored_workspace_change_review_verification(row) if row is not None else None
 
     def list_workspace_change_review_verifications(
-        self,
-        review_id: UUID,
-        *,
-        limit: int = 100,
+        self, review_id: UUID, *, limit: int = 100
     ) -> tuple[WorkspaceChangeReviewVerificationRecord, ...]:
         """按原始审查 ID 列出不可变的验证历史。"""
         if not isinstance(review_id, UUID):
@@ -2294,18 +1566,13 @@ class SQLiteRuntimeStore:
         self._validate_page_size(limit)
         with self._event_store.transaction() as connection:
             rows = connection.execute(
-                """
-                SELECT * FROM workspace_change_review_verifications
+                """SELECT * FROM workspace_change_review_verifications
                 WHERE review_id = ?
                 ORDER BY recorded_at DESC, verification_id DESC
-                LIMIT ?
-                """,
+                LIMIT ?""",
                 (str(review_id), limit),
             ).fetchall()
-        return tuple(
-            self._stored_workspace_change_review_verification(row)
-            for row in rows
-        )
+        return tuple(self._stored_workspace_change_review_verification(row) for row in rows)
 
     def _reconcile_tool_invocation(
         self,
@@ -2350,17 +1617,10 @@ class SQLiteRuntimeStore:
 
             # 人工操作不能与仍持有有效租约的 Worker 并行，避免覆盖正在执行的真实结果。
             self._check_run_lease_in_transaction(
-                connection,
-                run_id,
-                None,
-                at=timestamp,
-                allow_expired=True,
+                connection, run_id, None, at=timestamp, allow_expired=True
             )
             invocation_row = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
             if invocation_row is None:
@@ -2368,10 +1628,7 @@ class SQLiteRuntimeStore:
                     f"run_id={run_id} 的工具调用 {tool_call_id} 不存在"
                 )
             invocation = self._stored_tool_invocation(invocation_row)
-            if (
-                invocation.status != ToolInvocationStatus.EXECUTING
-                or invocation.replay_safe
-            ):
+            if invocation.status != ToolInvocationStatus.EXECUTING or invocation.replay_safe:
                 raise ToolInvocationConflictError(
                     "只有结果未知且未声明 replay_safe 的 executing 调用才能人工核对"
                 )
@@ -2414,11 +1671,9 @@ class SQLiteRuntimeStore:
                     created_at=timestamp,
                 )
                 sequence_row = connection.execute(
-                    """
-                    SELECT COALESCE(MAX(sequence), 0) AS sequence
+                    """SELECT COALESCE(MAX(sequence), 0) AS sequence
                     FROM session_messages
-                    WHERE session_id = ?
-                    """,
+                    WHERE session_id = ?""",
                     (str(state.session_id),),
                 ).fetchone()
                 stored_messages = self._append_messages_in_transaction(
@@ -2436,18 +1691,13 @@ class SQLiteRuntimeStore:
                     finished_at=timestamp,
                 )
                 self._complete_tool_invocations_in_transaction(
-                    connection,
-                    run_id,
-                    (result_draft,),
-                    (tool_message,),
+                    connection, run_id, (result_draft,), (tool_message,)
                 )
             else:
                 connection.execute(
-                    """
-                    UPDATE tool_invocations
+                    """UPDATE tool_invocations
                     SET status = ?, finished_at = ?
-                    WHERE run_id = ? AND tool_call_id = ? AND status = ?
-                    """,
+                    WHERE run_id = ? AND tool_call_id = ? AND status = ?""",
                     (
                         ToolInvocationStatus.NOT_EXECUTED.value,
                         timestamp.isoformat(),
@@ -2467,11 +1717,9 @@ class SQLiteRuntimeStore:
             self._check_run_revision(run_row, next_state, expected_revision)
             self._check_message_cursor(connection, next_state)
             connection.execute(
-                """
-                UPDATE runtime_runs
+                """UPDATE runtime_runs
                 SET revision = ?, status = ?, payload_json = ?
-                WHERE run_id = ? AND revision = ?
-                """,
+                WHERE run_id = ? AND revision = ?""",
                 (
                     next_state.revision,
                     next_state.status.value,
@@ -2574,12 +1822,7 @@ class SQLiteRuntimeStore:
         if timestamp != event.created_at:
             raise ValueError("started_at 必须与 TOOL_CALL_STARTED 事件时间一致")
         with self._event_store.transaction() as connection:
-            self._check_run_lease_in_transaction(
-                connection,
-                run_id,
-                lease_token,
-                at=lease_at,
-            )
+            self._check_run_lease_in_transaction(connection, run_id, lease_token, at=lease_at)
             run_row = self._get_run_row(connection, run_id)
             if run_row is None:
                 raise RunNotFoundError(f"run_id={run_id} 不存在")
@@ -2593,10 +1836,7 @@ class SQLiteRuntimeStore:
                 raise RunConflictError("started 事件引用了过期的运行状态 revision")
 
             row = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
             if row is None:
@@ -2627,10 +1867,7 @@ class SQLiteRuntimeStore:
                 raise ValueError("重放开始时间不能早于上一次工具开始时间")
 
             approval_row = connection.execute(
-                """
-                SELECT * FROM tool_approvals
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_approvals WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
             if approval_row is None:
@@ -2659,11 +1896,9 @@ class SQLiteRuntimeStore:
                 if approval.resolved_at is None or timestamp < approval.resolved_at:
                     raise ToolApprovalConflictError("工具执行时间不能早于审批决策时间")
                 updated_approval = connection.execute(
-                    """
-                    UPDATE tool_approvals
+                    """UPDATE tool_approvals
                     SET consumed_at = ?
-                    WHERE approval_id = ? AND status = ? AND consumed_at IS NULL
-                    """,
+                    WHERE approval_id = ? AND status = ? AND consumed_at IS NULL""",
                     (
                         timestamp.isoformat(timespec="microseconds"),
                         str(approval_id),
@@ -2674,11 +1909,9 @@ class SQLiteRuntimeStore:
                     raise ToolApprovalConflictError("审批凭据已被其他执行请求消费")
 
             connection.execute(
-                """
-                UPDATE tool_invocations
+                """UPDATE tool_invocations
                 SET status = ?, started_at = ?, finished_at = NULL
-                WHERE run_id = ? AND tool_call_id = ? AND status = ?
-                """,
+                WHERE run_id = ? AND tool_call_id = ? AND status = ?""",
                 (
                     ToolInvocationStatus.EXECUTING.value,
                     timestamp.isoformat(),
@@ -2689,27 +1922,18 @@ class SQLiteRuntimeStore:
             )
             self._event_store.append_many_in_transaction(connection, (event,))
             updated = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(tool_call_id)),
             ).fetchone()
         return self._stored_tool_invocation(updated)
 
     def _insert_tool_invocations_in_transaction(
-        self,
-        connection: sqlite3.Connection,
-        run_id: UUID,
-        drafts: tuple[ToolInvocationDraft, ...],
+        self, connection: sqlite3.Connection, run_id: UUID, drafts: tuple[ToolInvocationDraft, ...]
     ) -> None:
         """验证 assistant 消息中的原始调用，并插入 prepared 记录。"""
         for draft in drafts:
             message_row = connection.execute(
-                """
-                SELECT run_id, payload_json FROM session_messages
-                WHERE message_id = ?
-                """,
+                "SELECT run_id, payload_json FROM session_messages WHERE message_id = ?",
                 (str(draft.assistant_message_id),),
             ).fetchone()
             if message_row is None or message_row["run_id"] != str(run_id):
@@ -2727,18 +1951,14 @@ class SQLiteRuntimeStore:
                     "工具调用顺序与 assistant 消息中的 ToolCall 不一致"
                 )
             if call.name != draft.name or _tool_arguments_sha256(call) != draft.arguments_sha256:
-                raise ToolInvocationConflictError(
-                    "工具调用记录与 assistant 消息中的参数不一致"
-                )
+                raise ToolInvocationConflictError("工具调用记录与 assistant 消息中的参数不一致")
 
             existing = connection.execute(
-                """
-                SELECT 1 FROM tool_invocations
+                """SELECT 1 FROM tool_invocations
                 WHERE run_id = ? AND (
                     tool_call_id = ?
                     OR (assistant_message_id = ? AND call_index = ?)
-                )
-                """,
+                )""",
                 (
                     str(run_id),
                     str(draft.tool_call_id),
@@ -2752,12 +1972,10 @@ class SQLiteRuntimeStore:
                 )
 
             connection.execute(
-                """
-                INSERT INTO tool_invocations (
+                """INSERT INTO tool_invocations (
                     run_id, tool_call_id, assistant_message_id, call_index, name,
                     arguments_sha256, replay_safe, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(run_id),
                     str(draft.tool_call_id),
@@ -2770,7 +1988,6 @@ class SQLiteRuntimeStore:
                     draft.created_at.isoformat(timespec="microseconds"),
                 ),
             )
-
 
     def _insert_tool_approvals_in_transaction(
         self,
@@ -2802,10 +2019,7 @@ class SQLiteRuntimeStore:
                 raise ToolApprovalConflictError("同一工具调用不能重复创建审批请求")
 
             invocation_row = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(state.run_id), str(binding.tool_call_id)),
             ).fetchone()
             if invocation_row is None:
@@ -2822,22 +2036,18 @@ class SQLiteRuntimeStore:
                 raise ToolApprovalConflictError("审批绑定与原始工具调用名称或参数摘要不一致")
 
             existing = connection.execute(
-                """
-                SELECT 1 FROM tool_approvals
-                WHERE approval_id = ? OR (run_id = ? AND tool_call_id = ?)
-                """,
+                """SELECT 1 FROM tool_approvals
+                WHERE approval_id = ? OR (run_id = ? AND tool_call_id = ?)""",
                 (str(draft.approval_id), str(state.run_id), str(binding.tool_call_id)),
             ).fetchone()
             if existing is not None:
                 raise ToolApprovalConflictError("该审批请求或工具调用已经存在审批记录")
 
             connection.execute(
-                """
-                INSERT INTO tool_approvals (
+                """INSERT INTO tool_approvals (
                     approval_id, run_id, tool_call_id, binding_json,
                     status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     str(draft.approval_id),
                     str(state.run_id),
@@ -2861,10 +2071,7 @@ class SQLiteRuntimeStore:
         resolution_call_ids: set[UUID] = set()
         for draft in drafts:
             row = connection.execute(
-                """
-                SELECT * FROM tool_approvals
-                WHERE approval_id = ? AND run_id = ?
-                """,
+                "SELECT * FROM tool_approvals WHERE approval_id = ? AND run_id = ?",
                 (str(draft.approval_id), str(state.run_id)),
             ).fetchone()
             if row is None:
@@ -2889,11 +2096,9 @@ class SQLiteRuntimeStore:
             resolution_call_ids.add(tool_call_id)
 
             connection.execute(
-                """
-                UPDATE tool_approvals
+                """UPDATE tool_approvals
                 SET status = ?, resolved_at = ?, reviewer_id = ?
-                WHERE approval_id = ? AND status = ?
-                """,
+                WHERE approval_id = ? AND status = ?""",
                 (
                     ToolApprovalStatus(draft.outcome.value).value,
                     draft.resolved_at.isoformat(timespec="microseconds"),
@@ -2904,13 +2109,8 @@ class SQLiteRuntimeStore:
             )
 
         if removed_call_ids != resolution_call_ids:
-            raise ToolApprovalConflictError(
-                "RunState 移除的待审批调用必须与本次持久化决策一一对应"
-            )
-        if drafts and state.status not in {
-            RunStatus.WAITING_FOR_APPROVAL,
-            RunStatus.QUEUED,
-        }:
+            raise ToolApprovalConflictError("RunState 移除的待审批调用必须与本次持久化决策一一对应")
+        if drafts and state.status not in {RunStatus.WAITING_FOR_APPROVAL, RunStatus.QUEUED}:
             raise ToolApprovalConflictError("处理审批后运行必须继续等待其他审批或重新排队")
         if not drafts and removed_call_ids:
             raise ToolApprovalConflictError("移除待审批调用必须同时持久化审批决策")
@@ -2943,17 +2143,13 @@ class SQLiteRuntimeStore:
                 if draft.result.error is not None
                 else draft.result.content
             )
-            if (
-                result_message.content != expected_content
-                or result_message.is_error != (draft.result.error is not None)
+            if result_message.content != expected_content or result_message.is_error != (
+                draft.result.error is not None
             ):
                 raise ToolInvocationConflictError("工具结果内容与 tool 消息不一致")
 
             row = connection.execute(
-                """
-                SELECT * FROM tool_invocations
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                "SELECT * FROM tool_invocations WHERE run_id = ? AND tool_call_id = ?",
                 (str(run_id), str(draft.tool_call_id)),
             ).fetchone()
             if row is None:
@@ -2976,20 +2172,16 @@ class SQLiteRuntimeStore:
                 raise ValueError("工具完成时间不能早于实际开始时间")
 
             if draft.result.error is None and invocation.started_at is None:
-                raise ToolInvocationConflictError(
-                    "成功结果必须来自已进入 executing 阶段的工具调用"
-                )
+                raise ToolInvocationConflictError("成功结果必须来自已进入 executing 阶段的工具调用")
             status = (
                 ToolInvocationStatus.FAILED
                 if draft.result.error is not None
                 else ToolInvocationStatus.SUCCEEDED
             )
             connection.execute(
-                """
-                UPDATE tool_invocations
+                """UPDATE tool_invocations
                 SET status = ?, finished_at = ?, result_message_id = ?, result_json = ?
-                WHERE run_id = ? AND tool_call_id = ?
-                """,
+                WHERE run_id = ? AND tool_call_id = ?""",
                 (
                     status.value,
                     draft.finished_at.isoformat(),
@@ -3015,9 +2207,7 @@ class SQLiteRuntimeStore:
             status=ToolInvocationStatus(row["status"]),
             created_at=datetime.fromisoformat(row["created_at"]),
             started_at=(
-                datetime.fromisoformat(row["started_at"])
-                if row["started_at"] is not None
-                else None
+                datetime.fromisoformat(row["started_at"]) if row["started_at"] is not None else None
             ),
             finished_at=(
                 datetime.fromisoformat(row["finished_at"])
@@ -3025,18 +2215,13 @@ class SQLiteRuntimeStore:
                 else None
             ),
             result_message_id=(
-                UUID(row["result_message_id"])
-                if row["result_message_id"] is not None
-                else None
+                UUID(row["result_message_id"]) if row["result_message_id"] is not None else None
             ),
             result=ToolResult.model_validate_json(result_json) if result_json else None,
         )
 
-
     @staticmethod
-    def _stored_workspace_registration(
-        row: sqlite3.Row,
-    ) -> WorkspaceRegistrationRecord:
+    def _stored_workspace_registration(row: sqlite3.Row) -> WorkspaceRegistrationRecord:
         """将 SQLite 行转换为经过校验的工作区登记记录。"""
         return WorkspaceRegistrationRecord(
             workspace_id=UUID(row["workspace_id"]),
@@ -3054,9 +2239,7 @@ class SQLiteRuntimeStore:
         )
 
     @staticmethod
-    def _stored_workspace_change_review(
-        row: sqlite3.Row,
-    ) -> WorkspaceChangeReviewRecord:
+    def _stored_workspace_change_review(row: sqlite3.Row) -> WorkspaceChangeReviewRecord:
         """将审查账本行转换为经过校验的不可变记录。"""
         return WorkspaceChangeReviewRecord(
             review_id=UUID(row["review_id"]),
@@ -3115,18 +2298,15 @@ class SQLiteRuntimeStore:
             ),
         )
 
-
     def get_message(self, message_id: UUID) -> StoredMessage | None:
         """按全局唯一消息 ID 读取消息及其会话序号。"""
         if not isinstance(message_id, UUID):
             raise TypeError("message_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT session_id, run_id, sequence, payload_json
+                """SELECT session_id, run_id, sequence, payload_json
                 FROM session_messages
-                WHERE message_id = ?
-                """,
+                WHERE message_id = ?""",
                 (str(message_id),),
             ).fetchone()
         return self._stored_message(row) if row is not None else None
@@ -3174,11 +2354,9 @@ class SQLiteRuntimeStore:
             raise TypeError("session_id 必须是 UUID")
         with self._event_store.transaction() as connection:
             row = connection.execute(
-                """
-                SELECT COALESCE(MAX(sequence), 0) AS sequence
+                """SELECT COALESCE(MAX(sequence), 0) AS sequence
                 FROM session_messages
-                WHERE session_id = ?
-                """,
+                WHERE session_id = ?""",
                 (str(session_id),),
             ).fetchone()
         return int(row["sequence"])
@@ -3236,18 +2414,12 @@ class SQLiteRuntimeStore:
         }
         if any(not isinstance(item, ToolInvocationDraft) for item in invocation_items):
             raise TypeError("tool_invocations 中的每一项都必须是 ToolInvocationDraft")
-        if any(
-            not isinstance(item, ToolInvocationResultDraft)
-            for item in invocation_result_items
-        ):
-            raise TypeError(
-                "tool_invocation_results 中的每一项都必须是 ToolInvocationResultDraft"
-            )
+        if any(not isinstance(item, ToolInvocationResultDraft) for item in invocation_result_items):
+            raise TypeError("tool_invocation_results 中的每一项都必须是 ToolInvocationResultDraft")
         if any(not isinstance(item, ToolApprovalDraft) for item in approval_items):
             raise TypeError("tool_approvals 中的每一项都必须是 ToolApprovalDraft")
         if any(
-            not isinstance(item, ToolApprovalResolutionDraft)
-            for item in approval_resolution_items
+            not isinstance(item, ToolApprovalResolutionDraft) for item in approval_resolution_items
         ):
             raise TypeError(
                 "tool_approval_resolutions 中的每一项都必须是 ToolApprovalResolutionDraft"
@@ -3262,8 +2434,7 @@ class SQLiteRuntimeStore:
             raise ValueError("同一事务不能同时创建和处理同一个审批请求")
         draft_ids = [item.tool_call_id for item in invocation_items]
         draft_positions = [
-            (item.assistant_message_id, item.call_index)
-            for item in invocation_items
+            (item.assistant_message_id, item.call_index) for item in invocation_items
         ]
         result_ids = [item.tool_call_id for item in invocation_result_items]
         if len(draft_positions) != len(set(draft_positions)):
@@ -3272,17 +2443,15 @@ class SQLiteRuntimeStore:
             raise ValueError("同一批工具调用记录不能包含重复 ToolCall ID")
         if set(draft_ids) & set(result_ids):
             raise ValueError("同一事务不能同时创建和完成同一条工具调用记录")
-        if (
-            len(approval_required_events) != len(approval_items)
-            or set(approval_required_events) != set(approval_ids)
-        ):
+        if len(approval_required_events) != len(approval_items) or set(
+            approval_required_events
+        ) != set(approval_ids):
             raise ToolApprovalConflictError(
                 "审批请求草稿必须与 tool.approval_required 事件一一对应"
             )
-        if (
-            len(approval_resolved_events) != len(approval_resolution_items)
-            or set(approval_resolved_events) != set(resolution_ids)
-        ):
+        if len(approval_resolved_events) != len(approval_resolution_items) or set(
+            approval_resolved_events
+        ) != set(resolution_ids):
             raise ToolApprovalConflictError(
                 "审批决策草稿必须与 tool.approval_resolved 事件一一对应"
             )
@@ -3295,10 +2464,7 @@ class SQLiteRuntimeStore:
                 raise ToolApprovalConflictError("审批请求事件必须与审批绑定的工具调用一致")
         for draft in approval_resolution_items:
             event_data = approval_resolved_events[draft.approval_id]
-            if (
-                event_data.outcome != draft.outcome
-                or event_data.reviewer_id != draft.reviewer_id
-            ):
+            if event_data.outcome != draft.outcome or event_data.reviewer_id != draft.reviewer_id:
                 raise ToolApprovalConflictError("审批决策事件必须与持久化决策一致")
 
         with self._event_store.transaction() as connection:
@@ -3311,10 +2477,7 @@ class SQLiteRuntimeStore:
             unleased_approval_resolution = (
                 lease_token is None
                 and previous_state.status == RunStatus.WAITING_FOR_APPROVAL
-                and state.status in {
-                    RunStatus.WAITING_FOR_APPROVAL,
-                    RunStatus.QUEUED,
-                }
+                and state.status in {RunStatus.WAITING_FOR_APPROVAL, RunStatus.QUEUED}
                 and bool(approval_resolution_items)
                 and not message_items
                 and not invocation_items
@@ -3335,16 +2498,12 @@ class SQLiteRuntimeStore:
                 ),
             )
             self._check_run_revision(row, state, expected_revision)
-            if (
-                state.tool_call_count - previous_state.tool_call_count
-                != len(invocation_items)
-            ):
+            if state.tool_call_count - previous_state.tool_call_count != len(invocation_items):
                 raise ToolInvocationConflictError(
                     "tool_call_count 增量必须与本次创建的工具调用记录数量一致"
                 )
-            if (
-                state.tool_result_count - previous_state.tool_result_count
-                != len(invocation_result_items)
+            if state.tool_result_count - previous_state.tool_result_count != len(
+                invocation_result_items
             ):
                 raise ToolInvocationConflictError(
                     "tool_result_count 增量必须与本次完成的工具调用记录数量一致"
@@ -3357,16 +2516,9 @@ class SQLiteRuntimeStore:
                 message_items,
                 expected_session_sequence=expected_session_sequence,
             )
-            self._insert_tool_invocations_in_transaction(
-                connection,
-                state.run_id,
-                invocation_items,
-            )
+            self._insert_tool_invocations_in_transaction(connection, state.run_id, invocation_items)
             self._insert_tool_approvals_in_transaction(
-                connection,
-                previous_state,
-                state,
-                approval_items,
+                connection, previous_state, state, approval_items
             )
             self._resolve_tool_approvals_in_transaction(
                 connection,
@@ -3376,10 +2528,7 @@ class SQLiteRuntimeStore:
                 approval_resolved_events,
             )
             pending_approval_rows = connection.execute(
-                """
-                SELECT tool_call_id FROM tool_approvals
-                WHERE run_id = ? AND status = ?
-                """,
+                "SELECT tool_call_id FROM tool_approvals WHERE run_id = ? AND status = ?",
                 (str(state.run_id), ToolApprovalStatus.PENDING.value),
             ).fetchall()
             stored_pending_call_ids = {UUID(row["tool_call_id"]) for row in pending_approval_rows}
@@ -3388,18 +2537,13 @@ class SQLiteRuntimeStore:
                     "RunState.pending_approvals 必须与 SQLite 中的 pending 审批记录完全一致"
                 )
             self._complete_tool_invocations_in_transaction(
-                connection,
-                state.run_id,
-                invocation_result_items,
-                message_items,
+                connection, state.run_id, invocation_result_items, message_items
             )
 
             run_cursor_row = connection.execute(
-                """
-                SELECT COALESCE(MAX(sequence), 0) AS sequence
+                """SELECT COALESCE(MAX(sequence), 0) AS sequence
                 FROM session_messages
-                WHERE run_id = ?
-                """,
+                WHERE run_id = ?""",
                 (str(state.run_id),),
             ).fetchone()
             latest_run_sequence = int(run_cursor_row["sequence"])
@@ -3411,11 +2555,9 @@ class SQLiteRuntimeStore:
             committed_state = RunState.model_validate(state_data)
 
             connection.execute(
-                """
-                UPDATE runtime_runs
+                """UPDATE runtime_runs
                 SET revision = ?, status = ?, payload_json = ?
-                WHERE run_id = ? AND revision = ?
-                """,
+                WHERE run_id = ? AND revision = ?""",
                 (
                     committed_state.revision,
                     committed_state.status.value,
@@ -3424,10 +2566,7 @@ class SQLiteRuntimeStore:
                     expected_revision,
                 ),
             )
-            stored_events = self._event_store.append_many_in_transaction(
-                connection,
-                event_items,
-            )
+            stored_events = self._event_store.append_many_in_transaction(connection, event_items)
 
             return committed_state, stored_messages, stored_events
 
@@ -3435,10 +2574,8 @@ class SQLiteRuntimeStore:
     def _insert_run(connection: sqlite3.Connection, state: RunState) -> None:
         """在调用方事务中插入初始运行状态。"""
         connection.execute(
-            """
-            INSERT INTO runtime_runs (run_id, session_id, revision, status, payload_json)
-            VALUES (?, ?, ?, ?, ?)
-            """,
+            """INSERT INTO runtime_runs (run_id, session_id, revision, status, payload_json)
+            VALUES (?, ?, ?, ?, ?)""",
             (
                 str(state.run_id),
                 str(state.session_id),
@@ -3451,37 +2588,25 @@ class SQLiteRuntimeStore:
     @staticmethod
     def _get_run_row(connection: sqlite3.Connection, run_id: UUID) -> sqlite3.Row | None:
         return connection.execute(
-            """
-            SELECT session_id, revision, status, payload_json
-            FROM runtime_runs
-            WHERE run_id = ?
-            """,
+            "SELECT session_id, revision, status, payload_json FROM runtime_runs WHERE run_id = ?",
             (str(run_id),),
         ).fetchone()
 
     @staticmethod
-    def _check_run_revision(
-        row: sqlite3.Row,
-        state: RunState,
-        expected_revision: int,
-    ) -> None:
+    def _check_run_revision(row: sqlite3.Row, state: RunState, expected_revision: int) -> None:
         """检查运行归属和旧 revision，避免跨会话写入或丢失更新。"""
         if row["session_id"] != str(state.session_id):
             raise RunConflictError("run_id 不能更换所属 session_id")
         if int(row["revision"]) != expected_revision:
             raise RunConflictError(
-                f"运行状态 revision 冲突：期望 {expected_revision}，"
-                f"实际为 {row['revision']}"
+                f"运行状态 revision 冲突：期望 {expected_revision}，实际为 {row['revision']}"
             )
 
     @staticmethod
     def _validate_next_revision(state: RunState, expected_revision: int) -> None:
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
-        SQLiteRuntimeStore._validate_non_negative_integer(
-            expected_revision,
-            "expected_revision",
-        )
+        SQLiteRuntimeStore._validate_non_negative_integer(expected_revision, "expected_revision")
         if state.revision != expected_revision + 1:
             raise ValueError("新 RunState.revision 必须等于 expected_revision + 1")
 
@@ -3489,11 +2614,7 @@ class SQLiteRuntimeStore:
     def _check_message_cursor(connection: sqlite3.Connection, state: RunState) -> None:
         """拒绝把运行游标推进到尚未持久化的会话消息位置。"""
         row = connection.execute(
-            """
-            SELECT COALESCE(MAX(sequence), 0) AS sequence
-            FROM session_messages
-            WHERE run_id = ?
-            """,
+            "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM session_messages WHERE run_id = ?",
             (str(state.run_id),),
         ).fetchone()
         if state.message_cursor > int(row["sequence"]):
@@ -3518,11 +2639,9 @@ class SQLiteRuntimeStore:
         existing_by_id: dict[UUID, StoredMessage] = {}
         for message in messages:
             row = connection.execute(
-                """
-                SELECT session_id, run_id, sequence, payload_json
+                """SELECT session_id, run_id, sequence, payload_json
                 FROM session_messages
-                WHERE message_id = ?
-                """,
+                WHERE message_id = ?""",
                 (str(message.id),),
             ).fetchone()
             if row is None:
@@ -3539,11 +2658,9 @@ class SQLiteRuntimeStore:
             existing_by_id[message.id] = existing
 
         sequence_row = connection.execute(
-            """
-            SELECT COALESCE(MAX(sequence), 0) AS sequence
+            """SELECT COALESCE(MAX(sequence), 0) AS sequence
             FROM session_messages
-            WHERE session_id = ?
-            """,
+            WHERE session_id = ?""",
             (str(session_id),),
         ).fetchone()
         sequence = int(sequence_row["sequence"])
@@ -3567,11 +2684,9 @@ class SQLiteRuntimeStore:
 
             sequence += 1
             connection.execute(
-                """
-                INSERT INTO session_messages (
+                """INSERT INTO session_messages (
                     session_id, sequence, message_id, run_id, created_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                ) VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     str(session_id),
                     sequence,
@@ -3583,10 +2698,7 @@ class SQLiteRuntimeStore:
             )
             stored.append(
                 StoredMessage(
-                    session_id=session_id,
-                    run_id=run_id,
-                    sequence=sequence,
-                    message=message,
+                    session_id=session_id, run_id=run_id, sequence=sequence, message=message
                 )
             )
 
@@ -3610,10 +2722,7 @@ class SQLiteRuntimeStore:
     @staticmethod
     def _validate_optional_sequence(value: int | None) -> None:
         if value is not None:
-            SQLiteRuntimeStore._validate_non_negative_integer(
-                value,
-                "expected_session_sequence",
-            )
+            SQLiteRuntimeStore._validate_non_negative_integer(value, "expected_session_sequence")
 
     @staticmethod
     def _validate_non_negative_integer(value: int, field_name: str) -> None:

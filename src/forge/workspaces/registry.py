@@ -60,8 +60,7 @@ class Workspace(ImmutableModel):
     root_device: int = Field(ge=0, strict=True, description="登记时根目录所在设备标识")
     root_inode: int = Field(ge=0, strict=True, description="登记时根目录 inode 标识")
     registered_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="工作区登记时间",
+        default_factory=lambda: datetime.now(UTC), description="工作区登记时间"
     )
 
     @field_validator("name")
@@ -163,10 +162,7 @@ class WorkspacePathResolver:
         if root != workspace.root_path or not root.is_dir():
             raise WorkspaceRootUnavailableError("工作区根目录已改变或不再是目录")
         metadata = root.stat()
-        if (
-            metadata.st_dev != workspace.root_device
-            or metadata.st_ino != workspace.root_inode
-        ):
+        if metadata.st_dev != workspace.root_device or metadata.st_ino != workspace.root_inode:
             raise WorkspaceRootUnavailableError("工作区根目录已被替换")
         return root
 
@@ -231,9 +227,8 @@ class WorkspaceRegistry:
         name_key = workspace.name.casefold()
         existing_name = self._by_name.get(name_key)
         existing_root = self._by_root.get(workspace.root_path)
-        if (
-            (existing_name is not None and existing_name != workspace.workspace_id)
-            or (existing_root is not None and existing_root != workspace.workspace_id)
+        if (existing_name is not None and existing_name != workspace.workspace_id) or (
+            existing_root is not None and existing_root != workspace.workspace_id
         ):
             raise WorkspaceConflictError("持久化工作区登记包含重复名称或根路径")
         self._by_id[workspace.workspace_id] = workspace
@@ -286,12 +281,7 @@ class WorkspaceRegistry:
         """指示登记表是否会在 SQLite 重启后恢复。"""
         return self._runtime_store is not None
 
-    def register(
-        self,
-        root_path: str | PathLike[str],
-        *,
-        name: str | None = None,
-    ) -> Workspace:
+    def register(self, root_path: str | PathLike[str], *, name: str | None = None) -> Workspace:
         """登记一个已存在的目录；重复根路径和名称都会被拒绝。"""
         # 先清理其他进程已经注销的缓存，避免旧索引阻止合法的重新登记。
         self._refresh_persistent_registrations()
@@ -341,9 +331,7 @@ class WorkspaceRegistry:
                 try:
                     self._runtime_store.register_workspace_registration(record)
                 except WorkspaceRegistrationConflictError as error:
-                    raise WorkspaceConflictError(
-                        "该主体已登记相同名称或根目录的工作区"
-                    ) from error
+                    raise WorkspaceConflictError("该主体已登记相同名称或根目录的工作区") from error
             self._by_id[workspace.workspace_id] = workspace
             self._by_name[name_key] = workspace.workspace_id
             self._by_root[canonical_root] = workspace.workspace_id
@@ -357,8 +345,7 @@ class WorkspaceRegistry:
             workspace = self._by_id.get(workspace_id)
             if self._runtime_store is not None and self._owner_id is not None:
                 stored = self._runtime_store.get_workspace_registration(
-                    self._owner_id,
-                    workspace_id,
+                    self._owner_id, workspace_id
                 )
                 if stored is None:
                     self._remove_workspace(workspace_id)
@@ -408,9 +395,7 @@ class WorkspaceRegistry:
         with self._lock:
             if self._runtime_store is not None and self._owner_id is not None:
                 removed = self._runtime_store.unregister_workspace_registration(
-                    self._owner_id,
-                    workspace_id,
-                    at=self._clock(),
+                    self._owner_id, workspace_id, at=self._clock()
                 )
                 if not removed:
                     self._remove_workspace(workspace_id)
@@ -420,11 +405,7 @@ class WorkspaceRegistry:
             self._remove_workspace(workspace_id)
         return workspace
 
-    def resolve_path(
-        self,
-        workspace_id: UUID,
-        relative_path: str | PathLike[str],
-    ) -> Path:
+    def resolve_path(self, workspace_id: UUID, relative_path: str | PathLike[str]) -> Path:
         """在指定工作区的授权根目录内解析相对路径。"""
         with self._lock:
             workspace = self.get(workspace_id)

@@ -119,6 +119,7 @@ class RunInterruptedData(_EventData):
 
     reason: str = Field(min_length=1, max_length=4000, description="脱敏后的中断原因")
 
+
 class RunBudgetExceededData(_EventData):
     """运行任务触发整数型资源预算上限事件的数据。"""
 
@@ -172,6 +173,7 @@ class RunCancelledData(_EventData):
     requested_by: Literal["user", "system"] = Field(description="取消请求来源")
     reason: str | None = Field(default=None, max_length=512, description="可选的取消原因")
 
+
 class AssistantDeltaData(_EventData):
     """模型流式文本片段事件的数据。"""
 
@@ -201,11 +203,7 @@ class ToolApprovalResolvedData(_EventData):
     approval_id: UUID = Field(description="审批请求的唯一标识")
     tool_call_id: UUID = Field(description="Forge 内部工具调用标识")
     outcome: ToolApprovalOutcome = Field(description="用户作出的审批决策")
-    reviewer_id: str = Field(
-        min_length=1,
-        max_length=128,
-        description="作出决策的已认证操作者标识",
-    )
+    reviewer_id: str = Field(min_length=1, max_length=128, description="作出决策的已认证操作者标识")
     policy_id: UUID = Field(description="创建审批请求时的策略快照 ID")
     policy_version: int = Field(gt=0, strict=True, description="创建审批请求时的策略版本")
 
@@ -245,18 +243,13 @@ class ToolCallReconciledData(_EventData):
     name: str = Field(min_length=1, max_length=256, description="工具注册名称")
     outcome: ToolCallReconciliationOutcome = Field(description="人工确认的实际执行结果")
     reviewer_id: str = Field(
-        min_length=1,
-        max_length=128,
-        description="执行人工核对的已认证操作者标识",
+        min_length=1, max_length=128, description="执行人工核对的已认证操作者标识"
     )
     evidence_summary: str = Field(
-        min_length=1,
-        max_length=2000,
-        description="核对依据摘要，不应包含凭据或不必要的敏感数据",
+        min_length=1, max_length=2000, description="核对依据摘要，不应包含凭据或不必要的敏感数据"
     )
     result_message_id: UUID | None = Field(
-        default=None,
-        description="确认成功或失败时与结果一起持久化的 tool 消息标识",
+        default=None, description="确认成功或失败时与结果一起持久化的 tool 消息标识"
     )
 
     @field_validator("reviewer_id")
@@ -353,7 +346,6 @@ _STATE_EVENT_TYPES = frozenset(
 class RuntimeEvent(ImmutableModel):
     """不可变的单次运行事件信封。"""
 
-
     schema_version: Literal[1] = Field(default=1, description="事件协议版本")
     event_id: UUID = Field(default_factory=uuid4, description="全局唯一事件标识")
     run_id: UUID = Field(description="所属运行任务标识")
@@ -365,8 +357,7 @@ class RuntimeEvent(ImmutableModel):
     )
     type: RuntimeEventType = Field(description="RuntimeEventType 事件名称")
     created_at: datetime = Field(
-        default_factory=lambda: datetime.now(UTC),
-        description="事件发生时间，统一转换为 UTC",
+        default_factory=lambda: datetime.now(UTC), description="事件发生时间，统一转换为 UTC"
     )
     state_revision: int | None = Field(
         default=None,

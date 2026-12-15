@@ -38,14 +38,8 @@ class WorkspacePatchResult(ImmutableModel):
     """一次成功补丁应用的审计摘要，不包含修改后的文件内容。"""
 
     path: str = Field(min_length=1, description="工作区内相对文件路径")
-    original_sha256: str = Field(
-        pattern="^[0-9a-f]{64}$",
-        description="应用前文件内容的 SHA-256",
-    )
-    new_sha256: str = Field(
-        pattern="^[0-9a-f]{64}$",
-        description="应用后文件内容的 SHA-256",
-    )
+    original_sha256: str = Field(pattern="^[0-9a-f]{64}$", description="应用前文件内容的 SHA-256")
+    new_sha256: str = Field(pattern="^[0-9a-f]{64}$", description="应用后文件内容的 SHA-256")
     bytes_written: int = Field(ge=0, strict=True, description="原子写入的 UTF-8 字节数")
     additions: int = Field(ge=0, strict=True, description="补丁新增的行数")
     deletions: int = Field(ge=0, strict=True, description="补丁删除的行数")
@@ -65,9 +59,7 @@ class WorkspacePatchApplier:
 
     _DEFAULT_MAX_PATCH_BYTES = 1_048_576
     _MAX_CONFIGURED_PATCH_BYTES = 4 * 1_048_576
-    _HUNK_HEADER = re.compile(
-        r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$"
-    )
+    _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
     _NO_NEWLINE_MARKER = r"\ No newline at end of file"
     _UNSUPPORTED_METADATA = (
         "new file mode ",
@@ -96,9 +88,7 @@ class WorkspacePatchApplier:
             or not isinstance(max_patch_bytes, int)
             or not 1 <= max_patch_bytes <= self._MAX_CONFIGURED_PATCH_BYTES
         ):
-            raise ValueError(
-                f"max_patch_bytes 必须在 1 到 {self._MAX_CONFIGURED_PATCH_BYTES} 之间"
-            )
+            raise ValueError(f"max_patch_bytes 必须在 1 到 {self._MAX_CONFIGURED_PATCH_BYTES} 之间")
 
         self._registry = registry
         self._reader = WorkspaceFileReader(registry, max_read_bytes=max_file_bytes)
@@ -164,9 +154,7 @@ class WorkspacePatchApplier:
                 raise WorkspacePatchError("拒绝修改包含 NUL 字符的文件")
 
             new_text, additions, deletions, hunk_count = self._apply_patch_text(
-                original_text,
-                patch,
-                normalized_path,
+                original_text, patch, normalized_path
             )
             try:
                 new_bytes = new_text.encode("utf-8")
@@ -176,10 +164,7 @@ class WorkspacePatchApplier:
                 raise WorkspaceWriteTooLargeError("补丁结果超过允许的最大文件字节数")
 
             write_result = self._writer.write_bytes(
-                workspace_id,
-                normalized_path,
-                new_bytes,
-                overwrite=True,
+                workspace_id, normalized_path, new_bytes, overwrite=True
             )
 
         return WorkspacePatchResult(
@@ -194,10 +179,7 @@ class WorkspacePatchApplier:
 
     @classmethod
     def _apply_patch_text(
-        cls,
-        original_text: str,
-        patch: str,
-        expected_path: str,
+        cls, original_text: str, patch: str, expected_path: str
     ) -> tuple[str, int, int, int]:
         """按行号和精确上下文应用补丁；不提供 offset/fuzz 自动修正。"""
         patch_lines = patch.splitlines(keepends=True)
@@ -281,8 +263,7 @@ class WorkspacePatchApplier:
                 body_has_eol = cls._has_line_ending(body)
                 marker_follows = (
                     index + 1 < len(patch_lines)
-                    and cls._strip_line_ending(patch_lines[index + 1])
-                    == cls._NO_NEWLINE_MARKER
+                    and cls._strip_line_ending(patch_lines[index + 1]) == cls._NO_NEWLINE_MARKER
                 )
                 original_line: str | None = None
                 output_line_index: int | None = None

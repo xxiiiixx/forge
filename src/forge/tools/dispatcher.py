@@ -21,11 +21,7 @@ from forge.models import (
     ToolError,
     ToolResult,
 )
-from forge.security.permissions import (
-    PermissionAction,
-    PermissionDecision,
-    PermissionEngine,
-)
+from forge.security.permissions import PermissionAction, PermissionDecision, PermissionEngine
 from forge.tools.registry import ToolDefinition, ToolNotFoundError, ToolRegistry
 
 if TYPE_CHECKING:
@@ -44,10 +40,7 @@ class ToolExecutionContext(ImmutableModel):
     tool_name: str = Field(min_length=1, max_length=256, description="当前工具注册名称")
 
 
-ContextualToolHandler = Callable[
-    [Mapping[str, JsonValue], ToolExecutionContext],
-    Awaitable[str],
-]
+ContextualToolHandler = Callable[[Mapping[str, JsonValue], ToolExecutionContext], Awaitable[str]]
 # 旧式授权回调只回答是否允许；新项目应优先使用 PermissionEngine。
 ToolAuthorizer = Callable[[RunState, ToolDefinition, ToolCall], bool]
 # 在处理函数即将启动前同步持久化执行边界；回调失败时绝不调用处理函数。
@@ -93,8 +86,7 @@ class ToolDispatcher:
         if not isinstance(registry, ToolRegistry):
             raise TypeError("registry 必须是 ToolRegistry 实例")
         if isinstance(tool_timeout_seconds, bool) or not isinstance(
-            tool_timeout_seconds,
-            (int, float),
+            tool_timeout_seconds, (int, float)
         ):
             raise TypeError("tool_timeout_seconds 必须是正数")
         if not isfinite(float(tool_timeout_seconds)) or tool_timeout_seconds <= 0:
@@ -141,11 +133,7 @@ class ToolDispatcher:
         """返回可选的确定性权限引擎，供 AgentRuntime 协调审批流程。"""
         return self._permission_engine
 
-    def evaluate_permission(
-        self,
-        state: RunState,
-        call: ToolCall,
-    ) -> PermissionDecision | None:
+    def evaluate_permission(self, state: RunState, call: ToolCall) -> PermissionDecision | None:
         """评估已注册工具的权限；未配置引擎或工具不存在时返回 None。"""
         if self._permission_engine is None:
             return None
@@ -208,10 +196,7 @@ class ToolDispatcher:
 
         # 在启动任何工具前一次性预检整批次数，超限时不会产生部分副作用。
         if not budget_prechecked:
-            self._stop_controller.check_before_tool_call(
-                state,
-                requested_count=len(calls),
-            )
+            self._stop_controller.check_before_tool_call(state, requested_count=len(calls))
 
         parallel_safe = all(self._can_run_in_parallel(call) for call in calls)
         if not parallel_safe or state.budget.max_concurrent_tools == 1:
@@ -283,21 +268,15 @@ class ToolDispatcher:
                     return self._error(call, "approval_required", decision.reason)
                 if approved_binding != decision.approval_binding:
                     return self._error(
-                        call,
-                        "approval_binding_mismatch",
-                        "审批绑定与当前工具调用或权限策略不一致",
+                        call, "approval_binding_mismatch", "审批绑定与当前工具调用或权限策略不一致"
                     )
             elif approved_binding is not None:
                 return self._error(
-                    call,
-                    "approval_binding_unexpected",
-                    "当前策略不需要审批，拒绝使用额外审批凭据",
+                    call, "approval_binding_unexpected", "当前策略不需要审批，拒绝使用额外审批凭据"
                 )
         elif approved_binding is not None:
             return self._error(
-                call,
-                "approval_unavailable",
-                "未配置 PermissionEngine，不能验证审批凭据",
+                call, "approval_unavailable", "未配置 PermissionEngine，不能验证审批凭据"
             )
         elif self._authorizer is None:
             return self._error(call, "permission_denied", "未配置授权策略，默认拒绝执行")
@@ -333,9 +312,7 @@ class ToolDispatcher:
             async with asyncio.timeout(self._tool_timeout_seconds):
                 if contextual_handler is not None:
                     context = ToolExecutionContext(
-                        run_id=state.run_id,
-                        tool_call_id=call.id,
-                        tool_name=call.name,
+                        run_id=state.run_id, tool_call_id=call.id, tool_name=call.name
                     )
                     output = await contextual_handler(arguments, context)
                 else:
@@ -364,17 +341,11 @@ class ToolDispatcher:
                 f"工具输出超过 {state.budget.max_tool_output_bytes} 字节限制",
             )
 
-        return ToolResult(
-            tool_call_id=call.id,
-            name=call.name,
-            content=output,
-        )
+        return ToolResult(tool_call_id=call.id, name=call.name, content=output)
 
     @staticmethod
     def _error(call: ToolCall, code: str, message: str) -> ToolResult:
         """构建与原始调用关联的结构化失败结果。"""
         return ToolResult(
-            tool_call_id=call.id,
-            name=call.name,
-            error=ToolError(code=code, message=message),
+            tool_call_id=call.id, name=call.name, error=ToolError(code=code, message=message)
         )

@@ -2,14 +2,13 @@
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from inspect import isawaitable
 from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import Field, ValidationError, field_validator
 
-from forge.api.approvals import PrincipalResolver
+from forge.api.approvals import PrincipalResolver, _maybe_await
 from forge.base import ImmutableModel
 from forge.persistence import SQLiteRuntimeStore
 from forge.workspaces import (
@@ -22,34 +21,20 @@ from forge.workspaces import (
 
 # Registry 必须由宿主按认证主体创建，且绑定应用 lifespan 管理的同一个仓储。
 WorkspaceRegistryProvider = Callable[
-    [str, SQLiteRuntimeStore],
-    WorkspaceRegistry | Awaitable[WorkspaceRegistry],
+    [str, SQLiteRuntimeStore], WorkspaceRegistry | Awaitable[WorkspaceRegistry]
 ]
 # 宿主可限制允许登记的根目录，例如仅允许用户选择的项目目录。
-WorkspaceRegistrationAuthorizer = Callable[
-    [str, Path],
-    bool | Awaitable[bool],
-]
+WorkspaceRegistrationAuthorizer = Callable[[str, Path], bool | Awaitable[bool]]
 # 列表和注销操作都通过宿主策略再次确认工作区访问权。
-WorkspaceAccessAuthorizer = Callable[
-    [str, Workspace, SQLiteRuntimeStore],
-    bool | Awaitable[bool],
-]
+WorkspaceAccessAuthorizer = Callable[[str, Workspace, SQLiteRuntimeStore], bool | Awaitable[bool]]
 
 
 class WorkspaceRegistrationRequest(ImmutableModel):
     """用户明确提交的本地工作区目录。"""
 
-    root_path: str = Field(
-        min_length=1,
-        max_length=4096,
-        description="服务器本地的绝对目录路径",
-    )
+    root_path: str = Field(min_length=1, max_length=4096, description="服务器本地的绝对目录路径")
     name: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=128,
-        description="可选工作区显示名称",
+        default=None, min_length=1, max_length=128, description="可选工作区显示名称"
     )
 
     @field_validator("root_path")
@@ -91,13 +76,6 @@ class WorkspaceUnregistrationResponse(ImmutableModel):
     unregistered: bool = Field(default=True, description="是否已注销")
 
 
-async def _maybe_await[T](value: T | Awaitable[T]) -> T:
-    """同时支持同步和异步的宿主认证、授权及 Registry 提供器。"""
-    if isawaitable(value):
-        return await value
-    return value
-
-
 def _summary(workspace: Workspace) -> WorkspaceSummary:
     """只暴露工作区管理所需字段，不返回设备号或 inode。"""
     return WorkspaceSummary(
@@ -132,8 +110,7 @@ def create_workspace_router(
     ) -> tuple[str, SQLiteRuntimeStore, WorkspaceRegistry]:
         if principal_resolver is None or registry_provider is None:
             raise HTTPException(
-                status_code=503,
-                detail="工作区 API 尚未配置身份认证和 Registry 提供器",
+                status_code=503, detail="工作区 API 尚未配置身份认证和 Registry 提供器"
             )
 
         principal = await _maybe_await(principal_resolver(request))
@@ -158,8 +135,7 @@ def create_workspace_router(
             or registry.runtime_store is not store
         ):
             raise HTTPException(
-                status_code=503,
-                detail="宿主必须提供绑定当前主体和应用仓储的持久化 Registry",
+                status_code=503, detail="宿主必须提供绑定当前主体和应用仓储的持久化 Registry"
             )
         return principal, store, registry
 
@@ -171,21 +147,16 @@ def create_workspace_router(
         principal, store, registry = await resolve_registry(request)
         visible: list[WorkspaceSummary] = []
         for workspace in registry.list():
-            allowed = await _maybe_await(
-                access_authorizer(principal, workspace, store)
-            )
+            allowed = await _maybe_await(access_authorizer(principal, workspace, store))
             if allowed is True:
                 visible.append(_summary(workspace))
         return WorkspaceListResponse(workspaces=tuple(visible))
 
     @router.post(
-        "/workspaces",
-        response_model=WorkspaceSummary,
-        status_code=status.HTTP_201_CREATED,
+        "/workspaces", response_model=WorkspaceSummary, status_code=status.HTTP_201_CREATED
     )
     async def register_workspace(
-        payload: WorkspaceRegistrationRequest,
-        request: Request,
+        payload: WorkspaceRegistrationRequest, request: Request
     ) -> WorkspaceSummary:
         """先由宿主授权规范化路径，再将工作区登记到当前主体名下。"""
         if registration_authorizer is None:
@@ -196,10 +167,7 @@ def create_workspace_router(
             root_path = Path(payload.root_path).expanduser().resolve(strict=True)
             root_metadata = root_path.stat()
         except (OSError, RuntimeError, ValueError) as error:
-            raise HTTPException(
-                status_code=422,
-                detail="工作区目录不存在或无法解析",
-            ) from error
+            raise HTTPException(status_code=422, detail="工作区目录不存在或无法解析") from error
         if not root_path.is_dir():
             raise HTTPException(status_code=422, detail="工作区根路径必须是目录")
 
@@ -225,22 +193,14 @@ def create_workspace_router(
                 registry.unregister(workspace.workspace_id)
             except WorkspaceNotFoundError as error:
                 raise HTTPException(
-                    status_code=503,
-                    detail="目录身份发生变化，且无法撤销临时登记",
+                    status_code=503, detail="目录身份发生变化，且无法撤销临时登记"
                 ) from error
-            raise HTTPException(
-                status_code=409,
-                detail="授权期间工作区目录发生变化，请重新登记",
-            )
+            raise HTTPException(status_code=409, detail="授权期间工作区目录发生变化，请重新登记")
         return _summary(workspace)
 
-    @router.delete(
-        "/workspaces/{workspace_id}",
-        response_model=WorkspaceUnregistrationResponse,
-    )
+    @router.delete("/workspaces/{workspace_id}", response_model=WorkspaceUnregistrationResponse)
     async def unregister_workspace(
-        workspace_id: UUID,
-        request: Request,
+        workspace_id: UUID, request: Request
     ) -> WorkspaceUnregistrationResponse:
         """只允许当前主体注销经宿主访问策略授权的工作区。"""
         if access_authorizer is None:

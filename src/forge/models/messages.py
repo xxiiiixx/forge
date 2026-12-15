@@ -23,28 +23,22 @@ class MessageRole(StrEnum):
 class Message(ImmutableModel):
     """Forge 内部使用的标准消息。"""
 
-
     id: UUID = Field(default_factory=uuid4, description="消息唯一标识")
     role: MessageRole = Field(description="消息发送方角色")
     content: str | None = Field(
-        default=None,
-        description="消息文本；仅包含结构化工具调用的 assistant 消息可以为空",
+        default=None, description="消息文本；仅包含结构化工具调用的 assistant 消息可以为空"
     )
     tool_calls: tuple[ToolCall, ...] = Field(
-        default_factory=tuple,
-        description="assistant 消息发起的工具调用列表",
+        default_factory=tuple, description="assistant 消息发起的工具调用列表"
     )
     name: str | None = Field(
-        default=None,
-        description="工具消息对应的工具名称，仅 role=tool 时使用",
+        default=None, description="工具消息对应的工具名称，仅 role=tool 时使用"
     )
     tool_call_id: UUID | None = Field(
-        default=None,
-        description="工具消息对应的 Forge 内部工具调用标识，仅 role=tool 时使用",
+        default=None, description="工具消息对应的 Forge 内部工具调用标识，仅 role=tool 时使用"
     )
     is_error: bool = Field(
-        default=False,
-        description="工具消息是否表示执行失败，仅 role=tool 时使用",
+        default=False, description="工具消息是否表示执行失败，仅 role=tool 时使用"
     )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),

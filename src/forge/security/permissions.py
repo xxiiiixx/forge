@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from enum import StrEnum
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
@@ -13,6 +11,7 @@ from pydantic import Field, field_validator, model_validator
 from forge.base import ImmutableModel
 from forge.models import RunState, ToolCall
 from forge.models.approval import PermissionRequestBinding
+from forge.models.tool_calls import arguments_sha256
 
 if TYPE_CHECKING:
     from forge.tools.registry import ToolDefinition
@@ -53,8 +52,7 @@ class PermissionPolicy(ImmutableModel):
     policy_id: UUID = Field(default_factory=uuid4, description="权限策略快照的唯一标识")
     version: int = Field(default=1, gt=0, strict=True, description="单调递增的策略版本")
     default_action: PermissionAction = Field(
-        default=PermissionAction.DENY,
-        description="没有匹配规则时采用的决策",
+        default=PermissionAction.DENY, description="没有匹配规则时采用的决策"
     )
     default_reason: str = Field(
         default="未匹配显式权限规则，按默认策略处理",
@@ -63,8 +61,7 @@ class PermissionPolicy(ImmutableModel):
         description="默认决策的审计原因",
     )
     rules: tuple[PermissionRule, ...] = Field(
-        default_factory=tuple,
-        description="按工具名称精确匹配的规则",
+        default_factory=tuple, description="按工具名称精确匹配的规则"
     )
 
     @field_validator("default_reason")
@@ -95,8 +92,7 @@ class PermissionDecision(ImmutableModel):
     policy_id: UUID = Field(description="作出决策时的策略快照 ID")
     policy_version: int = Field(gt=0, strict=True, description="作出决策时的策略版本")
     approval_binding: PermissionRequestBinding | None = Field(
-        default=None,
-        description="仅 require_approval 决策包含的请求绑定",
+        default=None, description="仅 require_approval 决策包含的请求绑定"
     )
 
     @field_validator("tool_name")
@@ -148,12 +144,7 @@ class PermissionEngine:
         """返回不可变的当前策略快照。"""
         return self._policy
 
-    def evaluate(
-        self,
-        state: RunState,
-        tool: ToolDefinition,
-        call: ToolCall,
-    ) -> PermissionDecision:
+    def evaluate(self, state: RunState, tool: ToolDefinition, call: ToolCall) -> PermissionDecision:
         """评估一次调用；未匹配规则时严格采用默认拒绝策略。"""
         if not isinstance(state, RunState):
             raise TypeError("state 必须是 RunState 实例")
@@ -183,22 +174,9 @@ class PermissionEngine:
             approval_binding=binding,
         )
 
-    def _build_approval_binding(
-        self,
-        state: RunState,
-        call: ToolCall,
-    ) -> PermissionRequestBinding:
+    def _build_approval_binding(self, state: RunState, call: ToolCall) -> PermissionRequestBinding:
         """对规范化参数计算摘要，避免审批被复用于不同调用或参数。"""
-        arguments = call.model_dump(mode="json")["arguments"]
-        canonical_arguments = json.dumps(
-            arguments,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        arguments_sha256 = hashlib.sha256(canonical_arguments.encode("utf-8")).hexdigest()
-        workspace_value = arguments.get("workspace_id")
+        workspace_value = call.arguments.get("workspace_id")
         workspace_id: UUID | None = None
         if isinstance(workspace_value, str):
             try:
@@ -209,7 +187,7 @@ class PermissionEngine:
             run_id=state.run_id,
             tool_call_id=call.id,
             tool_name=call.name,
-            arguments_sha256=arguments_sha256,
+            arguments_sha256=arguments_sha256(call),
             workspace_id=workspace_id,
             policy_id=self._policy.policy_id,
             policy_version=self._policy.version,
