@@ -1,6 +1,7 @@
 """File-edit benchmark. Never import or execute candidate files on the host."""
 
 import json
+import math
 import time
 from contextlib import closing
 from dataclasses import dataclass
@@ -259,12 +260,58 @@ def add_cost(report, input_price, output_price):
         ) / 1_000_000
 
 
-def compare(report, baseline):
-    if any(baseline.get(k) != report[k] for k in ("suite", "mode", "model", "docker")):
-        raise ValueError("基线的任务集、模式或模型不同")
-    previous = {r["name"]: r for r in baseline["cases"]}
-    if set(previous) != {r["name"] for r in report["cases"]}:
+def validate_baseline(baseline, *, model, live, docker):
+    """在任何付费请求或容器启动之前检查身份、任务和对比需要的字段。"""
+    mode = "live" if live else "replay"
+    if (
+        not isinstance(baseline, dict)
+        or baseline.get("suite") != SUITE
+        or baseline.get("mode") != mode
+        or baseline.get("model") != model
+        or baseline.get("docker") is not docker
+    ):
+        raise ValueError("基线的任务集、模式、模型或 Docker 配置不同")
+    rows = baseline.get("cases")
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(CASES)
+        or not all(
+            isinstance(row, dict)
+            and isinstance(row.get("name"), str)
+            and isinstance(row.get("success"), bool)
+            for row in rows
+        )
+    ):
+        raise ValueError("基线任务数据无效")
+    previous = {row["name"]: row for row in rows}
+    if set(previous) != {c.name for c in CASES}:
         raise ValueError("基线任务不一致")
+    summary = baseline.get("summary")
+    if (
+        not isinstance(summary, dict)
+        or not {
+            "task_rate",
+            "check_rate",
+            "tool_rate",
+            "mean_ms",
+            "test_rate",
+            "input_tokens",
+            "output_tokens",
+            "estimated_input",
+        }
+        <= summary.keys()
+    ):
+        raise ValueError("缺少基线指标")
+    for value in summary.values():
+        if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+            raise ValueError("基线指标必须是有限数值或空值")
+    return previous
+
+
+def compare(report, baseline):
+    previous = validate_baseline(
+        baseline, model=report["model"], live=report["mode"] == "live", docker=report["docker"]
+    )
     report["regressions"] = [
         r["name"] for r in report["cases"] if previous[r["name"]]["success"] and not r["success"]
     ]

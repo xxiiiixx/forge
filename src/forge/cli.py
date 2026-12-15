@@ -25,7 +25,13 @@ from forge.models.run_state import RunBudget
 from forge.persistence import SQLiteEventStore, SQLiteRuntimeStore
 from forge.runtime.openai_adapter import OpenAIAdapter
 from forge.security.permissions import PermissionEngine, PermissionPolicy
-from forge.workspaces import WorkspaceFileReader, WorkspaceRegistry, WorkspaceToolset
+from forge.workspaces import (
+    WorkspaceError,
+    WorkspaceFileNotFoundError,
+    WorkspaceFileReader,
+    WorkspaceRegistry,
+    WorkspaceToolset,
+)
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_enable=False)
 console = Console(markup=False, highlight=False)
@@ -62,11 +68,21 @@ def history(store, sid):
 
 
 def confirm(call, registry):
+    # 旧版本可能已经持久化了参数不完整的待审批调用。
+    try:
+        return _confirm_preview(call, registry)
+    except (KeyError, TypeError, ValueError, WorkspaceError, OSError):
+        console.print("无法安全预览工具请求，拒绝执行", style="yellow")
+        return False
+
+
+def _confirm_preview(call, registry):
     args = call.arguments
     console.print("待审批", call.name, safe(call.model_dump_json()), style="yellow", soft_wrap=True)
     sandbox = call.name == "workspace.run_check"
     if sandbox:
         if os.getenv("FORGE_SANDBOX") != "docker":
+            console.print("Docker 已关闭，拒绝原沙盒请求并继续对话", style="yellow")
             return False
         preview = "在离线容器执行 " + args["check"] + "，输出会发送给模型。"
     elif call.name == "workspace.apply_patch":
@@ -74,7 +90,12 @@ def confirm(call, registry):
     elif call.name == "workspace.write_file":
         old = ""
         if args.get("overwrite"):
-            old = WorkspaceFileReader(registry).read_text(UUID(args["workspace_id"]), args["path"])
+            try:
+                old = WorkspaceFileReader(registry).read_text(
+                    UUID(args["workspace_id"]), args["path"]
+                )
+            except WorkspaceFileNotFoundError:
+                console.print("目标不存在，按新文件预览。此次批准允许覆盖同名文件。")
         preview = "\n".join(
             difflib.unified_diff(
                 old.splitlines(),
@@ -330,12 +351,22 @@ def benchmark(
 
     from rich.table import Table
 
-    from forge.benchmark import add_cost, compare, evaluate
+    from forge.benchmark import add_cost, compare, evaluate, validate_baseline
 
     try:
         if output and output.exists():
             raise typer.BadParameter("输出已存在，请选择新文件")
         previous = json.loads(baseline.read_text(encoding="utf8")) if baseline else None
+        if baseline:
+            try:
+                validate_baseline(
+                    previous,
+                    model=os.getenv("FORGE_MODEL", "").strip() if live else "scripted",
+                    live=live,
+                    docker=docker,
+                )
+            except (ValueError, OverflowError) as exc:
+                raise typer.BadParameter(f"基线不可用，未执行评测。{exc}") from None
         prices = [os.getenv(key) for key in ("FORGE_INPUT_USD_PER_M", "FORGE_OUTPUT_USD_PER_M")]
         if live and any(prices):
             if not all(p and math.isfinite(float(p)) and float(p) >= 0 for p in prices):

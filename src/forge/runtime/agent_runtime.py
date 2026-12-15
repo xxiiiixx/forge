@@ -634,7 +634,11 @@ class AgentRuntime:
             raise ToolApprovalConflictError("审批请求引用的原始 assistant 工具调用不存在")
 
         decision = self._dispatcher.evaluate_permission(state, call)
-        if (
+        # 已移除的工具只允许拒绝旧请求。批次恢复仍重新验证策略，不执行失效调用。
+        removed = decision is None and all(
+            tool.name != call.name for tool in self._dispatcher.registry.list_tools()
+        )
+        if (approved or not removed) and (
             decision is None
             or decision.action != PermissionAction.REQUIRE_APPROVAL
             or decision.approval_binding != approval.binding
@@ -933,6 +937,9 @@ class AgentRuntime:
             decision = self._dispatcher.evaluate_permission(state, call)
             if decision is None or decision.action != PermissionAction.REQUIRE_APPROVAL:
                 continue
+            if self._dispatcher.argument_error(call) is not None:
+                # 稍后按原顺序提交参数错误，不创建无法预览的审批单。
+                continue
             binding = decision.approval_binding
             if binding is None:
                 raise ToolApprovalConflictError("require_approval 决策缺少审批绑定")
@@ -1003,6 +1010,9 @@ class AgentRuntime:
         required = decision is not None and decision.action == PermissionAction.REQUIRE_APPROVAL
         if approval is None:
             if required:
+                invalid = self._dispatcher.argument_error(call)
+                if invalid is not None:
+                    return None, invalid
                 raise ToolApprovalConflictError(
                     "恢复时需要审批的调用没有审批记录"
                     if recovery
